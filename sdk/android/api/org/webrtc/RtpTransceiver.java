@@ -251,6 +251,12 @@ public class RtpTransceiver {
     nativeRtpTransceiver = 0;
   }
 
+  /** Returns a pointer to webrtc::RtpTransceiverInterface. */
+  long getNativeRtpTransceiver() {
+    checkRtpTransceiverExists();
+    return nativeRtpTransceiver;
+  }
+
   private void checkRtpTransceiverExists() {
     if (nativeRtpTransceiver == 0) {
       throw new IllegalStateException("RtpTransceiver has been disposed.");

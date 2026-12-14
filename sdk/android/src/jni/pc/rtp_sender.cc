@@ -36,7 +36,8 @@ ScopedJavaLocalRef<jobject> NativeToJavaRtpSender(
   if (!sender)
     return nullptr;
   // Sender is now owned by the Java object, and will be freed from
-  // RtpSender.dispose(), called by PeerConnection.dispose() or getSenders().
+  // RtpSender.dispose(), called by PeerConnection.dispose(), or right away by
+  // PeerConnection when it already has an object for this sender.
   return Java_RtpSender_Constructor(env, jlongFromPointer(sender.release()));
 }
 

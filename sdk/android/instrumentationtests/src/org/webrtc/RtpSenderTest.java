@@ -11,8 +11,10 @@
 package org.webrtc;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
@@ -136,5 +138,118 @@ public class RtpSenderTest {
     // Unset optional fields must round-trip as null, not as 0.
     assertNull(parameters.fecProtection.keyFrameProtectionFactor);
     assertNull(parameters.fecProtection.maxFecFrames);
+  }
+
+  /** Test that a sender keeps working, and is the same object, after the senders are listed. */
+  @Test
+  @SmallTest
+  public void testSenderSurvivesGetSenders() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack track = factory.createAudioTrack("audio", source);
+    RtpSender added = pc.addTrack(track);
+
+    RtpSender listed = pc.getSenders().get(0);
+    pc.getSenders();
+
+    assertSame(added, listed);
+    assertNotNull(added.id());
+    assertNotNull(added.getParameters());
+    assertNotNull(added.track());
+  }
+
+  /** Test that a kept sender reports no track once its track was removed. */
+  @Test
+  @SmallTest
+  public void testKeptSenderFollowsItsNativeTrack() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack track = factory.createAudioTrack("audio", source);
+    RtpSender sender = pc.addTrack(track);
+
+    assertTrue(pc.removeTrack(sender));
+    pc.getSenders();
+
+    assertNull(sender.track());
+  }
+
+  /** Test that removing the track of a sender makes every object of that sender give it up. */
+  @Test
+  @SmallTest
+  public void testRemoveTrackReleasesTheSendersTrack() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack track = factory.createAudioTrack("audio", source);
+    RtpTransceiver transceiver = pc.addTransceiver(track);
+    RtpSender sender = pc.getSenders().get(0);
+    MediaStreamTrack senderTrack = sender.track();
+    MediaStreamTrack transceiverSenderTrack = transceiver.getSender().track();
+    assertNotNull(senderTrack);
+    assertNotNull(transceiverSenderTrack);
+
+    assertTrue(pc.removeTrack(sender));
+
+    assertNull(sender.track());
+    assertNull(transceiver.getSender().track());
+    assertTrue(senderTrack.isDisposed());
+    assertTrue(transceiverSenderTrack.isDisposed());
+    assertFalse(track.isDisposed());
+  }
+
+  /** Test that removing the track of a sender does not dispose a track the application owns. */
+  @Test
+  @SmallTest
+  public void testRemoveTrackLeavesATrackTheApplicationOwns() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack first = factory.createAudioTrack("first", source);
+    AudioTrack second = factory.createAudioTrack("second", source);
+    RtpSender sender = pc.addTrack(first);
+    assertTrue(sender.setTrack(second, false));
+
+    assertTrue(pc.removeTrack(sender));
+
+    assertNull(sender.track());
+    assertFalse(second.isDisposed());
+  }
+
+  /**
+   * Test that a kept sender reports a track that was set through another RtpSender object of
+   * the same native sender.
+   */
+  @Test
+  @SmallTest
+  public void testKeptSenderFollowsATrackSetThroughAnotherObject() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack first = factory.createAudioTrack("first", source);
+    AudioTrack second = factory.createAudioTrack("second", source);
+    RtpTransceiver transceiver = pc.addTransceiver(first);
+    assertEquals("first", transceiver.getSender().track().id());
+
+    // The sender in this list is another object of the transceiver's native sender.
+    assertTrue(pc.getSenders().get(0).setTrack(second, false));
+    pc.getTransceivers();
+
+    assertEquals("second", transceiver.getSender().track().id());
+  }
+
+  /**
+   * Test that a listing of senders that was read before setTrack() does not replace the track
+   * that setTrack() set, nor dispose it.
+   */
+  @Test
+  @SmallTest
+  public void testStaleListingDoesNotReplaceANewerTrack() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack first = factory.createAudioTrack("first", source);
+    AudioTrack second = factory.createAudioTrack("second", source);
+    RtpTransceiver transceiver = pc.addTransceiver(first);
+    RtpSender sender = pc.getSenders().get(0);
+    // Stands in for the object of a listing that was read while the sender still had `first`.
+    RtpSender stale = transceiver.getSender();
+    int versionBefore = sender.trackVersion();
+
+    assertTrue(sender.setTrack(second, true));
+
+    assertNull(sender.adoptTrackOf(stale, versionBefore));
+    assertSame(second, sender.track());
+    assertFalse(second.isDisposed());
+    assertEquals("first", stale.track().id());
   }
 }
