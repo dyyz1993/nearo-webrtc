@@ -32,6 +32,12 @@
             delegates;
 
 - (instancetype)initWithAudioSession:(id)audioSession;
+- (int)incrementActivationCount;
+- (NSInteger)decrementActivationCount;
+- (void)handleInterruptionNotification:(NSNotification *)notification;
+- (void)handleMediaServicesWereLost:(NSNotification *)notification;
+- (void)handleMediaServicesWereReset:(NSNotification *)notification;
+- (void)handleApplicationDidBecomeActive:(NSNotification *)notification;
 
 @end
 
@@ -44,6 +50,96 @@
 @implementation MockAVAudioSession
 @synthesize outputVolume = _outputVolume;
 @end
+
+// Records the activation changes RTCAudioSession makes on the system session.
+@interface RecordingAVAudioSession : MockAVAudioSession
+
+@property(nonatomic, readonly) NSMutableArray<NSNumber *> *setActiveCalls;
+@property(nonatomic, readonly) NSMutableArray<NSNumber *> *setActiveOptions;
+@property(nonatomic, strong) NSError *setActiveError;
+
+- (BOOL)setActive:(BOOL)active
+      withOptions:(AVAudioSessionSetActiveOptions)options
+            error:(NSError **)outError;
+
+@end
+
+@implementation RecordingAVAudioSession
+
+@synthesize setActiveCalls = _setActiveCalls;
+@synthesize setActiveOptions = _setActiveOptions;
+@synthesize setActiveError = _setActiveError;
+
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _setActiveCalls = [NSMutableArray array];
+    _setActiveOptions = [NSMutableArray array];
+  }
+  return self;
+}
+
+- (BOOL)setActive:(BOOL)active
+      withOptions:(AVAudioSessionSetActiveOptions)options
+            error:(NSError **)outError {
+  [_setActiveCalls addObject:@(active)];
+  [_setActiveOptions addObject:@(options)];
+  if (_setActiveError) {
+    if (outError) {
+      *outError = _setActiveError;
+    }
+    return NO;
+  }
+  return YES;
+}
+
+@end
+
+// Counts the interruption ends and media services events RTCAudioSession
+// reports.
+@interface RTCAudioSessionEventCounter
+    : NSObject <RTC_OBJC_TYPE (RTCAudioSessionDelegate)>
+
+@property(nonatomic, readonly) int interruptionEnds;
+@property(nonatomic, readonly) int mediaServicesLosses;
+@property(nonatomic, readonly) int mediaServicesResets;
+@property(nonatomic, readonly) BOOL activeAtReset;
+
+@end
+
+@implementation RTCAudioSessionEventCounter
+
+@synthesize interruptionEnds = _interruptionEnds;
+@synthesize mediaServicesLosses = _mediaServicesLosses;
+@synthesize mediaServicesResets = _mediaServicesResets;
+@synthesize activeAtReset = _activeAtReset;
+
+- (void)audioSessionDidEndInterruption:(RTC_OBJC_TYPE(RTCAudioSession) *)session
+                   shouldResumeSession:(BOOL)shouldResumeSession {
+  _interruptionEnds++;
+}
+
+- (void)audioSessionMediaServerTerminated:(RTC_OBJC_TYPE(RTCAudioSession) *)session {
+  _mediaServicesLosses++;
+}
+
+- (void)audioSessionMediaServerReset:(RTC_OBJC_TYPE(RTCAudioSession) *)session {
+  _mediaServicesResets++;
+  _activeAtReset = session.isActive;
+}
+
+@end
+
+static NSNotification *InterruptionNotification(AVAudioSessionInterruptionType type) {
+  NSMutableDictionary *userInfo =
+      [NSMutableDictionary dictionaryWithObject:@(type) forKey:AVAudioSessionInterruptionTypeKey];
+  if (type == AVAudioSessionInterruptionTypeEnded) {
+    userInfo[AVAudioSessionInterruptionOptionKey] = @(AVAudioSessionInterruptionOptionShouldResume);
+  }
+  return [NSNotification notificationWithName:AVAudioSessionInterruptionNotification
+                                        object:nil
+                                      userInfo:userInfo];
+}
 
 @interface RTCAudioSessionTestDelegate
     : NSObject <RTC_OBJC_TYPE (RTCAudioSessionDelegate)>
@@ -328,6 +424,154 @@
 
   [mockAVAudioSession stopMocking];
   [mockAudioSession stopMocking];
+}
+
+// At activation count 0 the app manages the session's activation, so the
+// system events leave it alone. Delegates still hear of every event.
+- (void)testInterruptionEndAtActivationCountZeroDoesNotDeactivate {
+  RecordingAVAudioSession *avSession = [[RecordingAVAudioSession alloc] init];
+  RTC_OBJC_TYPE(RTCAudioSession) *session =
+      [[RTC_OBJC_TYPE(RTCAudioSession) alloc] initWithAudioSession:avSession];
+  RTCAudioSessionEventCounter *counter = [[RTCAudioSessionEventCounter alloc] init];
+  [session addDelegate:counter];
+  XCTAssertEqual(session.activationCount, 0);
+
+  [session handleInterruptionNotification:InterruptionNotification(
+                                              AVAudioSessionInterruptionTypeBegan)];
+  [session handleInterruptionNotification:InterruptionNotification(
+                                              AVAudioSessionInterruptionTypeEnded)];
+
+  XCTAssertEqual(avSession.setActiveCalls.count, 0u);
+  XCTAssertEqual(counter.interruptionEnds, 1);
+  XCTAssertFalse(session.isInterrupted);
+}
+
+- (void)testMediaServicesEventsAtActivationCountZeroDoNotDeactivate {
+  RecordingAVAudioSession *avSession = [[RecordingAVAudioSession alloc] init];
+  RTC_OBJC_TYPE(RTCAudioSession) *session =
+      [[RTC_OBJC_TYPE(RTCAudioSession) alloc] initWithAudioSession:avSession];
+  RTCAudioSessionEventCounter *counter = [[RTCAudioSessionEventCounter alloc] init];
+  [session addDelegate:counter];
+
+  NSNotification *note = [NSNotification notificationWithName:@"" object:nil];
+  [session handleMediaServicesWereLost:note];
+  [session handleMediaServicesWereReset:note];
+
+  XCTAssertEqual(avSession.setActiveCalls.count, 0u);
+  XCTAssertEqual(counter.mediaServicesLosses, 1);
+  XCTAssertEqual(counter.mediaServicesResets, 1);
+}
+
+- (void)testAppActiveWhileInterruptedAtActivationCountZeroDoesNotDeactivate {
+  RecordingAVAudioSession *avSession = [[RecordingAVAudioSession alloc] init];
+  RTC_OBJC_TYPE(RTCAudioSession) *session =
+      [[RTC_OBJC_TYPE(RTCAudioSession) alloc] initWithAudioSession:avSession];
+  RTCAudioSessionEventCounter *counter = [[RTCAudioSessionEventCounter alloc] init];
+  [session addDelegate:counter];
+
+  [session handleInterruptionNotification:InterruptionNotification(
+                                              AVAudioSessionInterruptionTypeBegan)];
+  [session handleApplicationDidBecomeActive:[NSNotification notificationWithName:@"" object:nil]];
+
+  XCTAssertEqual(avSession.setActiveCalls.count, 0u);
+  XCTAssertEqual(counter.interruptionEnds, 1);
+  XCTAssertFalse(session.isInterrupted);
+}
+
+// An unbalanced deactivation takes the count below 0. That still means no
+// activation through RTCAudioSession, so the session is left alone.
+- (void)testInterruptionEndAtNegativeActivationCountDoesNotDeactivate {
+  RecordingAVAudioSession *avSession = [[RecordingAVAudioSession alloc] init];
+  RTC_OBJC_TYPE(RTCAudioSession) *session =
+      [[RTC_OBJC_TYPE(RTCAudioSession) alloc] initWithAudioSession:avSession];
+  [session decrementActivationCount];
+  XCTAssertEqual(session.activationCount, -1);
+
+  [session handleInterruptionNotification:InterruptionNotification(
+                                              AVAudioSessionInterruptionTypeBegan)];
+  [session handleInterruptionNotification:InterruptionNotification(
+                                              AVAudioSessionInterruptionTypeEnded)];
+
+  XCTAssertEqual(avSession.setActiveCalls.count, 0u);
+}
+
+// With an activation through RTCAudioSession, the session is activated again
+// after the event, as before.
+- (void)testInterruptionEndWithAnActivationReactivates {
+  RecordingAVAudioSession *avSession = [[RecordingAVAudioSession alloc] init];
+  RTC_OBJC_TYPE(RTCAudioSession) *session =
+      [[RTC_OBJC_TYPE(RTCAudioSession) alloc] initWithAudioSession:avSession];
+  [session incrementActivationCount];
+
+  [session handleInterruptionNotification:InterruptionNotification(
+                                              AVAudioSessionInterruptionTypeBegan)];
+  [session handleInterruptionNotification:InterruptionNotification(
+                                              AVAudioSessionInterruptionTypeEnded)];
+
+  XCTAssertEqualObjects(avSession.setActiveCalls, @[ @YES ]);
+  XCTAssertEqualObjects(avSession.setActiveOptions, @[ @0 ]);
+  XCTAssertEqual(session.activationCount, 1);
+  XCTAssertTrue(session.isActive);
+}
+
+- (void)testMediaServicesResetReactivatesBeforeNotifyingDelegates {
+  RecordingAVAudioSession *avSession = [[RecordingAVAudioSession alloc] init];
+  RTC_OBJC_TYPE(RTCAudioSession) *session =
+      [[RTC_OBJC_TYPE(RTCAudioSession) alloc] initWithAudioSession:avSession];
+  RTCAudioSessionEventCounter *counter =
+      [[RTCAudioSessionEventCounter alloc] init];
+  [session addDelegate:counter];
+  [session incrementActivationCount];
+
+  NSNotification *note = [NSNotification notificationWithName:@"" object:nil];
+  [session handleMediaServicesWereReset:note];
+
+  XCTAssertEqualObjects(avSession.setActiveCalls, @[ @YES ]);
+  XCTAssertEqualObjects(avSession.setActiveOptions, @[ @0 ]);
+  XCTAssertEqual(session.activationCount, 1);
+  XCTAssertEqual(counter.mediaServicesResets, 1);
+  XCTAssertTrue(counter.activeAtReset);
+}
+
+- (void)testMediaServicesResetStillNotifiesWhenReactivationFails {
+  RecordingAVAudioSession *avSession = [[RecordingAVAudioSession alloc] init];
+  avSession.setActiveError =
+      [NSError errorWithDomain:@"AVAudioSession"
+                          code:AVAudioSessionErrorCodeCannotInterruptOthers
+                      userInfo:nil];
+  RTC_OBJC_TYPE(RTCAudioSession) *session =
+      [[RTC_OBJC_TYPE(RTCAudioSession) alloc] initWithAudioSession:avSession];
+  RTCAudioSessionEventCounter *counter =
+      [[RTCAudioSessionEventCounter alloc] init];
+  [session addDelegate:counter];
+  [session incrementActivationCount];
+
+  NSNotification *note = [NSNotification notificationWithName:@"" object:nil];
+  [session handleMediaServicesWereReset:note];
+
+  XCTAssertEqualObjects(avSession.setActiveCalls, @[ @YES ]);
+  XCTAssertEqualObjects(avSession.setActiveOptions, @[ @0 ]);
+  XCTAssertEqual(session.activationCount, 1);
+  XCTAssertEqual(counter.mediaServicesResets, 1);
+  XCTAssertFalse(counter.activeAtReset);
+  XCTAssertFalse(session.isActive);
+}
+
+- (void)testAppActiveWithoutInterruptionOnlyNotifies {
+  RecordingAVAudioSession *avSession = [[RecordingAVAudioSession alloc] init];
+  RTC_OBJC_TYPE(RTCAudioSession) *session =
+      [[RTC_OBJC_TYPE(RTCAudioSession) alloc] initWithAudioSession:avSession];
+  RTCAudioSessionEventCounter *counter =
+      [[RTCAudioSessionEventCounter alloc] init];
+  [session addDelegate:counter];
+  [session incrementActivationCount];
+
+  NSNotification *note = [NSNotification notificationWithName:@"" object:nil];
+  [session handleApplicationDidBecomeActive:note];
+
+  XCTAssertEqual(avSession.setActiveCalls.count, 0u);
+  XCTAssertEqual(session.activationCount, 1);
+  XCTAssertEqual(counter.interruptionEnds, 1);
 }
 
 - (void)testAudioVolumeDidNotify {

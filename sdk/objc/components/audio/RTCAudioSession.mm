@@ -826,19 +826,25 @@ ABSL_CONST_INIT thread_local bool mutex_locked = false;
 }
 
 - (void)updateAudioSessionAfterEvent {
-  BOOL shouldActivate = self.activationCount > 0;
-  AVAudioSessionSetActiveOptions options = shouldActivate ?
-      0 :
-      AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation;
+  // With no activation through this class, the app manages the audio
+  // session's activation itself. Deactivating here would interrupt its audio,
+  // tell other apps to resume, and stop a running audio engine before the
+  // delegates hear of the event. At an interruption end and after a media
+  // services reset the system has already deactivated the session, so there
+  // is nothing to undo either. The count is read once because another thread
+  // can change it, and an unbalanced deactivation can take it below 0.
+  int activationCount = self.activationCount;
+  if (activationCount <= 0) {
+    RTCLog(@"Leaving the session activation to the app, activation count is %d",
+           activationCount);
+    return;
+  }
   NSError *error = nil;
-  if ([self.session setActive:shouldActivate
-                  withOptions:options
-                        error:&error]) {
-    self.isActive = shouldActivate;
-     RTCLogError(@"Did set session active to %d", shouldActivate);
+  if ([self.session setActive:YES withOptions:0 error:&error]) {
+    self.isActive = YES;
+    RTCLog(@"Did set session active to 1");
   } else {
-    RTCLogError(@"Failed to set session active to %d. Error:%@",
-                shouldActivate,
+    RTCLogError(@"Failed to set session active to 1. Error:%@",
                 error.localizedDescription);
   }
 }

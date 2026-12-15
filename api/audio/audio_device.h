@@ -377,14 +377,16 @@ class AudioDeviceObserver {
   // RTCAudioSession sends one each time the app becomes active, each time the
   // app reports a CallKit activation to it, and when the session is activated
   // through it while interrupted. So an end can arrive without a matching
-  // begin. By then RTCAudioSession has already activated or deactivated the
-  // session according to its activation count.
+  // begin. When the system ends an interruption or the app becomes active
+  // while interrupted, RTCAudioSession tries to reactivate the session if
+  // its activation count is positive. Otherwise it leaves activation alone.
+  // This callback does not guarantee an active session.
   // `should_resume` is the system's AVAudioSessionInterruptionOptionShouldResume
   // hint. True means the app may resume audio now, for example after a phone
   // call ends. False means the system leaves resuming to the user, for example
   // after the user started music in another app. The ends RTCAudioSession sends
-  // on its own always pass true. The ADM restarts the engine whatever the
-  // value.
+  // on its own always pass true. The ADM clears its interruption state
+  // regardless of this hint.
   virtual void OnAudioSessionInterruptionBegan(uint32_t reason) {}
   virtual void OnAudioSessionInterruptionEnded(bool should_resume) {}
 
@@ -397,8 +399,9 @@ class AudioDeviceObserver {
   // - Every audio object created before the reset no longer works, including
   //   the engine and its nodes.
   // - The audio session lost its category, mode and options. RTCAudioSession
-  //   has already activated the session if its activation count is above 0,
-  //   and deactivated it otherwise, but has not restored the configuration.
+  //   tries to reactivate the session if its activation count is positive
+  //   and otherwise leaves activation alone. It reports the reset even if
+  //   activation fails. It does not restore the configuration.
   // - The ADM does not react to the reset. Its state still says the engine is
   //   running as before, so audio stays dead until something rebuilds the
   //   engine.

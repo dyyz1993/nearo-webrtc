@@ -221,8 +221,15 @@ RTC_OBJC_EXPORT
  */
 @property(nonatomic) BOOL ignoresPreferredAttributeConfigurationErrors;
 
-/** Number of times setActive:YES has succeeded without a balanced call to
- *  setActive:NO.
+/** Balance of successful setActive:YES calls and matching setActive:NO
+ *  calls. External activations reported through audioSessionDidActivate:
+ *  also increment the count. audioSessionDidDeactivate: decrements it.
+ *
+ *  When the system ends an interruption, media services are lost or reset,
+ *  or the app becomes active while interrupted, RTCAudioSession attempts
+ *  to reactivate the session only if this count is positive. At zero or
+ *  below it leaves activation unchanged. Delegates receive the event even
+ *  if reactivation fails.
  */
 @property(nonatomic, readonly) int activationCount;
 
