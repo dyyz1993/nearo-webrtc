@@ -97,6 +97,18 @@ static webrtc::Environment CreateDefaultEnvironment() {
 @synthesize nativeAudioDeviceModule = _nativeAudioDeviceModule;
 @synthesize audioDeviceModule = _audioDeviceModule;
 
+- (void)dealloc {
+  if (_nativeAudioDeviceModule && _workerThread) {
+    // The media engine terminates audio on the worker and may release its
+    // reference there before this factory drops its own. Keep the module
+    // alive through shutdown, then release our last reference on that same
+    // worker, which drains posted tasks before it exits.
+    _nativeFactory = nullptr;
+    _audioDeviceModule = nil;
+    _workerThread->PostTask([adm = std::move(_nativeAudioDeviceModule)] {});
+  }
+}
+
 - (instancetype)init {
   webrtc::PeerConnectionFactoryDependencies dependencies;
   dependencies.audio_encoder_factory =

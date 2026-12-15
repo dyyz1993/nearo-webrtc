@@ -263,6 +263,23 @@
   XCTAssertTrue(true, "Expect test does not crash");
 }
 
+- (void)testAudioEngineFactoryLifetime {
+  __weak RTC_OBJC_TYPE(RTCPeerConnectionFactory) *weakFactory;
+  @autoreleasepool {
+    RTC_OBJC_TYPE(RTCPeerConnectionFactory) *factory =
+        [[RTC_OBJC_TYPE(RTCPeerConnectionFactory) alloc]
+            initWithAudioDeviceModuleType:RTC_OBJC_TYPE(RTCAudioDeviceModuleTypeAudioEngine)
+                    bypassVoiceProcessing:NO
+                           encoderFactory:nil
+                           decoderFactory:nil
+                    audioProcessingModule:nil];
+    weakFactory = factory;
+    XCTAssertNotNil(factory.audioDeviceModule);
+  }
+  // Destruction of the engine ADM checks that it runs on its worker.
+  XCTAssertNil(weakFactory);
+}
+
 - (void)testAudioSourceLifetime {
   @autoreleasepool {
     RTC_OBJC_TYPE(RTCPeerConnectionFactory) * factory;
