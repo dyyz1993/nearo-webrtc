@@ -458,12 +458,12 @@ public class JavaAudioDeviceModule implements AudioDeviceModule {
   }
 
   /** Returns whether the audio input is configured to capture stereo. */
-  public boolean useStereoInput() {
+  public boolean isStereoInput() {
     return useStereoInput;
   }
 
   /** Returns whether the audio output is configured to play out stereo. */
-  public boolean useStereoOutput() {
+  public boolean isStereoOutput() {
     return useStereoOutput;
   }
 
