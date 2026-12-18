@@ -8,6 +8,8 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <limits>
+
 #import <Foundation/Foundation.h>
 #import <OCMock/OCMock.h>
 #import <XCTest/XCTest.h>
@@ -112,6 +114,135 @@ id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)> CreateErrorEncoderFactory() {
 }
 
 @end
+
+@interface RTCVideoEncoderFake : NSObject <RTC_OBJC_TYPE (RTCVideoEncoder)>
+
+@property(nonatomic, readonly) NSInteger resolutionAlignment;
+@property(nonatomic, readonly) BOOL applyAlignmentToAllSimulcastLayers;
+@property(nonatomic, readonly) BOOL supportsNativeHandle;
+
+- (instancetype)init NS_UNAVAILABLE;
+- (instancetype)initWithResolutionAlignment:(NSInteger)alignment
+                  applyToAllSimulcastLayers:(BOOL)apply
+                       supportsNativeHandle:(BOOL)supportsNativeHandle
+    NS_DESIGNATED_INITIALIZER;
+
+@end
+
+@implementation RTCVideoEncoderFake {
+  NSInteger _resolutionAlignment;
+  BOOL _applyAlignmentToAllSimulcastLayers;
+  BOOL _supportsNativeHandle;
+}
+
+- (instancetype)initWithResolutionAlignment:(NSInteger)alignment
+                  applyToAllSimulcastLayers:(BOOL)apply
+                       supportsNativeHandle:(BOOL)supportsNativeHandle {
+  self = [super init];
+  if (self) {
+    _resolutionAlignment = alignment;
+    _applyAlignmentToAllSimulcastLayers = apply;
+    _supportsNativeHandle = supportsNativeHandle;
+  }
+  return self;
+}
+
+- (void)setCallback:(nullable RTCVideoEncoderCallback)callback {
+}
+
+- (NSInteger)startEncodeWithSettings:
+                 (RTC_OBJC_TYPE(RTCVideoEncoderSettings) *)settings
+                       numberOfCores:(int)numberOfCores {
+  return WEBRTC_VIDEO_CODEC_OK;
+}
+
+- (NSInteger)releaseEncoder {
+  return WEBRTC_VIDEO_CODEC_OK;
+}
+
+- (NSInteger)encode:(RTC_OBJC_TYPE(RTCVideoFrame) *)frame
+    codecSpecificInfo:(nullable id<RTC_OBJC_TYPE(RTCCodecSpecificInfo)>)info
+           frameTypes:(NSArray<NSNumber *> *)frameTypes {
+  return WEBRTC_VIDEO_CODEC_OK;
+}
+
+- (int)setBitrate:(uint32_t)bitrateKbit framerate:(uint32_t)framerate {
+  return WEBRTC_VIDEO_CODEC_OK;
+}
+
+- (NSString *)implementationName {
+  return @"FakeEncoder";
+}
+
+- (nullable RTC_OBJC_TYPE(RTCVideoEncoderQpThresholds) *)scalingSettings {
+  return nil;
+}
+
+- (NSInteger)resolutionAlignment {
+  return _resolutionAlignment;
+}
+
+- (BOOL)applyAlignmentToAllSimulcastLayers {
+  return _applyAlignmentToAllSimulcastLayers;
+}
+
+- (BOOL)supportsNativeHandle {
+  return _supportsNativeHandle;
+}
+
+@end
+
+@interface RTCVideoEncoderWithHardwareFlagFake : RTCVideoEncoderFake
+
+@property(nonatomic, readonly) BOOL isHardwareAccelerated;
+
+- (instancetype)initWithResolutionAlignment:(NSInteger)alignment
+                  applyToAllSimulcastLayers:(BOOL)apply
+                       supportsNativeHandle:(BOOL)supportsNativeHandle
+    NS_UNAVAILABLE;
+- (instancetype)initWithResolutionAlignment:(NSInteger)alignment
+                  applyToAllSimulcastLayers:(BOOL)apply
+                       supportsNativeHandle:(BOOL)supportsNativeHandle
+                      isHardwareAccelerated:(BOOL)isHardwareAccelerated
+    NS_DESIGNATED_INITIALIZER;
+
+@end
+
+@implementation RTCVideoEncoderWithHardwareFlagFake {
+  BOOL _isHardwareAccelerated;
+}
+
+- (instancetype)initWithResolutionAlignment:(NSInteger)alignment
+                  applyToAllSimulcastLayers:(BOOL)apply
+                       supportsNativeHandle:(BOOL)supportsNativeHandle
+                      isHardwareAccelerated:(BOOL)isHardwareAccelerated {
+  self = [super initWithResolutionAlignment:alignment
+                  applyToAllSimulcastLayers:apply
+                       supportsNativeHandle:supportsNativeHandle];
+  if (self) {
+    _isHardwareAccelerated = isHardwareAccelerated;
+  }
+  return self;
+}
+
+- (BOOL)isHardwareAccelerated {
+  return _isHardwareAccelerated;
+}
+
+@end
+
+id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)> CreateEncoderFactoryReturningEncoder(
+    id<RTC_OBJC_TYPE(RTCVideoEncoder)> encoder) {
+  id encoderFactoryMock =
+      OCMProtocolMock(@protocol(RTC_OBJC_TYPE(RTCVideoEncoderFactory)));
+  RTC_OBJC_TYPE(RTCVideoCodecInfo) *supported =
+      [[RTC_OBJC_TYPE(RTCVideoCodecInfo) alloc] initWithName:@"H264"
+                                                  parameters:nil];
+  OCMStub([encoderFactoryMock supportedCodecs]).andReturn(@[ supported ]);
+  OCMStub([encoderFactoryMock implementations]).andReturn(@[ supported ]);
+  OCMStub([encoderFactoryMock createEncoder:[OCMArg any]]).andReturn(encoder);
+  return encoderFactoryMock;
+}
 
 std::unique_ptr<webrtc::VideoEncoder> GetObjCEncoder(
     id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)> factory) {
@@ -260,6 +391,91 @@ std::unique_ptr<webrtc::VideoEncoder> GetObjCEncoder(
       encoder_factory.GetImplementations();
   EXPECT_EQ(supportedFormats.size(), 1u);
   EXPECT_EQ(supportedFormats[0].name, "H264");
+}
+
+- (void)testGetEncoderInfoForwardsPositiveResolutionAlignmentAndFlags {
+  RTCVideoEncoderFake *objcEncoder =
+      [[RTCVideoEncoderFake alloc] initWithResolutionAlignment:16
+                                     applyToAllSimulcastLayers:YES
+                                          supportsNativeHandle:NO];
+  std::unique_ptr<webrtc::VideoEncoder> encoder =
+      GetObjCEncoder(CreateEncoderFactoryReturningEncoder(objcEncoder));
+
+  webrtc::VideoEncoder::EncoderInfo info = encoder->GetEncoderInfo();
+  XCTAssertEqual(info.requested_resolution_alignment, 16u);
+  XCTAssertTrue(info.apply_alignment_to_all_simulcast_layers);
+  XCTAssertFalse(info.supports_native_handle);
+}
+
+- (void)testGetEncoderInfoClampsOverflowResolutionAlignment {
+  if (sizeof(NSInteger) <= sizeof(uint32_t)) {
+    return;
+  }
+  RTCVideoEncoderFake *objcEncoder =
+      [[RTCVideoEncoderFake alloc] initWithResolutionAlignment:NSIntegerMax
+                                     applyToAllSimulcastLayers:NO
+                                          supportsNativeHandle:YES];
+  std::unique_ptr<webrtc::VideoEncoder> encoder =
+      GetObjCEncoder(CreateEncoderFactoryReturningEncoder(objcEncoder));
+
+  webrtc::VideoEncoder::EncoderInfo info = encoder->GetEncoderInfo();
+  XCTAssertEqual(info.requested_resolution_alignment,
+                 std::numeric_limits<uint32_t>::max());
+}
+
+- (void)testGetEncoderInfoDefaultsNonPositiveResolutionAlignmentToOne {
+  RTCVideoEncoderFake *zeroAlignmentEncoder =
+      [[RTCVideoEncoderFake alloc] initWithResolutionAlignment:0
+                                     applyToAllSimulcastLayers:NO
+                                          supportsNativeHandle:YES];
+  std::unique_ptr<webrtc::VideoEncoder> zeroEncoder = GetObjCEncoder(
+      CreateEncoderFactoryReturningEncoder(zeroAlignmentEncoder));
+  XCTAssertEqual(zeroEncoder->GetEncoderInfo().requested_resolution_alignment,
+                 1u);
+
+  RTCVideoEncoderFake *negativeAlignmentEncoder =
+      [[RTCVideoEncoderFake alloc] initWithResolutionAlignment:-4
+                                     applyToAllSimulcastLayers:NO
+                                          supportsNativeHandle:YES];
+  std::unique_ptr<webrtc::VideoEncoder> negativeEncoder = GetObjCEncoder(
+      CreateEncoderFactoryReturningEncoder(negativeAlignmentEncoder));
+  XCTAssertEqual(
+      negativeEncoder->GetEncoderInfo().requested_resolution_alignment, 1u);
+}
+
+- (void)testGetEncoderInfoDefaultsIsHardwareAcceleratedToTrueWhenUnimplemented {
+  RTCVideoEncoderFake *objcEncoder =
+      [[RTCVideoEncoderFake alloc] initWithResolutionAlignment:1
+                                     applyToAllSimulcastLayers:NO
+                                          supportsNativeHandle:YES];
+  XCTAssertFalse(
+      [objcEncoder respondsToSelector:@selector(isHardwareAccelerated)]);
+  std::unique_ptr<webrtc::VideoEncoder> encoder =
+      GetObjCEncoder(CreateEncoderFactoryReturningEncoder(objcEncoder));
+
+  XCTAssertTrue(encoder->GetEncoderInfo().is_hardware_accelerated);
+}
+
+- (void)testGetEncoderInfoForwardsIsHardwareAccelerated {
+  RTCVideoEncoderWithHardwareFlagFake *softwareEncoder =
+      [[RTCVideoEncoderWithHardwareFlagFake alloc]
+          initWithResolutionAlignment:1
+            applyToAllSimulcastLayers:NO
+                 supportsNativeHandle:NO
+                isHardwareAccelerated:NO];
+  std::unique_ptr<webrtc::VideoEncoder> wrappedSoftware =
+      GetObjCEncoder(CreateEncoderFactoryReturningEncoder(softwareEncoder));
+  XCTAssertFalse(wrappedSoftware->GetEncoderInfo().is_hardware_accelerated);
+
+  RTCVideoEncoderWithHardwareFlagFake *hardwareEncoder =
+      [[RTCVideoEncoderWithHardwareFlagFake alloc]
+          initWithResolutionAlignment:1
+            applyToAllSimulcastLayers:NO
+                 supportsNativeHandle:YES
+                isHardwareAccelerated:YES];
+  std::unique_ptr<webrtc::VideoEncoder> wrappedHardware =
+      GetObjCEncoder(CreateEncoderFactoryReturningEncoder(hardwareEncoder));
+  XCTAssertTrue(wrappedHardware->GetEncoderInfo().is_hardware_accelerated);
 }
 
 @end

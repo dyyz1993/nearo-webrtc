@@ -10,6 +10,7 @@
 
 #include "sdk/objc/native/src/objc_video_encoder_factory.h"
 
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -113,11 +114,23 @@ class ObjCVideoEncoder : public VideoEncoder {
         ScalingSettings(qp_thresholds.low, qp_thresholds.high) :
         ScalingSettings::kOff;
 
-    info.requested_resolution_alignment = encoder_.resolutionAlignment > 0 ?: 1;
+    NSInteger alignment = encoder_.resolutionAlignment;
+    if (alignment > 0) {
+      info.requested_resolution_alignment =
+          static_cast<uint64_t>(alignment) >
+                  std::numeric_limits<uint32_t>::max() ?
+              std::numeric_limits<uint32_t>::max() :
+              static_cast<uint32_t>(alignment);
+    } else {
+      info.requested_resolution_alignment = 1;
+    }
     info.apply_alignment_to_all_simulcast_layers =
         encoder_.applyAlignmentToAllSimulcastLayers;
     info.supports_native_handle = encoder_.supportsNativeHandle;
-    info.is_hardware_accelerated = true;
+    info.is_hardware_accelerated =
+        [encoder_ respondsToSelector:@selector(isHardwareAccelerated)] ?
+        encoder_.isHardwareAccelerated :
+        true;
     return info;
   }
 
