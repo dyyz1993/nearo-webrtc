@@ -1,0 +1,41 @@
+# Copyright (c) 2026 The WebRTC project authors. All Rights Reserved.
+#
+# Use of this source code is governed by a BSD-style license
+# that can be found in the LICENSE file in the root of the source
+# tree. An additional intellectual property rights grant can be found
+# in the file PATENTS.  All contributing project authors may
+# be found in the AUTHORS file in the root of the source tree.
+
+import("../../webrtc.gni")
+
+rtc_library("multipath") {
+  sources = [
+    "path_selector.cc",
+    "path_selector.h",
+    "path_stability.cc",
+    "path_stability.h",
+    "path_types.h",
+    "quality_policy.cc",
+    "quality_policy.h",
+    "simulated_pipeline.cc",
+    "simulated_pipeline.h",
+  ]
+}
+
+if (rtc_include_tests) {
+  rtc_test("multipath_unittests") {
+    sources = [ "multipath_unittest.cc" ]
+    deps = [
+      ":multipath",
+      "../../test:test_main",
+      "../../test:test_support",
+      "//testing/gtest",
+    ]
+  }
+
+  rtc_executable("multipath_simulated_pipeline") {
+    testonly = true
+    sources = [ "simulated_pipeline_main.cc" ]
+    deps = [ ":multipath" ]
+  }
+}
