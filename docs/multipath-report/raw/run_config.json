@@ -1,0 +1,9 @@
+{
+  "seed": 7,
+  "duration_policy": "scenario defaults (loss20 24 s, sweep 24 s, direct_blackhole 20 s, shared_uplink 20 s); no --duration_ms passed",
+  "groups": {
+    "groupD": {"flags": "", "command": "multipath_e2e_harness --out_dir=<raw>/groupD/<scenario> --seed=7  <scenario>", "note": "Nearo multipath, default 20 relays (up to 10 active), --dump=10"},
+    "groupC": {"flags": "--relays=1 --no_augment", "command": "multipath_e2e_harness --out_dir=<raw>/groupC/<scenario> --seed=7 --relays=1 --no_augment <scenario>", "note": "single optimized path, 1 standby relay"},
+    "groupA": {"flags": "--relays=1 --no_augment --no_direct", "command": "multipath_e2e_harness --out_dir=<raw>/groupA/<scenario> --seed=7 --relays=1 --no_augment --no_direct <scenario>", "note": "stock single path, 1 relay, no direct path"}
+  }
+}

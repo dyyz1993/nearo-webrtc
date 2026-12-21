@@ -1,0 +1,15 @@
+=== direct_blackhole (VP9, simulated time, 20.4 s session, 5.2 s wall clock) ===
+connect: first path ready   470 ms, first frame  1057 ms (1.06 s) on 'relay-0'
+candidates: 1 relays, rtt 64-64 ms, capacity 7711-7711 kbps, usable rtt span 0 ms
+selection: up to 1 active (1 in the first second), rtt span 0 ms, loss median 0.000 of 0.000 candidates
+evictions: 0 (0 for loss alone)
+  1080p    1.1-  20.4 s:  21.5 fps (steady  21.5), hitches 146, freezes 4, max gap 133 ms, latency avg 0 p95 0 ms, peak 2964 kbps
+input: sent 1225, received 1223, expired 0, latency p50 33 p99 34 max 34 ms
+wire: 0 packets lost, 0 recovered by parity, 0 frames repaired, 5 incomplete, 9 stale dropped
+queue: 0 packets left (0 ms), reassembler: 423 released, 418 complete, hold max 60 ms
+decode: 416 decoded (2 key), 0 dropped by receiver, 1 freezes, jitter buffer 71 ms
+parity: 1013 packets sent, 0 groups went out short
+frames: 613 captured, 423 encoded, 416 displayed (189 dropped by sender)
+decode: 416 decoded (2 key), 0 dropped by receiver, 1 freezes, jitter buffer 71 ms
+parity: 1013 packets sent, 0 groups went out short
+checks: 5 of 5 passed
