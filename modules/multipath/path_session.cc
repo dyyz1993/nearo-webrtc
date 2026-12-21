@@ -1,0 +1,792 @@
+/*
+ *  Copyright (c) 2026 The WebRTC project authors. All Rights Reserved.
+ *
+ *  Use of this source code is governed by a BSD-style license
+ *  that can be found in the LICENSE file in the root of the source
+ *  tree.  An additional intellectual property grant can be found
+ *  in the file PATENTS.  All contributing project authors may
+ *  be found in the AUTHORS file in the root of the source tree.
+ */
+
+#include "modules/multipath/path_session.h"
+
+#include <algorithm>
+#include <utility>
+
+#include "api/media_types.h"
+#include "call/call.h"
+#include "modules/rtp_rtcp/include/rtp_header_extension_map.h"
+#include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
+#include "rtc_base/checks.h"
+#include "rtc_base/copy_on_write_buffer.h"
+#include "rtc_base/network/sent_packet.h"
+
+namespace webrtc {
+namespace multipath {
+namespace {
+
+constexpr TimeDelta kRtcpDedupeWindow = TimeDelta::Millis(400);
+constexpr int64_t kQueuePushbackStartMs = 100;
+constexpr double kQueueEwmaGain = 0.3;
+constexpr TimeDelta kPathTick = TimeDelta::Millis(5);
+
+uint64_t Fnv1a(std::span<const uint8_t> data) {
+  uint64_t hash = 1469598103934665603ull;
+  for (const uint8_t byte : data) {
+    hash ^= byte;
+    hash *= 1099511628211ull;
+  }
+  return hash;
+}
+
+int16_t SequenceDistance(uint16_t sequence, uint16_t reference) {
+  return static_cast<int16_t>(static_cast<uint16_t>(sequence - reference));
+}
+
+PathScheduler::Config SchedulerConfig(const MultipathSessionConfig& config) {
+  PathScheduler::Config scheduler = config.scheduler;
+  scheduler.media_payload_type = config.send_media_payload_type;
+  scheduler.rtx_payload_type = config.send_rtx_payload_type;
+  scheduler.media_ssrc = config.send_media_ssrc;
+  return scheduler;
+}
+
+}  // namespace
+
+MultipathSession::MultipathSession(MultipathSessionConfig config)
+    : config_(std::move(config)),
+      link_(config_.link),
+      controller_(config_.controller, config_.field_trials, this),
+      scheduler_(
+          SchedulerConfig(config_),
+          PathScheduler::Callbacks{
+              .send =
+                  [this](const std::string& path_id, PathFrameType type,
+                         std::span<const uint8_t> payload) {
+                    return SendOnPath(path_id, type, payload);
+                  },
+              .on_rtp_sent = [this](const PacketOptions& options,
+                                    size_t size) {
+                if (config_.call == nullptr) {
+                  return;
+                }
+                PacketInfo info;
+                info.included_in_feedback = options.included_in_feedback;
+                info.included_in_allocation = options.included_in_allocation;
+                info.is_media = options.is_media;
+                info.packet_size_bytes = size;
+                info.packet_type = PacketType::kData;
+                config_.call->OnSentPacket(
+                    SentPacketInfo(options.packet_id,
+                                   config_.clock->CurrentTime().ms(), info));
+              }}),
+      reassembler_(
+          config_.reassembler,
+          [this](std::span<const uint8_t> rtp, Timestamp arrival,
+                 bool recovered) {
+            DeliverRtp(rtp, arrival, recovered);
+          }),
+      network_controller_factory_() {
+  network_controller_factory_.set_rate_source(this);
+  RTC_DCHECK(config_.queue);
+  RTC_DCHECK(config_.clock);
+  RTC_DCHECK(link_);
+}
+
+MultipathSession::~MultipathSession() {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  control_task_.Stop();
+}
+
+auto MultipathSession::Path(const std::string& path_id) -> PathState& {
+  return paths_[path_id];
+}
+
+// webrtc::Transport -------------------------------------------------------
+
+bool MultipathSession::SendRtp(std::span<const uint8_t> packet,
+                               const PacketOptions& options) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  if (stopped_) {
+    return false;
+  }
+  const Timestamp now = config_.clock->CurrentTime();
+  scheduler_.EnqueueRtp(packet, options, now);
+  Pump(now);
+  return true;
+}
+
+bool MultipathSession::SendRtcp(std::span<const uint8_t> packet,
+                                const PacketOptions& options) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  if (stopped_) {
+    return false;
+  }
+  const Timestamp now = config_.clock->CurrentTime();
+  scheduler_.EnqueueRtcp(packet, now);
+  // RTCP leaves at once; without a pump it would wait for the next tick.
+  Pump(now);
+  return true;
+}
+
+// Session control ---------------------------------------------------------
+
+void MultipathSession::AddCandidatePath(const std::string& path_id,
+                                        bool is_direct) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  Path(path_id);
+  controller_.AddCandidate(path_id, is_direct);
+}
+
+void MultipathSession::Start() {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  RTC_DCHECK(!started_);
+  started_ = true;
+  const Timestamp now = config_.clock->CurrentTime();
+  session_epoch_us_ = now.us();
+  connect_start_ = now;
+  controller_.Start(now);
+  ApplyControllerOutput();
+  UpdateSnapshot();
+  // Path state transitions (handshake steps, probe steps) have to happen
+  // on time, so they run every few milliseconds. The full control pass,
+  // with selection and rate control, runs every `control_interval_ms`.
+  const int ticks_per_control = std::max<int>(
+      1, config_.control_interval_ms / static_cast<int>(kPathTick.ms()));
+  control_task_ = RepeatingTaskHandle::Start(
+      config_.queue,
+      [this, ticks = 0, ticks_per_control]() mutable -> TimeDelta {
+        const Timestamp now = config_.clock->CurrentTime();
+        controller_.FastTick(now);
+        if (++ticks >= ticks_per_control) {
+          ticks = 0;
+          ControlTick();
+        } else {
+          ApplyControllerOutput();
+          MaintainControlInput(now);
+          Pump(now);
+          UpdateSnapshot();
+        }
+        return kPathTick;
+      },
+      TaskQueueBase::DelayPrecision::kLow, config_.clock);
+}
+
+void MultipathSession::Stop() {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  control_task_.Stop();
+  stopped_ = true;
+}
+
+// Sending on paths --------------------------------------------------------
+
+bool MultipathSession::SendOnPath(const std::string& path_id,
+                                  PathFrameType type,
+                                  std::span<const uint8_t> payload) {
+  if (stopped_) {
+    return false;
+  }
+  PathState& path = Path(path_id);
+  PathFrameHeader header;
+  header.type = type;
+  header.path_seq = path.next_seq++;
+  header.session_id = config_.session_id;
+  Buffer frame;
+  WritePathFrameHeader(header, payload, &frame);
+  if (!link_->SendDatagram(path_id, frame)) {
+    return false;
+  }
+  const Timestamp now = config_.clock->CurrentTime();
+  ++path.tx_packets;
+  path.tx_bytes += frame.size();
+  if (type == PathFrameType::kProbe) {
+    controller_.OnProbeSent(path_id, frame.size(), now);
+  } else {
+    controller_.OnSent(path_id, frame.size(), now);
+  }
+  return true;
+}
+
+size_t MultipathSession::SendRedundant(PathFrameType type,
+                                       std::span<const uint8_t> payload) {
+  const size_t copies =
+      std::max<size_t>(1, static_cast<size_t>(config_.scheduler.control_redundancy));
+  size_t sent = 0;
+  for (const std::string& id : scheduler_.RankedControlPaths(copies)) {
+    if (SendOnPath(id, type, payload)) {
+      ++sent;
+    }
+  }
+  return sent;
+}
+
+void MultipathSession::SendHandshake(const std::string& path_id,
+                                     uint8_t step,
+                                     uint8_t total_steps) {
+  HandshakeMessage message;
+  message.session_epoch_us = static_cast<uint64_t>(session_epoch_us_);
+  message.step = step;
+  message.total_steps = total_steps;
+  Buffer payload;
+  WriteHandshake(message, &payload);
+  // Two copies: one in five packets is lost at the acceptance loss rate,
+  // and a lost handshake message would cost a retry timeout.
+  SendOnPath(path_id, PathFrameType::kHandshake, payload);
+  SendOnPath(path_id, PathFrameType::kHandshake, payload);
+}
+
+void MultipathSession::SendPingsAndReports(Timestamp now) {
+  const std::vector<SchedulerPath> scheduler_paths =
+      controller_.SchedulerPaths(now);
+  for (const SchedulerPath& scheduler_path : scheduler_paths) {
+    PathState& path = Path(scheduler_path.id);
+    // Round trip probes: the per path delay detector is fed from them.
+    if (now.ms() >= path.next_ping_ms) {
+      PingMessage ping;
+      ping.seq = ++ping_sequence_;
+      ping.send_time_us = now.us();
+      Buffer payload;
+      WritePing(ping, &payload);
+      SendOnPath(scheduler_path.id, PathFrameType::kPing, payload);
+      path.next_ping_ms =
+          now.ms() + (scheduler_path.rate_kbps > 0
+                          ? config_.ping_interval_ms
+                          : config_.ping_interval_idle_ms);
+    }
+    // Receive accounting of what the peer sent on this path.
+    if (path.rx_started && now.ms() >= path.next_report_ms) {
+      PathReportMessage report;
+      report.first_seq = path.first_seq;
+      report.expected = path.expected;
+      report.received = path.received;
+      report.received_bytes = path.rx_bytes;
+      report.probe_bytes = path.rx_probe_bytes;
+      report.report_time_us = now.us();
+      Buffer payload;
+      WriteReport(report, &payload);
+      SendOnPath(scheduler_path.id, PathFrameType::kReport, payload);
+      path.next_report_ms = now.ms() + config_.report_interval_ms;
+    }
+  }
+  // Forget RTCP packets that are too old to still see a duplicate of.
+  for (auto it = rtcp_seen_.begin(); it != rtcp_seen_.end();) {
+    if (now.ms() - it->second > kRtcpDedupeWindow.ms()) {
+      it = rtcp_seen_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+// Control input channel ---------------------------------------------------
+
+void MultipathSession::SendControlInput(std::span<const uint8_t> body) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  if (stopped_) {
+    return;
+  }
+  const Timestamp now = config_.clock->CurrentTime();
+  PendingInput pending;
+  pending.sequence = ++input_sequence_;
+  WriteInput(pending.sequence, now.us(), body, &pending.payload);
+  pending.send_time_ms = now.ms();
+  pending.last_send_ms = now.ms();
+  ++input_stats_.sent;
+  input_stats_.copies += SendRedundant(PathFrameType::kInput, pending.payload);
+  pending_input_.push_back(std::move(pending));
+}
+
+void MultipathSession::SetControlInputReceiver(ControlInputReceiver* receiver) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  input_receiver_ = receiver;
+}
+
+void MultipathSession::MaintainControlInput(Timestamp now) {
+  for (auto it = pending_input_.begin(); it != pending_input_.end();) {
+    const int64_t age_ms = now.ms() - it->send_time_ms;
+    if (age_ms > config_.input_lifetime_ms) {
+      // Nobody confirmed it in time; a later input supersedes it anyway.
+      ++input_stats_.expired;
+      it = pending_input_.erase(it);
+      continue;
+    }
+    if (now.ms() - it->last_send_ms >= config_.input_retry_ms) {
+      input_stats_.copies +=
+          SendRedundant(PathFrameType::kInput, it->payload);
+      it->last_send_ms = now.ms();
+    }
+    ++it;
+  }
+}
+
+void MultipathSession::OnInput(const std::string& /*path_id*/,
+                               std::span<const uint8_t> payload,
+                               Timestamp arrival) {
+  InputMessage message;
+  std::span<const uint8_t> body;
+  if (!ParseInput(payload, &message, &body)) {
+    return;
+  }
+  Buffer ack;
+  WriteInputAck(message.seq, &ack);
+  SendRedundant(PathFrameType::kInputAck, ack);
+
+  // Redundant copies and ARQ repeats arrive as duplicates.
+  bool duplicate = false;
+  if (!rx_input_started_) {
+    rx_input_started_ = true;
+    rx_input_highest_ = message.seq;
+    rx_input_bitmap_ = 0;
+  } else {
+    const int16_t diff = SequenceDistance(message.seq, rx_input_highest_);
+    if (diff > 0) {
+      rx_input_bitmap_ =
+          diff > 64 ? 0
+                    : (rx_input_bitmap_ << diff) | (1ull << (diff - 1));
+      rx_input_highest_ = message.seq;
+    } else if (diff == 0) {
+      duplicate = true;
+    } else {
+      const int back = -static_cast<int>(diff);
+      if (back >= 64) {
+        duplicate = true;
+      } else {
+        const uint64_t bit = 1ull << (back - 1);
+        if (rx_input_bitmap_ & bit) {
+          duplicate = true;
+        } else {
+          rx_input_bitmap_ |= bit;
+        }
+      }
+    }
+  }
+  if (duplicate) {
+    ++input_stats_.duplicates;
+    return;
+  }
+  ++input_stats_.received;
+  const Timestamp send_time = Timestamp::Micros(message.send_time_us);
+  if (arrival >= send_time) {
+    const int64_t latency_ms = (arrival - send_time).ms();
+    input_stats_.latency_sum_ms += latency_ms;
+    input_stats_.latency_max_ms =
+        std::max(input_stats_.latency_max_ms, latency_ms);
+    MutexLock lock(&stats_mutex_);
+    input_latency_ms_.push_back(latency_ms);
+  }
+  if (input_receiver_ != nullptr) {
+    input_receiver_->OnControlInput(body, send_time, arrival);
+  }
+}
+
+void MultipathSession::OnInputAck(std::span<const uint8_t> payload) {
+  uint32_t sequence = 0;
+  if (!ParseInputAck(payload, &sequence)) {
+    return;
+  }
+  for (auto it = pending_input_.begin(); it != pending_input_.end(); ++it) {
+    if (it->sequence == sequence) {
+      ++input_stats_.acked;
+      pending_input_.erase(it);
+      return;
+    }
+  }
+}
+
+std::vector<int64_t> MultipathSession::TakeInputLatencySamples() {
+  MutexLock lock(&stats_mutex_);
+  std::vector<int64_t> samples;
+  std::swap(samples, input_latency_ms_);
+  return samples;
+}
+
+// Receiving ----------------------------------------------------------------
+
+void MultipathSession::OnDatagram(const std::string& path_id,
+                                  std::span<const uint8_t> datagram) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  if (stopped_) {
+    return;
+  }
+  const Timestamp now = config_.clock->CurrentTime();
+  PathFrameHeader header;
+  std::span<const uint8_t> payload;
+  if (!ParsePathFrameHeader(datagram, &header, &payload)) {
+    return;
+  }
+  if (peer_session_id_.has_value()) {
+    if (*peer_session_id_ != header.session_id) {
+      return;  // Another session's packets on the same path.
+    }
+  } else if (header.type == PathFrameType::kHandshake) {
+    peer_session_id_ = header.session_id;
+  } else {
+    return;  // Nothing is known about the peer yet.
+  }
+
+  // Receive accounting: within one path packets keep their order, so a
+  // sequence number below the highest one that never arrived is lost.
+  PathState& path = Path(path_id);
+  bool duplicate = false;
+  if (!path.rx_started) {
+    path.rx_started = true;
+    path.first_seq = header.path_seq;
+    path.highest_seq = header.path_seq;
+    path.expected = 1;
+    path.received = 1;
+    path.bitmap = 0;
+  } else {
+    const int16_t diff = SequenceDistance(header.path_seq, path.highest_seq);
+    if (diff > 0) {
+      path.expected += static_cast<uint32_t>(diff);
+      // Bit k stands for "highest - 1 - k arrived".
+      path.bitmap =
+          diff > 64 ? 0
+                    : (path.bitmap << diff) | (1ull << (diff - 1));
+      path.highest_seq = header.path_seq;
+      ++path.received;
+    } else if (diff == 0) {
+      duplicate = true;
+    } else {
+      const int back = -static_cast<int>(diff);
+      if (back >= 64) {
+        duplicate = true;
+      } else if (back >= static_cast<int>(path.expected)) {
+        // A packet older than the first one ever seen on this path:
+        // sequence numbers are handed out in send order, and link jitter
+        // can hand two neighbors over in the other order, so the window can
+        // start one packet late. Widen the window down to cover it.
+        // Counting the packet without widening `expected` would break
+        // received <= expected, and the peer rejects reports that break
+        // that invariant.
+        path.expected += static_cast<uint32_t>(back + 1 - path.expected);
+        path.first_seq = static_cast<uint16_t>(header.path_seq);
+        ++path.received;
+      } else {
+        const uint64_t bit = 1ull << (back - 1);
+        if (path.bitmap & bit) {
+          duplicate = true;
+        } else {
+          path.bitmap |= bit;
+          ++path.received;
+        }
+      }
+    }
+    // The bitmap forgets positions after a long jump, and a packet that
+    // fills such a forgotten hole must not push `received` past `expected`
+    // - the peer would have to reject every later report on this path.
+    path.received = std::min(path.received, path.expected);
+  }
+  if (duplicate) {
+    return;
+  }
+  path.rx_bytes += datagram.size();
+  if (header.type == PathFrameType::kProbe) {
+    path.rx_probe_bytes += datagram.size();
+  }
+
+  switch (header.type) {
+    case PathFrameType::kHandshake:
+      OnHandshakeReceived(path_id, payload);
+      break;
+    case PathFrameType::kHandshakeAck:
+      OnHandshakeAcknowledged(path_id, payload, now);
+      break;
+    case PathFrameType::kPing: {
+      PingMessage ping;
+      if (ParsePing(payload, &ping)) {
+        PingEchoMessage echo;
+        echo.seq = ping.seq;
+        echo.send_time_us = ping.send_time_us;
+        echo.recv_time_us = now.us();
+        Buffer echoed;
+        WritePingEcho(echo, &echoed);
+        SendOnPath(path_id, PathFrameType::kPingEcho, echoed);
+      }
+      break;
+    }
+    case PathFrameType::kPingEcho: {
+      PingEchoMessage echo;
+      if (ParsePingEcho(payload, &echo)) {
+        controller_.OnPingEcho(path_id, echo, now);
+      }
+      break;
+    }
+    case PathFrameType::kReport: {
+      PathReportMessage report;
+      if (ParseReport(payload, &report)) {
+        controller_.OnReport(path_id, report, now);
+      }
+      break;
+    }
+    case PathFrameType::kParity:
+      reassembler_.OnParity(payload, now);
+      break;
+    case PathFrameType::kRtp:
+      if (payload.size() >= 12 && (payload[1] & 0x7F) == config_.receive_media_payload_type) {
+        reassembler_.OnMediaPacket(payload, now);
+      } else {
+        // A retransmission carries the original sequence number in its
+        // first two payload bytes - the payload, not the packet: the RTP
+        // header in front of it is 12 bytes plus CSRCs plus any
+        // extensions. The receiver only needs the retransmission when the
+        // sequence was released as a hole or has not been released at
+        // all; otherwise it is a duplicate of bytes the receiver already
+        // has, and duplicates make its frame id accounting wander.
+        size_t payload_offset = 12;
+        if (payload.size() >= 12) {
+          const size_t csrc = 4 * (payload[0] & 0x0F);
+          payload_offset += csrc;
+          if ((payload[0] & 0x10) != 0 &&
+              payload.size() >= payload_offset + 4) {
+            const size_t extension_words =
+                (static_cast<size_t>(payload[payload_offset + 2]) << 8) |
+                payload[payload_offset + 3];
+            payload_offset += 4 + 4 * extension_words;
+          }
+        }
+        if (payload.size() >= payload_offset + 2) {
+          const uint16_t original_seq =
+              static_cast<uint16_t>((payload[payload_offset] << 8) |
+                                    payload[payload_offset + 1]);
+          const bool needed = reassembler_.RtxStillNeeded(original_seq);
+          if (needed) {
+            reassembler_.OnOtherRtp(payload, now);
+          }
+        } else {
+          reassembler_.OnOtherRtp(payload, now);
+        }
+      }
+      break;
+    case PathFrameType::kRtcp: {
+      // Sent twice on purpose; the second copy adds nothing.
+      const uint64_t hash = Fnv1a(payload);
+      if (rtcp_seen_.emplace(hash, now.ms()).second) {
+        ++rtcp_received_;
+        if (config_.receiver != nullptr) {
+          config_.receiver->DeliverRtcpPacket(
+              CopyOnWriteBuffer(payload.data(), payload.size()));
+        }
+      } else {
+        ++rtcp_duplicates_;
+      }
+      break;
+    }
+    case PathFrameType::kInput:
+      OnInput(path_id, payload, now);
+      break;
+    case PathFrameType::kInputAck:
+      OnInputAck(payload);
+      break;
+    case PathFrameType::kProbe:
+      break;
+  }
+  Pump(now);
+}
+
+void MultipathSession::OnHandshakeReceived(const std::string& path_id,
+                                           std::span<const uint8_t> payload) {
+  HandshakeMessage message;
+  if (!ParseHandshake(payload, &message)) {
+    return;
+  }
+  PathState& path = Path(path_id);
+  if (message.step == 0) {
+    // A handshake starts over: the peer was evicted or failed and is
+    // measuring this path again. Its earlier steps mean nothing now.
+    path.handshake_acked_step = 0;
+  } else if (path.handshake_ack_sent &&
+             message.step < path.handshake_acked_step) {
+    return;  // A late duplicate of a step that was acknowledged already.
+  }
+  path.handshake_ack_sent = true;
+  path.handshake_acked_step = message.step;
+  // The ack is the same message back; a retry of the step gets a second ack.
+  SendOnPath(path_id, PathFrameType::kHandshakeAck, payload);
+  SendOnPath(path_id, PathFrameType::kHandshakeAck, payload);
+}
+
+void MultipathSession::OnHandshakeAcknowledged(const std::string& path_id,
+                                               std::span<const uint8_t> payload,
+                                               Timestamp now) {
+  HandshakeMessage message;
+  if (!ParseHandshake(payload, &message) ||
+      message.session_epoch_us != static_cast<uint64_t>(session_epoch_us_)) {
+    return;
+  }
+  controller_.OnHandshakeAck(path_id, message, now);
+  // A finished handshake starts a capacity probe right away.
+  ApplyControllerOutput();
+}
+
+void MultipathSession::DeliverRtp(std::span<const uint8_t> rtp,
+                                  Timestamp arrival,
+                                  bool recovered) {
+  if (config_.receiver == nullptr) {
+    return;
+  }
+  RtpPacketReceived packet(config_.rtp_extensions, arrival);
+  packet.set_payload_type_frequency(kVideoPayloadTypeFrequency);
+  packet.set_recovered(recovered);
+  if (!packet.Parse(CopyOnWriteBuffer(rtp.data(), rtp.size()))) {
+    return;
+  }
+  config_.receiver->DeliverRtpPacket(
+      MediaType::VIDEO, std::move(packet),
+      [](const RtpPacketReceived&) { return false; });
+}
+
+// Control pass --------------------------------------------------------------
+
+void MultipathSession::ApplyControllerOutput() {
+  const Timestamp now = config_.clock->CurrentTime();
+  scheduler_.SetPaths(controller_.SchedulerPaths(now));
+  scheduler_.SetErasureLoss(controller_.ErasureLoss());
+  scheduler_.SetMediaRateCapKbps(controller_.MediaRateCapKbps());
+  // A missing packet is only loss once every path of the active set had
+  // its chance to deliver it; the reordering repair below that spread
+  // would hand the RTP stack holes that parity then has to fill.
+  reassembler_.set_straggler_grace_ms(controller_.StragglerGraceMs());
+}
+
+void MultipathSession::ControlTick() {
+  const Timestamp now = config_.clock->CurrentTime();
+  SendPingsAndReports(now);
+  const SchedulerStats counters = scheduler_.stats();
+  controller_.OnSchedulerCounters(
+      counters.media_bytes, counters.parity_bytes,
+      counters.rtx_bytes, counters.padding_bytes, now);
+  controller_.Tick(now);
+  ApplyControllerOutput();
+  queue_time_ewma_ms_ =
+      kQueueEwmaGain * counters.queue_time_ms +
+      (1.0 - kQueueEwmaGain) * queue_time_ewma_ms_;
+  MaintainControlInput(now);
+  Pump(now);
+  UpdateSnapshot();
+}
+
+void MultipathSession::Pump(Timestamp now) {
+  if (stopped_) {
+    return;  // Stop() left a posted pump pending; it has no work to do.
+  }
+  pump_posted_ = false;
+  Timestamp next = scheduler_.Pump(now);
+  const Timestamp reassemble_by = reassembler_.Pump(now);
+  if (reassemble_by.IsFinite() &&
+      (!next.IsFinite() || reassemble_by < next)) {
+    next = reassemble_by;
+  }
+  if (next.IsFinite()) {
+    SchedulePump(next, now);
+  }
+}
+
+void MultipathSession::SchedulePump(Timestamp next, Timestamp now) {
+  if (stopped_ || pump_posted_) {
+    return;
+  }
+  pump_posted_ = true;
+  config_.queue->PostDelayedTask(
+      SafeTask(safety_.flag(),
+               [this] { Pump(config_.clock->CurrentTime()); }),
+      next > now ? next - now : TimeDelta::Zero());
+}
+
+// Rates and statistics ------------------------------------------------------
+
+int MultipathSession::EncoderTargetKbps() const {
+  if (!config_.queue->IsCurrent()) {
+    MutexLock lock(&stats_mutex_);
+    return stats_.encoder_target_kbps;
+  }
+  if (!controller_.MediaReady()) {
+    return 0;
+  }
+  int target = controller_.EncoderTargetKbps();
+  // Queue pushback: when video piles up faster than the paths take it the
+  // encoder is told right away, long before a frame has to be dropped.
+  if (queue_time_ewma_ms_ > kQueuePushbackStartMs) {
+    target = static_cast<int>(target * kQueuePushbackStartMs / queue_time_ewma_ms_);
+  }
+  return std::max(config_.controller.path_rate_floor_kbps, target);
+}
+
+int MultipathSession::AggregateRateKbps() const {
+  if (!config_.queue->IsCurrent()) {
+    MutexLock lock(&stats_mutex_);
+    return stats_.aggregate_rate_kbps;
+  }
+  return controller_.AggregateRateKbps();
+}
+
+double MultipathSession::LossRatio() const {
+  MutexLock lock(&stats_mutex_);
+  return stats_.path_loss;
+}
+
+TimeDelta MultipathSession::RoundTripTime() const {
+  MutexLock lock(&stats_mutex_);
+  return stats_.round_trip_time;
+}
+
+void MultipathSession::UpdateSnapshot() {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  SessionStats snapshot;
+  snapshot.paths = controller_.Snapshots();
+  double loss_weighted = 0;
+  int loss_weight = 0;
+  int min_rtt_ms = 0;
+  for (const PathSnapshot& path : snapshot.paths) {
+    if (!path.active || path.rate_kbps <= 0) {
+      continue;
+    }
+    loss_weighted += path.loss_ratio * path.rate_kbps;
+    loss_weight += path.rate_kbps;
+    if (min_rtt_ms == 0 || path.rtt_ms < min_rtt_ms) {
+      min_rtt_ms = path.rtt_ms;
+    }
+  }
+  snapshot.path_loss = loss_weight > 0 ? loss_weighted / loss_weight : 0;
+  snapshot.round_trip_time = TimeDelta::Millis(min_rtt_ms);
+  for (const auto& [id, path] : paths_) {
+    PathWireStats wire;
+    wire.id = id;
+    wire.tx_packets = path.tx_packets;
+    wire.tx_bytes = path.tx_bytes;
+    wire.rx_packets = path.received;
+    wire.rx_bytes = path.rx_bytes;
+    wire.expected_packets = path.expected;
+    wire.lost_packets = path.expected > path.received
+                            ? path.expected - path.received
+                            : 0;
+    snapshot.wire.push_back(wire);
+  }
+  snapshot.scheduler = scheduler_.stats();
+  snapshot.reassembler = reassembler_.stats();
+  snapshot.aggregate_rate_kbps = controller_.AggregateRateKbps();
+  snapshot.encoder_target_kbps = EncoderTargetKbps();
+  snapshot.media_rate_cap_kbps = controller_.MediaRateCapKbps();
+  snapshot.quality = controller_.quality().target();
+  snapshot.quality_changes = controller_.quality().changes();
+  snapshot.erasure_loss = controller_.ErasureLoss();
+
+  MutexLock lock(&stats_mutex_);
+  snapshot.input = input_stats_;
+  snapshot.connect_start = connect_start_;
+  snapshot.first_path_ready = controller_.FirstPathReadyAt();
+  snapshot.media_ready = controller_.MediaReady();
+  snapshot.direct_failed = controller_.direct_failed();
+  snapshot.active_count = controller_.active_count();
+  snapshot.rtcp_received = rtcp_received_;
+  snapshot.rtcp_duplicates = rtcp_duplicates_;
+  stats_ = std::move(snapshot);
+}
+
+SessionStats MultipathSession::GetStats() const {
+  MutexLock lock(&stats_mutex_);
+  return stats_;
+}
+
+}  // namespace multipath
+}  // namespace webrtc

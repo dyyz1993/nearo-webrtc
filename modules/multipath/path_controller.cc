@@ -1,0 +1,1701 @@
+/*
+ *  Copyright (c) 2026 The WebRTC project authors. All Rights Reserved.
+ *
+ *  Use of this source code is governed by a BSD-style license
+ *  that can be found in the LICENSE file in the root of the source
+ *  tree.  An additional intellectual property grant can be found
+ *  in the file PATENTS.  All contributing project authors may
+ *  be found in the AUTHORS file in the root of the source tree.
+ */
+
+#include "modules/multipath/path_controller.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cmath>
+#include <limits>
+#include <set>
+#include <utility>
+
+#include "api/transport/bandwidth_usage.h"
+#include "modules/congestion_controller/goog_cc/trendline_estimator.h"
+#include "modules/multipath/path_selector.h"
+#include "modules/multipath/path_stability.h"
+#include "rtc_base/checks.h"
+
+namespace webrtc {
+namespace multipath {
+namespace {
+
+constexpr TimeDelta kRttBaseWindow = TimeDelta::Seconds(5);
+constexpr TimeDelta kLossFloorWindow = TimeDelta::Seconds(4);
+constexpr TimeDelta kReportHistory = TimeDelta::Seconds(3);
+constexpr TimeDelta kSendHistory = TimeDelta::Seconds(2);
+constexpr TimeDelta kFeedbackDeadForRetry = TimeDelta::Millis(250);
+constexpr TimeDelta kProbeRetryDelay = TimeDelta::Millis(400);
+constexpr TimeDelta kDirectRecoverTime = TimeDelta::Seconds(3);
+constexpr TimeDelta kCoOveruseMemory = TimeDelta::Seconds(2);
+constexpr double kRttEwmaGain = 0.2;
+constexpr double kJitterGain = 1.0 / 16.0;
+constexpr int kAckedShortMs = 60;
+constexpr int kAckedMidMs = 150;
+constexpr int kSentWindowMs = 100;
+constexpr int kMinLossSamples = 10;
+constexpr int kMaxProbeEvalDefers = 5;
+constexpr int kBelowBandTicks = 3;
+constexpr int kSustainedOveruses = 4;
+constexpr double kOverheadEwmaGain = 0.3;
+// A growth probe only starts while the path's own queue delay is below
+// this: a deep queue says the link is already carrying what the set asked
+// of it, and the probe would only deepen it.
+constexpr int kGrowthProbeQueueDelayMs = 20;
+// Queue delay above which a path counts as congested even without loss or
+// a delay trend: a queue this much deeper than its own floor is filling.
+constexpr int kCongestedQueueDelayMs = 30;
+// Safety ceiling for a shared bottleneck cap: the selected set is sized for
+// `kSelectedPathCount` paths at the ceiling rate.
+constexpr int64_t kMaxGroupCapKbps =
+    static_cast<int64_t>(kSelectedPathCount) * kMaxPathBandwidthKbps;
+
+// Union find over path indexes, without path compression (read only).
+int GroupRoot(const std::vector<int>& parent, int node) {
+  while (parent[node] != node) {
+    node = parent[node];
+  }
+  return node;
+}
+// Same, compressing the path so later lookups stay cheap.
+int GroupRootCompress(std::vector<int>& parent, int node) {
+  while (parent[node] != node) {
+    parent[node] = parent[parent[node]];
+    node = parent[node];
+  }
+  return node;
+}
+
+TimeDelta Ms(int ms) {
+  return TimeDelta::Millis(ms);
+}
+
+Timestamp MsAfter(Timestamp now, int ms) {
+  return now + Ms(ms);
+}
+
+}  // namespace
+
+PathController::PathController(PathControllerConfig config,
+                               const FieldTrialsView* field_trials,
+                               Sink* sink)
+    : config_(config), field_trials_(field_trials), sink_(sink),
+      quality_(config.quality) {
+  RTC_DCHECK(field_trials_);
+  RTC_DCHECK(sink_);
+  RTC_DCHECK_GE(config.handshake_round_trips, 1);
+  RTC_DCHECK(!config.connect_probe_steps.empty());
+}
+
+PathController::~PathController() = default;
+
+auto PathController::Find(const std::string& path_id) -> PathRuntime* {
+  for (const auto& path : paths_) {
+    if (path->id == path_id) {
+      return path.get();
+    }
+  }
+  return nullptr;
+}
+
+size_t PathController::IndexOf(const PathRuntime& path) const {
+  for (size_t i = 0; i < paths_.size(); ++i) {
+    if (paths_[i].get() == &path) {
+      return i;
+    }
+  }
+  RTC_DCHECK_NOTREACHED();
+  return 0;
+}
+
+void PathController::AddCandidate(const std::string& path_id, bool is_direct) {
+  RTC_DCHECK(Find(path_id) == nullptr);
+  auto path = std::make_unique<PathRuntime>();
+  path->id = path_id;
+  path->is_direct = is_direct;
+  path->trend = std::make_unique<TrendlineEstimator>(*field_trials_, nullptr);
+  if (is_direct) {
+    RTC_DCHECK(!direct_id_.has_value());
+    direct_id_ = path_id;
+  }
+  paths_.push_back(std::move(path));
+  group_parent_.push_back(static_cast<int>(paths_.size()) - 1);
+}
+
+void PathController::Start(Timestamp now) {
+  started_ = true;
+  started_at_ = now;
+  for (const auto& path : paths_) {
+    path->phase = PathPhase::kHandshaking;
+    path->hs_step = 0;
+    path->hs_started = now;
+    StartHandshakeStep(*path, now);
+  }
+}
+
+void PathController::StartHandshakeStep(PathRuntime& path, Timestamp now) {
+  path.hs_next_send = MsAfter(now, config_.handshake_retry_ms);
+  sink_->SendHandshake(path.id, path.hs_step,
+                       static_cast<uint8_t>(config_.handshake_round_trips));
+}
+
+int PathController::HandshakeTimeoutMs(const PathRuntime& path) const {
+  // The whole handshake is `handshake_round_trips` message round trips, so
+  // a far path needs proportionally more than the default, which is sized
+  // for the close ones. Without this, every relay behind the first RTT band
+  // would fail its handshake forever and stay out of the pool.
+  const int64_t rtt =
+      path.have_rtt ? static_cast<int64_t>(path.rtt_ms) : config_.default_rtt_ms;
+  return std::max<int64_t>(
+      config_.handshake_timeout_ms,
+      config_.handshake_round_trips * (rtt * 3 / 2 + 40));
+}
+
+void PathController::OnHandshakeAck(const std::string& path_id,
+                                    const HandshakeMessage& message,
+                                    Timestamp now) {
+  PathRuntime* path = Find(path_id);
+  if (!path || path->phase != PathPhase::kHandshaking) {
+    return;
+  }
+  path->last_feedback = now;
+  path->feedback_alive = true;
+  if (message.step != path->hs_step) {
+    return;  // A late duplicate of a step that already went through.
+  }
+  ++path->hs_step;
+  if (path->hs_step >= config_.handshake_round_trips) {
+    if (path->known_capacity_kbps >= config_.path_rate_floor_kbps) {
+      // The path was up before: use what it carried last time right away
+      // and let the next probe correct it.
+      path->phase = PathPhase::kReady;
+      path->capacity_kbps = path->known_capacity_kbps;
+      path->probing = false;
+      path->probe_deferred = false;
+      path->ready_at = now;
+      path->next_probe_time = Timestamp::MinusInfinity();
+    } else if (RunningConnectProbes() < config_.max_connect_probes) {
+      path->probe_deferred = false;
+      BeginProbe(*path, now);
+    } else {
+      // Another path is measuring the same link right now; waiting for a
+      // slot keeps this measurement from coming back as a fraction of the
+      // link. `MaintainProbes` starts the probe when a slot frees up.
+      path->probe_deferred = true;
+      path->next_probe_time = MsAfter(now, 10);
+    }
+  } else {
+    StartHandshakeStep(*path, now);
+  }
+}
+
+int PathController::RunningConnectProbes() const {
+  int count = 0;
+  for (const auto& owned : paths_) {
+    if (owned->probing && owned->connect_probe) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+int PathController::RunningGrowthProbes() const {
+  int count = 0;
+  for (const auto& owned : paths_) {
+    if (owned->probing && !owned->connect_probe) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+void PathController::BookGrowthProbeSlot(const PathRuntime& path,
+                                         Timestamp now) {
+  // The step, the wait for the reports that judge it, and a cooldown: the
+  // next path may ask only after this one had its answer.
+  next_growth_probe_not_before_ =
+      MsAfter(now, config_.probe_duration_ms + config_.probe_settle_ms +
+                       RttMs(path) + config_.probe_cooldown_ms);
+}
+
+void PathController::BeginProbe(PathRuntime& path, Timestamp now) {
+  path.phase = PathPhase::kProbing;
+  path.probing = true;
+  path.connect_probe = true;
+  path.probe_steps = config_.connect_probe_steps;
+  path.probe_step = 0;
+  path.capacity_kbps = 0;
+  path.below_band_ticks = 0;
+  path.hold_until = Timestamp::MinusInfinity();
+  StartProbeStep(path, now);
+}
+
+void PathController::StartProbeStep(PathRuntime& path, Timestamp now) {
+  const ProbeStep& step = path.probe_steps[path.probe_step];
+  path.probe_rate_kbps =
+      std::min(step.rate_kbps, config_.path_rate_ceiling_kbps);
+  path.probe_step_start = now;
+  path.probe_step_end = MsAfter(now, step.duration_ms);
+  path.probe_sent_before = path.total_probe_bytes;
+  path.probe_eval_defers = 0;
+  // How long the step takes to arrive at the far end: the sender emits it
+  // over `duration_ms`, and a link slower than the step rate then spreads
+  // the burst over its own serialization, which is the step scaled by
+  // rate / capacity. The verdict window reaches one step past its end, so
+  // the tail of an over-driving probe is measured as what it is - a link
+  // carrying less than the step asked - instead of as a lost burst. The
+  // capacity is only known up to the estimate, so the link's floor stands
+  // in for a path that has not been measured yet.
+  path.probe_step_ser_ms = static_cast<int>(
+      std::min<int64_t>(step.duration_ms,
+                        step.duration_ms * std::max<int64_t>(1, path.probe_rate_kbps) /
+                            std::max(path.capacity_kbps, BackoffFloorKbps())));
+  const int64_t ser_ms = path.probe_step_ser_ms;
+  // Reports that cover the step have arrived one round trip after it ended,
+  // plus a report interval. A link that queues the step also delays the
+  // reports by the queue, and judging the step before its bytes have left
+  // that queue would read the pre-probe backlog as the answer.
+  path.probe_step_eval =
+      MsAfter(path.probe_step_end,
+              ser_ms + RttMs(path) + config_.probe_settle_ms +
+                  path.queue_delay_ms);
+}
+
+void PathController::EvaluateProbeStep(PathRuntime& path, Timestamp now) {
+  const int64_t rtt = RttMs(path);
+  const int64_t begin_ms = path.probe_step_start.ms() + rtt;
+  const int64_t end_ms = path.probe_step_end.ms() + rtt;
+  // The verdict needs a report that covers the whole window. One lost
+  // report must not read as a dead probe; wait for the next one.
+  if ((path.reports.empty() || path.reports.back().time_ms < end_ms) &&
+      path.probe_eval_defers < kMaxProbeEvalDefers) {
+    ++path.probe_eval_defers;
+    path.probe_step_eval = MsAfter(now, 15);
+    return;
+  }
+  // Probe padding only: the media a path happens to carry in the same
+  // window is not evidence about the probe, and pricing it in would make
+  // the verdict of a busy path read better than the verdict of a quiet
+  // one.
+  const double bytes = std::max(0.0, ReceivedBytesAt(path, end_ms, true) -
+                                          ReceivedBytesAt(path, begin_ms, true));
+  const auto [expected0, received0] = ReportCountersAt(path, begin_ms);
+  const auto [expected1, received1] = ReportCountersAt(path, end_ms);
+  const int duration_ms = path.probe_steps[path.probe_step].duration_ms;
+  double loss = 0;
+  const double expected = expected1 - expected0;
+  if (expected >= kMinLossSamples) {
+    loss = std::clamp((expected - (received1 - received0)) / expected, 0.0, 0.6);
+  }
+  // Delivered over the whole arrival window: on a link slower than the
+  // step rate the window is longer than the step, and the bytes it caught
+  // are the link's rate, not the step's.
+  const int delivered_kbps =
+      static_cast<int>(bytes * 8 / std::max(1, duration_ms +
+                                                path.probe_step_ser_ms));
+  // Capacity on the wire: what got through, plus what random loss took.
+  const int capacity_kbps =
+      static_cast<int>(delivered_kbps / (1.0 - loss));
+  const bool delivered = capacity_kbps >=
+                         config_.probe_success_ratio * path.probe_rate_kbps;
+  if (delivered) {
+    const int grown =
+        std::max(path.capacity_kbps,
+                 std::min(config_.path_rate_ceiling_kbps,
+                          static_cast<int>(capacity_kbps * 0.97)));
+    path.capacity_kbps = grown;
+    path.known_capacity_kbps = path.capacity_kbps;
+    // The probe leaves its own queue behind, and the first echoes through
+    // the draining queue would read as congestion: hold the backoff off
+    // for as long as a failed probe would be held, or the estimate the
+    // probe just proved is taken away again before it is used.
+    path.hold_until =
+        MsAfter(now, config_.backoff_hold_rtt_multiples * RttMs(path) + 50);
+  } else {
+    // The step overloaded the path: what arrived is what it carries. The
+    // estimate stays inside the usable band - a step that fails because
+    // the rest of the set was using the same link must not read as a path
+    // that left the band, and a path that really cannot carry the band is
+    // written off by the sustained overload rule while it is in use.
+    const int measured = std::max(config_.path_rate_floor_kbps, capacity_kbps);
+    const int previous =
+        path.capacity_kbps > 0 ? path.capacity_kbps : BackoffFloorKbps();
+    path.capacity_kbps =
+        std::clamp(std::min(previous, measured), BackoffFloorKbps(),
+                   config_.path_rate_ceiling_kbps);
+    path.hold_until =
+        MsAfter(now, config_.backoff_hold_rtt_multiples * RttMs(path) + 50);
+    path.known_capacity_kbps = path.capacity_kbps;
+  }
+  ++path.probe_step;
+  if (!delivered || path.probe_step >= path.probe_steps.size()) {
+    FinishProbe(path, now);
+    return;
+  }
+  StartProbeStep(path, now);
+}
+
+void PathController::FinishProbe(PathRuntime& path, Timestamp now) {
+  path.probing = false;
+  path.probe_rate_kbps = 0;
+  path.known_capacity_kbps = path.capacity_kbps;
+  // Start the delay detector over: a probe that overloaded the path left
+  // it a rising delay trend that is already being paid for.
+  path.trend = std::make_unique<TrendlineEstimator>(*field_trials_, nullptr);
+  path.previous_ping_send = Timestamp::MinusInfinity();
+  path.previous_echo_arrival = Timestamp::MinusInfinity();
+  // A connect probe is followed by the next attempt after the short
+  // cooldown. A growth probe of an active path runs at most once per round
+  // trip window: at the cadence of the short cooldown a probing path spends
+  // a third of its time pushing bursts onto the link it shares with the
+  // rest of the set.
+  path.next_probe_time =
+      MsAfter(now, path.connect_probe ? config_.probe_cooldown_ms
+                                      : kProbeRetryDelay.ms());
+  if (path.connect_probe) {
+    path.connect_probe = false;
+    path.phase = PathPhase::kReady;
+    path.ready_at = now;
+  }
+}
+
+int PathController::RttMs(const PathRuntime& path) const {
+  return path.have_rtt ? static_cast<int>(path.rtt_ms) : config_.default_rtt_ms;
+}
+
+void PathController::OnPingEcho(const std::string& path_id,
+                                const PingEchoMessage& message,
+                                Timestamp now) {
+  PathRuntime* path = Find(path_id);
+  if (!path || message.send_time_us > now.us()) {
+    return;
+  }
+  const double rtt_ms =
+      std::clamp((now.us() - message.send_time_us) / 1000.0, 1.0, 3000.0);
+  if (path->have_rtt) {
+    path->jitter_ms +=
+        kJitterGain * (std::abs(rtt_ms - path->previous_rtt_ms) - path->jitter_ms);
+  }
+  path->previous_rtt_ms = rtt_ms;
+  path->rtt_ms = path->have_rtt ? (1.0 - kRttEwmaGain) * path->rtt_ms +
+                                      kRttEwmaGain * rtt_ms
+                                : rtt_ms;
+  path->have_rtt = true;
+  path->rtt_history.emplace_back(now.ms(), rtt_ms);
+  while (!path->rtt_history.empty() &&
+         now.ms() - path->rtt_history.front().first > kRttBaseWindow.ms()) {
+    path->rtt_history.pop_front();
+  }
+  path->base_rtt_ms = std::numeric_limits<double>::max();
+  for (const auto& sample : path->rtt_history) {
+    path->base_rtt_ms = std::min(path->base_rtt_ms, sample.second);
+  }
+  path->queue_delay_ms =
+      std::max(0, static_cast<int>(path->rtt_ms - path->base_rtt_ms));
+
+  // Feed the GoogCC delay detector with the round trip change since the
+  // previous echo. It reports overuse while the delay keeps growing, which
+  // is a queue filling up, and stays quiet when the delay only changed once
+  // (a route change) or when packets are lost at random.
+  if (path->previous_echo_arrival.IsFinite()) {
+    const double send_delta_ms =
+        (message.send_time_us - path->previous_ping_send.us()) / 1000.0;
+    const double arrival_delta_ms =
+        (now - path->previous_echo_arrival).ms();
+    if (send_delta_ms > 0 && arrival_delta_ms > 0) {
+      path->trend->Update(arrival_delta_ms, send_delta_ms,
+                          message.send_time_us / 1000, now.ms(), 0, true);
+    }
+  }
+  path->previous_ping_send = Timestamp::Micros(message.send_time_us);
+  path->previous_echo_arrival = now;
+  path->last_feedback = now;
+  path->feedback_alive = true;
+}
+
+void PathController::OnReport(const std::string& path_id,
+                              const PathReportMessage& message,
+                              Timestamp now) {
+  PathRuntime* path = Find(path_id);
+  if (!path) {
+    return;
+  }
+  if (!path->reports.empty() &&
+      message.expected < path->reports.back().expected) {
+    // The peer restarted its accounting for this path.
+    path->reports.clear();
+  }
+  path->reports.push_back({now.ms(), message.received_bytes,
+                           message.probe_bytes, message.expected,
+                           message.received});
+  while (!path->reports.empty() &&
+         now.ms() - path->reports.front().time_ms > kReportHistory.ms()) {
+    path->reports.pop_front();
+  }
+  path->last_feedback = now;
+  path->feedback_alive = true;
+}
+
+void PathController::OnSent(const std::string& path_id,
+                            size_t wire_bytes,
+                            Timestamp now) {
+  PathRuntime* path = Find(path_id);
+  if (!path) {
+    return;
+  }
+  path->total_sent_bytes += wire_bytes;
+  RecordSent(path, wire_bytes, now);
+}
+
+void PathController::OnProbeSent(const std::string& path_id,
+                                 size_t wire_bytes,
+                                 Timestamp now) {
+  PathRuntime* path = Find(path_id);
+  if (!path) {
+    return;
+  }
+  // Probe bytes raise both totals, so the data rate that `SentKbps`
+  // computes stays clean of them.
+  path->total_sent_bytes += wire_bytes;
+  path->total_probe_bytes += wire_bytes;
+}
+
+void PathController::RecordSent(PathRuntime* path,
+                                size_t /*wire_bytes*/,
+                                Timestamp now) {
+  const uint64_t data_sent = path->total_sent_bytes - path->total_probe_bytes;
+  if (!path->sent_bytes.empty() &&
+      path->sent_bytes.back().first == now.ms()) {
+    path->sent_bytes.back().second = data_sent;
+  } else {
+    path->sent_bytes.emplace_back(now.ms(), data_sent);
+  }
+  while (!path->sent_bytes.empty() &&
+         now.ms() - path->sent_bytes.front().first > kSendHistory.ms()) {
+    path->sent_bytes.pop_front();
+  }
+}
+
+void PathController::OnSchedulerCounters(uint64_t media_bytes,
+                                         uint64_t parity_bytes,
+                                         uint64_t rtx_bytes,
+                                         uint64_t padding_bytes,
+                                         Timestamp now) {
+  if (last_counters_at_.IsFinite() && now > last_counters_at_) {
+    const double ms = (now - last_counters_at_).ms();
+    auto rate = [ms](uint64_t delta) {
+      return static_cast<int>(std::max<double>(0, static_cast<double>(delta)) * 8 / ms);
+    };
+    parity_kbps_ += kOverheadEwmaGain *
+                    (rate(parity_bytes - last_parity_bytes_) - parity_kbps_);
+    rtx_kbps_ += kOverheadEwmaGain *
+                 (rate(rtx_bytes - last_rtx_bytes_) - rtx_kbps_);
+    padding_kbps_ += kOverheadEwmaGain *
+                     (rate(padding_bytes - last_padding_bytes_) - padding_kbps_);
+    media_kbps_ += kOverheadEwmaGain *
+                   (rate(media_bytes - last_media_bytes_) - media_kbps_);
+  }
+  last_media_bytes_ = media_bytes;
+  last_parity_bytes_ = parity_bytes;
+  last_rtx_bytes_ = rtx_bytes;
+  last_padding_bytes_ = padding_bytes;
+  last_counters_at_ = now;
+}
+
+double PathController::ReceivedBytesAt(const PathRuntime& path,
+                                       int64_t time_ms,
+                                       bool probe) const {
+  auto value_of = [probe](const ReportSnapshot& report) {
+    return probe ? report.probe_bytes : report.received_bytes;
+  };
+  if (path.reports.empty()) {
+    return 0;
+  }
+  if (time_ms >= path.reports.back().time_ms) {
+    return static_cast<double>(value_of(path.reports.back()));
+  }
+  if (time_ms <= path.reports.front().time_ms) {
+    // Before the first report nothing had been acknowledged yet.
+    return 0;
+  }
+  for (size_t i = 1; i < path.reports.size(); ++i) {
+    const ReportSnapshot& next = path.reports[i];
+    if (time_ms <= next.time_ms) {
+      const ReportSnapshot& prev = path.reports[i - 1];
+      const double span = std::max<int64_t>(1, next.time_ms - prev.time_ms);
+      const double t = (time_ms - prev.time_ms) / span;
+      return static_cast<double>(value_of(prev)) +
+             t * static_cast<double>(value_of(next) - value_of(prev));
+    }
+  }
+  return static_cast<double>(value_of(path.reports.back()));
+}
+
+std::pair<double, double> PathController::ReportCountersAt(
+    const PathRuntime& path,
+    int64_t time_ms) const {
+  if (path.reports.empty()) {
+    return {0, 0};
+  }
+  if (time_ms >= path.reports.back().time_ms) {
+    return {path.reports.back().expected, path.reports.back().received};
+  }
+  if (time_ms <= path.reports.front().time_ms) {
+    return {0, 0};
+  }
+  for (size_t i = 1; i < path.reports.size(); ++i) {
+    const ReportSnapshot& next = path.reports[i];
+    if (time_ms <= next.time_ms) {
+      const ReportSnapshot& prev = path.reports[i - 1];
+      const double span = std::max<int64_t>(1, next.time_ms - prev.time_ms);
+      const double t = (time_ms - prev.time_ms) / span;
+      return {prev.expected + t * (next.expected - prev.expected),
+              prev.received + t * (next.received - prev.received)};
+    }
+  }
+  return {path.reports.back().expected, path.reports.back().received};
+}
+
+int PathController::AckedKbps(const PathRuntime& path,
+                              int window_ms,
+                              Timestamp now) const {
+  const double bytes =
+      ReceivedBytesAt(path, now.ms()) - ReceivedBytesAt(path, now.ms() - window_ms);
+  return static_cast<int>(std::max(0.0, bytes) * 8 / window_ms);
+}
+
+int PathController::LatestAckedKbps(const PathRuntime& path,
+                                    int window_ms) const {
+  if (path.reports.empty()) {
+    return 0;
+  }
+  const int64_t end_ms = path.reports.back().time_ms;
+  const double bytes =
+      ReceivedBytesAt(path, end_ms) - ReceivedBytesAt(path, end_ms - window_ms);
+  return static_cast<int>(std::max(0.0, bytes) * 8 / window_ms);
+}
+
+int PathController::SentKbps(const PathRuntime& path,
+                             int window_ms,
+                             Timestamp now) const {
+  if (path.sent_bytes.empty()) {
+    return 0;
+  }
+  const int64_t since_ms = now.ms() - window_ms;
+  uint64_t before = 0;
+  for (const auto& sample : path.sent_bytes) {
+    if (sample.first <= since_ms) {
+      before = sample.second;
+    } else {
+      break;
+    }
+  }
+  const uint64_t data_sent = path.total_sent_bytes - path.total_probe_bytes;
+  return static_cast<int>(
+      std::max<double>(0, static_cast<double>(data_sent - before)) * 8 /
+      window_ms);
+}
+
+void PathController::UpdateLoss(PathRuntime& path, Timestamp now) {
+  if (path.reports.empty()) {
+    return;
+  }
+  // The window ends at the newest report: while a shared queue holds the
+  // reports back, a window ending at `now` measures nothing at all.
+  const int64_t end_ms = path.reports.back().time_ms;
+  const auto [expected0, received0] =
+      ReportCountersAt(path, end_ms - config_.loss_window_ms);
+  const auto [expected1, received1] = ReportCountersAt(path, end_ms);
+  const double expected = expected1 - expected0;
+  if (expected < kMinLossSamples) {
+    return;
+  }
+  path.loss_ratio =
+      std::clamp((expected - (received1 - received0)) / expected, 0.0, 1.0);
+  // The stability check is fed the filtered loss, refreshed once a second:
+  // a single measurement window at the acceptance loss rate is far too
+  // noisy to evict on, which is the same reason the simulated pipeline
+  // feeds its per second smoothing to the same rule.
+  if (now.ms() >= path.next_loss_ema_ms) {
+    path.next_loss_ema_ms = now.ms() + 1000;
+    path.loss_ema = path.loss_ema < 0
+                        ? path.loss_ratio
+                        : 0.7 * path.loss_ema + 0.3 * path.loss_ratio;
+    ++path.loss_ema_updates;
+  }
+  path.loss_history.emplace_back(now.ms(), path.loss_ratio);
+  while (!path.loss_history.empty() &&
+         now.ms() - path.loss_history.front().first > kLossFloorWindow.ms()) {
+    path.loss_history.pop_front();
+  }
+  path.random_loss_floor = 1.0;
+  for (const auto& sample : path.loss_history) {
+    path.random_loss_floor = std::min(path.random_loss_floor, sample.second);
+  }
+}
+
+void PathController::Evict(PathRuntime& path,
+                           const std::string& reason,
+                           Timestamp now) {
+  if (!path.active && path.phase != PathPhase::kActive) {
+    return;
+  }
+  path.active = false;
+  path.phase = PathPhase::kEvicted;
+  path.cooldown_until = MsAfter(now, config_.evicted_cooldown_ms);
+  path.active_since = Timestamp::MinusInfinity();
+  path.last_evict_reason = reason;
+  ++path.evictions;
+  if (reason.rfind("loss diverged") == 0) {
+    ++path.evictions_for_loss;
+  }
+  path.hold_until = Timestamp::MinusInfinity();
+}
+
+void PathController::FastTick(Timestamp now) {
+  MaintainHandshakes(now);
+  MaintainProbes(now);
+}
+
+void PathController::Tick(Timestamp now) {
+  FastTick(now);
+  UpdateMeasurements(now);
+  RunRateControl(now);
+  UpdateBottlenecks(now);
+  MaintainGroupProbe(now);
+  RunSelection(now);
+  UpdateAggregate(now);
+}
+
+void PathController::MaintainHandshakes(Timestamp now) {
+  for (const auto& owned : paths_) {
+    PathRuntime& path = *owned;
+    if (path.phase == PathPhase::kHandshaking) {
+      if (path.hs_step >= config_.handshake_round_trips) {
+        // The handshake itself is done; this path waits for a connect
+        // probe slot, which `MaintainProbes` hands out.
+        continue;
+      }
+      if (now >= path.hs_next_send) {
+        if (now - path.hs_started > Ms(HandshakeTimeoutMs(path))) {
+          path.phase = PathPhase::kFailed;
+          path.retry_at = MsAfter(now, config_.failed_retry_ms);
+        } else {
+          StartHandshakeStep(path, now);
+        }
+      }
+    } else if (path.phase == PathPhase::kFailed && started_ &&
+               now >= path.retry_at) {
+      path.phase = PathPhase::kHandshaking;
+      path.hs_step = 0;
+      path.hs_started = now;
+      path.capacity_kbps = 0;
+      path.probe_deferred = false;
+      path.reports.clear();
+      StartHandshakeStep(path, now);
+    } else if (path.phase == PathPhase::kEvicted && started_ &&
+               now >= path.cooldown_until) {
+      // An eviction was a verdict about the load the path carried, not
+      // about the path itself, and its cause can be gone. Without a way
+      // back, one eviction wave would end the session for good, so the
+      // path is measured again from scratch once its cooldown is over.
+      path.phase = PathPhase::kHandshaking;
+      path.hs_step = 0;
+      path.hs_started = now;
+      path.probe_deferred = false;
+      path.capacity_kbps = 0;
+      path.known_capacity_kbps = 0;
+      path.rate_kbps = 0;
+      path.below_band_ticks = 0;
+      path.unstable_ticks = 0;
+      path.overuse_times.clear();
+      path.hold_until = Timestamp::MinusInfinity();
+      StartHandshakeStep(path, now);
+    }
+  }
+}
+
+void PathController::MaintainProbes(Timestamp now) {
+  for (const auto& owned : paths_) {
+    PathRuntime& path = *owned;
+    if (!path.probing) {
+      continue;
+    }
+    if (!path.feedback_alive &&
+        now - path.probe_step_start > kFeedbackDeadForRetry &&
+        path.connect_probe) {
+      // Nothing comes back: the probe can never be evaluated.
+      path.probing = false;
+      path.phase = PathPhase::kFailed;
+      path.retry_at = MsAfter(now, config_.failed_retry_ms);
+      continue;
+    }
+    if (now >= path.probe_step_eval) {
+      EvaluateProbeStep(path, now);
+    }
+  }
+  // Handshakes that finished while every connect probe slot was taken.
+  for (const auto& owned : paths_) {
+    PathRuntime& path = *owned;
+    if (path.phase == PathPhase::kHandshaking && path.probe_deferred &&
+        now >= path.next_probe_time) {
+      if (RunningConnectProbes() >= config_.max_connect_probes) {
+        path.next_probe_time = MsAfter(now, 10);
+        continue;
+      }
+      path.probe_deferred = false;
+      BeginProbe(path, now);
+    }
+  }
+  // A ready path whose estimate sank below the band is measured again
+  // after a while instead of being written off for the whole session. The
+  // common cause is that the rest of the set was using the link while this
+  // path measured, so the next attempt waits for a free probe slot and a
+  // shallow queue instead of adding to the load that displaced it.
+  for (const auto& owned : paths_) {
+    PathRuntime& path = *owned;
+    if (path.phase == PathPhase::kReady && !path.probing &&
+        path.below_band_ticks >= kBelowBandTicks &&
+        now >= path.next_probe_time) {
+      const bool busy = RunningConnectProbes() >= config_.max_connect_probes ||
+                        RunningGrowthProbes() > 0 ||
+                        now < next_growth_probe_not_before_;
+      if (busy || path.queue_delay_ms > kGrowthProbeQueueDelayMs) {
+        path.next_probe_time = MsAfter(now, 10);
+        continue;
+      }
+      path.next_probe_time = MsAfter(now, config_.probe_cooldown_ms * 4);
+      BeginProbe(path, now);
+      BookGrowthProbeSlot(path, now);
+    }
+  }
+}
+
+void PathController::UpdateMeasurements(Timestamp now) {
+  for (const auto& owned : paths_) {
+    PathRuntime& path = *owned;
+    path.feedback_alive =
+        path.last_feedback.IsFinite() &&
+        now - path.last_feedback <= Ms(config_.feedback_timeout_ms);
+    if (path.phase != PathPhase::kActive && path.phase != PathPhase::kReady) {
+      path.acked_kbps = 0;
+      path.sent_kbps = 0;
+      continue;
+    }
+    path.acked_kbps = AckedKbps(path, kAckedMidMs, now);
+    path.sent_kbps = SentKbps(path, kSentWindowMs, now);
+    UpdateLoss(path, now);
+    if (!path.feedback_alive) {
+      // Wait before declaring a path dead so that one lost report (20% of
+      // them are at the acceptance loss rate) does not count as an outage.
+      if (path.feedback_lost_at.IsMinusInfinity()) {
+        path.feedback_lost_at = now;
+      } else if (now - path.feedback_lost_at > kFeedbackDeadForRetry) {
+        Evict(path, "feedback lost", now);
+        path.phase = PathPhase::kFailed;
+        path.retry_at = MsAfter(now, config_.failed_retry_ms);
+        path.feedback_lost_at = Timestamp::MinusInfinity();
+        path.probing = false;
+      }
+    } else {
+      path.feedback_lost_at = Timestamp::MinusInfinity();
+    }
+  }
+}
+
+void PathController::RunRateControl(Timestamp now) {
+  overusing_now_.clear();
+  congested_now_.clear();
+  const bool want_more = quality_.bandwidth_limited();
+  // A growth probe may start when no other one is running and the last one
+  // had the time to come back and be judged. Probes that never get a free
+  // run add up to a second stream of padding that the link carries instead
+  // of video - and that eats the very room the next probe is looking for.
+  bool growth_probe_free =
+      RunningGrowthProbes() == 0 && RunningConnectProbes() == 0 &&
+      now >= next_growth_probe_not_before_;
+  for (const auto& owned : paths_) {
+    PathRuntime& path = *owned;
+    if (path.phase != PathPhase::kActive && path.phase != PathPhase::kReady) {
+      continue;
+    }
+    const int rtt_ms = RttMs(path);
+    const bool delay_overuse =
+        path.trend->State() == BandwidthUsage::kBwOverusing;
+    const double excess_loss = path.loss_ratio - path.random_loss_floor;
+    // A probe that just ended leaves its own queue draining behind it, and
+    // the delay trend of that drain is about the probe, not about the
+    // link: the detector starts fresh after the probe, so a few echoes
+    // through the draining queue are enough to flag it. The depth of the
+    // queue and the loss above the path's own floor are read as they are -
+    // they are evidence about the link even right after a probe.
+    const bool post_probe_drain =
+        !path.probing && now < path.probe_step_eval + Ms(rtt_ms);
+    // Random loss alone never throttles a path. Loss above its own floor
+    // while its delay is inflated is a queue overflowing. A queue that is
+    // already far deeper than it ever idle-stood is treated the same way:
+    // it is filling, and waiting for the drops or for the delay detector
+    // would let it grow to the queue limit first.
+    const bool congested =
+        path.phase == PathPhase::kActive && !path.probing &&
+        ((delay_overuse && !post_probe_drain) ||
+         path.queue_delay_ms > kCongestedQueueDelayMs ||
+         (excess_loss > config_.excess_loss_backoff && path.queue_delay_ms > 5));
+    if (congested) {
+      congested_now_.push_back(IndexOf(path));
+    }
+    if (path.probing) {
+      continue;
+    }
+    if (path.phase == PathPhase::kReady) {
+      // Not in use right now. When more bandwidth would help, look for it
+      // so that a spare path is measured when it is needed - but not while
+      // the path is congested, where the probe would only pile onto the
+      // queue that is already overflowing.
+      const bool capped =
+          group_cap_kbps_.count(GroupRoot(group_parent_,
+                                          static_cast<int>(IndexOf(path)))) > 0;
+      if (want_more && !capped && path.capacity_kbps > 0 &&
+          path.capacity_kbps < config_.path_rate_ceiling_kbps &&
+          now >= path.next_probe_time && !congested && growth_probe_free &&
+          path.queue_delay_ms <= kGrowthProbeQueueDelayMs) {
+        StartCapacityProbe(path, now);
+        BookGrowthProbeSlot(path, now);
+        growth_probe_free = false;
+      }
+      continue;
+    }
+
+    if (now < path.hold_until) {
+      continue;
+    }
+    if (congested) {
+      const int acked_short = LatestAckedKbps(path, kAckedShortMs);
+      // Loss compensation is priced with the path's own random floor, not
+      // with the measured loss: a queue overflowing on a shared link is
+      // what the backoff is reacting to, and compensating for it would
+      // read the congestion as capacity.
+      const double loss_compensation =
+          1.0 / (1.0 - std::clamp(path.random_loss_floor, 0.0, 0.5));
+      const int target = static_cast<int>(config_.backoff_factor * acked_short *
+                                           loss_compensation);
+      // A backoff never writes the estimate out of the usable band. Paths
+      // that share a link with the rest of the set are all backed off at
+      // once, and with every estimate below the band the whole set would
+      // evict itself. Their rate is capped by the shared bottleneck group
+      // instead, which is what keeps the link from overloading.
+      path.capacity_kbps = std::clamp(
+          std::min(path.capacity_kbps, target), BackoffFloorKbps(),
+          config_.path_rate_ceiling_kbps);
+      path.known_capacity_kbps = path.capacity_kbps;
+      path.hold_until = MsAfter(now, config_.backoff_hold_rtt_multiples * rtt_ms +
+                                          config_.backoff_hold_extra_ms);
+      ++path.overuse_events;
+      path.overuse_times.push_back(now);
+      path.next_probe_time = MsAfter(now, kProbeRetryDelay.ms());
+      overusing_now_.push_back(IndexOf(path));
+      while (!path.overuse_times.empty() &&
+             now - path.overuse_times.front() >
+                 Ms(config_.sustained_overuse_ms)) {
+        path.overuse_times.pop_front();
+      }
+      if (static_cast<int>(path.overuse_times.size()) >= kSustainedOveruses &&
+          path.capacity_kbps <= BackoffFloorKbps()) {
+        Evict(path, "sustained overload below 2 Mbps", now);
+      }
+      continue;
+    }
+
+    if (path.capacity_kbps >= config_.path_rate_ceiling_kbps) {
+      continue;
+    }
+    // Media that fills the path lets the estimate creep up, one growth step
+    // per round trip, until the delay detector says stop. A congested path
+    // is not growing: its link is full, and the bytes it delivers are the
+    // link, not headroom.
+    const bool saturated =
+        !congested && path.rate_kbps > 0 &&
+        path.sent_kbps >= 0.85 * path.rate_kbps;
+    if (saturated) {
+      const double per_rtt = 1.0 + config_.ambient_growth_percent / 100.0;
+      const double step =
+          1.0 + (per_rtt - 1.0) *
+                    std::min(1.0, control_interval_ms_ /
+                                    static_cast<double>(std::max(control_interval_ms_, rtt_ms)));
+      const int grown = std::min(
+          config_.path_rate_ceiling_kbps,
+          static_cast<int>(path.capacity_kbps * step + 0.5));
+      if (grown > path.capacity_kbps) {
+        path.capacity_kbps = grown;
+      }
+    }
+    // Idle capacity is only found by asking: send a short probe above the
+    // estimate and keep it if the path delivered it. Not while congested -
+    // the probe would land on the queue that is already overflowing.
+    const bool capped =
+        group_cap_kbps_.count(GroupRoot(group_parent_,
+                                        static_cast<int>(IndexOf(path)))) > 0;
+    if (want_more && !capped && now >= path.next_probe_time && !congested &&
+        growth_probe_free && path.queue_delay_ms <= kGrowthProbeQueueDelayMs) {
+      StartCapacityProbe(path, now);
+      BookGrowthProbeSlot(path, now);
+      growth_probe_free = false;
+    }
+  }
+}
+
+void PathController::StartCapacityProbe(PathRuntime& path, Timestamp now) {
+  // A per path step can only speak for a path that is not known to share
+  // a link: one path of a group cannot push far enough to test a link
+  // that the whole set is using, and its own link saturates first. Growth
+  // of a group cap is probed as a group, in `MaintainGroupProbe`.
+  path.probe_steps = {{std::min(config_.path_rate_ceiling_kbps,
+                                path.capacity_kbps *
+                                    config_.probe_growth_percent / 100),
+                       config_.probe_duration_ms}};
+  path.probe_step = 0;
+  path.connect_probe = false;
+  path.probe_capacity_before_kbps = path.capacity_kbps;
+  path.probing = true;
+  StartProbeStep(path, now);
+}
+
+void PathController::DissolveGroup(int root, int64_t justified_kbps,
+                                   Timestamp now) {
+  int members = 0;
+  for (const auto& owned : paths_) {
+    const size_t index = IndexOf(*owned);
+    if (owned->active &&
+        GroupRoot(group_parent_, static_cast<int>(index)) == root) {
+      ++members;
+    }
+  }
+  const int share = static_cast<int>(
+      std::max<int64_t>(BackoffFloorKbps(),
+                        justified_kbps / std::max(1, members)));
+  for (const auto& owned : paths_) {
+    const size_t index = IndexOf(*owned);
+    if (owned->active &&
+        GroupRoot(group_parent_, static_cast<int>(index)) == root) {
+      group_parent_[index] = static_cast<int>(index);
+      owned->capacity_kbps = std::clamp(
+          std::min(owned->capacity_kbps, share), BackoffFloorKbps(),
+          config_.path_rate_ceiling_kbps);
+      owned->known_capacity_kbps = owned->capacity_kbps;
+    }
+  }
+  group_cap_kbps_.erase(root);
+  group_last_shared_overload_.erase(root);
+  group_probe_failures_.erase(root);
+}
+
+void PathController::MaintainGroupProbe(Timestamp now) {
+  if (group_probe_.has_value()) {
+    if (now < group_probe_->eval_at) {
+      return;
+    }
+    EvaluateGroupProbe(now);
+    return;
+  }
+  if (now < next_group_probe_not_before_) {
+    return;
+  }
+  StartGroupProbe(now);
+}
+
+void PathController::StartGroupProbe(Timestamp now) {
+  // The biggest known group with room to be wrong about: its members carry
+  // media, its cap is what the quality decision is reading, and no member
+  // is congested right now.
+  std::map<int, int> group_sizes;
+  std::set<int> congested_groups;
+  for (const auto& owned : paths_) {
+    if (owned->phase != PathPhase::kActive || owned->probing) {
+      continue;
+    }
+    const int root = GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned)));
+    if (owned->queue_delay_ms > kGrowthProbeQueueDelayMs) {
+      // One member with a full queue is enough: the group's delivery over
+      // the step would then include that queue draining, which reads as
+      // room that is not there.
+      congested_groups.insert(root);
+      continue;
+    }
+    ++group_sizes[root];
+  }
+  int root = -1;
+  int members = 0;
+  for (const auto& [candidate_root, size] : group_sizes) {
+    if (group_cap_kbps_.count(candidate_root) == 0 ||
+        congested_groups.count(candidate_root) > 0) {
+      continue;
+    }
+    if (size > members) {
+      root = candidate_root;
+      members = size;
+    }
+  }
+  auto cap = group_cap_kbps_.find(root);
+  if (root < 0 || cap == group_cap_kbps_.end()) {
+    // Nothing to ask: without a known shared link the per path estimates
+    // are the aggregate, and their probes do the asking.
+    next_group_probe_not_before_ = MsAfter(now, config_.probe_cooldown_ms);
+    return;
+  }
+  GroupProbe probe;
+  probe.root = root;
+  probe.start = now;
+  probe.cap_before_kbps = cap->second;
+  // The step: the group carries `step` more for `probe_duration_ms`, and
+  // the verdict waits for the reports of the whole step, one round trip
+  // and the depth of the queue behind it. The step also arrives spread
+  // over its own serialization at the far end, so the verdict waits an
+  // extra step for it, the same way the per path probes do; a verdict on
+  // the head of the step alone would read the tail as a failed question.
+  const int64_t duration_ms = config_.probe_duration_ms;
+  const int64_t eval_extra = duration_ms + RttMsOfGroup(root) +
+                             RttMsOfGroup(root) / 2 + config_.probe_settle_ms;
+  for (const auto& owned : paths_) {
+    if (owned->phase == PathPhase::kActive &&
+        GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned))) == root) {
+      // Every byte the group pushes counts here, padding included: the
+      // padding is the part of the step the encoder does not fill, and it
+      // is exactly the part that tests the link.
+      probe.sent_before[IndexOf(*owned)] = owned->total_sent_bytes;
+    }
+  }
+  int64_t max_queue_delay = 0;
+  for (const auto& owned : paths_) {
+    if (owned->phase == PathPhase::kActive &&
+        GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned))) == root) {
+      max_queue_delay = std::max<int64_t>(max_queue_delay, owned->queue_delay_ms);
+      const double loss_compensation =
+          1.0 / (1.0 - std::clamp(owned->random_loss_floor, 0.0, 0.5));
+      probe.delivered_kbps_before += static_cast<int64_t>(
+          LatestAckedKbps(*owned, kAckedMidMs) * loss_compensation);
+    }
+  }
+
+  probe.eval_at =
+      MsAfter(now, duration_ms + eval_extra + max_queue_delay);
+  // The step is a fraction of what the group is delivering, never of what
+  // the cap claims: a probe that rides on its own padding would keep
+  // answering itself and climb the cap to the ceiling.
+  const int64_t step = std::max<int64_t>(
+      1000, static_cast<int64_t>(probe.delivered_kbps_before *
+                                 config_.group_probe_step_percent / 100));
+  cap->second = static_cast<int>(
+      std::min<int64_t>(static_cast<int64_t>(cap->second) + step,
+                        kMaxGroupCapKbps));
+  group_probe_ = probe;
+}
+
+void PathController::EvaluateGroupProbe(Timestamp now) {
+  GroupProbe probe = *group_probe_;
+  group_probe_.reset();
+  // A step the link carried means there is more room: ask again at once.
+  // A step it did not carry means the queue took it; give it time to
+  // drain before the next question.
+  next_group_probe_not_before_ = Timestamp::MinusInfinity();
+  auto cap = group_cap_kbps_.find(probe.root);
+  if (cap == group_cap_kbps_.end()) {
+    return;
+  }
+  int64_t sent_rise = 0;
+  double delivered_rise = 0;
+  for (const auto& [index, sent_at_start] : probe.sent_before) {
+    PathRuntime* member = paths_[index].get();
+    if (member->phase != PathPhase::kActive ||
+        GroupRoot(group_parent_, static_cast<int>(index)) != probe.root) {
+      continue;
+    }
+    sent_rise += member->total_sent_bytes - sent_at_start;
+    // Both ends of the delivery are read from the report history now, so
+    // the measurement covers exactly the probe window no matter how far
+    // the reports were behind when the step started.
+    delivered_rise += ReceivedBytesAt(*member, probe.eval_at.ms()) -
+                      ReceivedBytesAt(*member, probe.start.ms());
+  }
+  // Of the bytes the group pushed while the step was up, the ones in the
+  // last stretch of the window are still on the wire or in the queue when
+  // the verdict falls: they arrive one way delay and a queue later. The
+  // expectation is scaled to the share that could have made it back.
+  const int64_t window_ms =
+      std::max<int64_t>(1, (probe.eval_at - probe.start).ms());
+  int64_t lag_ms = 0;
+  for (const auto& owned : paths_) {
+    if (owned->phase == PathPhase::kActive &&
+        GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned))) == probe.root) {
+      lag_ms = std::max<int64_t>(lag_ms, RttMs(*owned) / 2 + owned->queue_delay_ms);
+    }
+  }
+  const double expected_share =
+      std::max(0.4, 1.0 - static_cast<double>(lag_ms) / window_ms);
+  const bool carried =
+      sent_rise > 0 && delivered_rise >= config_.probe_success_ratio *
+                                               expected_share * sent_rise;
+  if (carried) {
+    group_probe_failures_[probe.root] = 0;
+  }
+  if (carried) {
+    // The link carried the step: the group's members jointly delivered
+    // `cap` worth of traffic, which is evidence about them as well. Their
+    // estimates follow the cap so a light encoder - one whose demand never
+    // saturates a path on its own - still counts the proven capacity.
+    const double grown =
+        static_cast<double>(cap->second) / probe.cap_before_kbps;
+    if (grown > 1.0) {
+      for (const auto& owned : paths_) {
+        if (owned->phase != PathPhase::kActive ||
+            GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned))) !=
+                probe.root) {
+          continue;
+        }
+        owned->capacity_kbps = std::clamp(
+            static_cast<int>(owned->capacity_kbps * grown),
+            BackoffFloorKbps(), config_.path_rate_ceiling_kbps);
+        owned->known_capacity_kbps = owned->capacity_kbps;
+      }
+    }
+    return;  // The link took the step; the raised cap stays.
+  }
+  next_group_probe_not_before_ = MsAfter(now, config_.probe_cooldown_ms);
+  if (sent_rise <= 0) {
+    // Nothing was pushed: the step never reached the wire, so it proved
+    // nothing. Undo it and ask again later.
+    cap->second = probe.cap_before_kbps;
+    return;
+  }
+  // The step did not come back. What the group delivered lately is what
+  // this link carries, plus the headroom: the cap comes down to that, no
+  // matter how high the previous probes had run it. A link that shrank
+  // is caught in one failed step this way.
+  int64_t delivered_kbps = 0;
+  for (const auto& owned : paths_) {
+    if (owned->phase != PathPhase::kActive ||
+        GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned))) != probe.root) {
+      continue;
+    }
+    const double loss_compensation =
+        1.0 / (1.0 - std::clamp(owned->random_loss_floor, 0.0, 0.5));
+    delivered_kbps += static_cast<int64_t>(
+        LatestAckedKbps(*owned, kAckedMidMs) * loss_compensation);
+  }
+  const int64_t justified = static_cast<int64_t>(
+      config_.bottleneck_cap_headroom * delivered_kbps);
+  if (justified < BackoffFloorKbps()) {
+    // The group cannot even justify the band floor: its shared overload
+    // evidence was spurious. Let the paths count separately again.
+    DissolveGroup(probe.root, justified, now);
+    return;
+  }
+  cap->second = static_cast<int>(
+      std::min<int64_t>(probe.cap_before_kbps, justified));
+  // A step that never comes back, step after step, says this group is not
+  // the bottleneck's owner - usually the link is shared with another
+  // group whose probes do the work. Its dead cap and its probe padding
+  // would strangle the set, so it is taken apart.
+  const int failures = ++group_probe_failures_[probe.root];
+  if (failures >= 4) {
+    DissolveGroup(probe.root, justified, now);
+  }
+}
+
+int64_t PathController::RttMsOfGroup(int root) const {
+  int64_t rtt = 0;
+  int members = 0;
+  for (const auto& owned : paths_) {
+    if (owned->phase == PathPhase::kActive &&
+        GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned))) == root) {
+      rtt += RttMs(*owned);
+      ++members;
+    }
+  }
+  return members > 0 ? rtt / members : config_.default_rtt_ms;
+}
+
+void PathController::UpdateBottlenecks(Timestamp now) {
+  std::set<std::pair<size_t, size_t>> pairs;
+  for (size_t a = 0; a < congested_now_.size(); ++a) {
+    for (size_t b = a + 1; b < congested_now_.size(); ++b) {
+      pairs.emplace(congested_now_[a], congested_now_[b]);
+    }
+  }
+  for (auto it = co_overuse_last_.begin(); it != co_overuse_last_.end();) {
+    if (pairs.count(it->first) == 0 && now - it->second > kCoOveruseMemory) {
+      co_overuse_count_.erase(it->first);
+      it = co_overuse_last_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (const auto& pair : pairs) {
+    // Paths that are congested together share a queue. The evidence is the
+    // per tick congestion check, which no backoff hold silences, so paths
+    // of one link are seen together even when their backoffs run out of
+    // step. One sighting merges them: a merged group can always grow its
+    // cap again on probe evidence, but a split one has its members fight
+    // over the same link without knowing it.
+    if (++co_overuse_count_[pair] >= 1) {
+      const int a = GroupRootCompress(group_parent_, static_cast<int>(pair.first));
+      const int b = GroupRootCompress(group_parent_, static_cast<int>(pair.second));
+      if (a != b) {
+        group_parent_[a] = b;
+      }
+    }
+    co_overuse_last_.insert_or_assign(pair, now);
+  }
+
+  std::map<int, std::vector<PathRuntime*>> groups;
+  for (const auto& owned : paths_) {
+    if (owned->phase == PathPhase::kActive) {
+      groups[GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned)))]
+          .push_back(owned.get());
+    }
+  }
+  for (const auto& [root, members] : groups) {
+    if (members.size() < 2) {
+      continue;
+    }
+    int overloading = 0;
+    int delivered_kbps = 0;
+    for (PathRuntime* member : members) {
+      // The group's limit is what all of its members delivered together,
+      // no matter which of them flagged the congestion this tick: a tick
+      // where two paths happen to carry the evidence still has to read the
+      // whole group's delivery, or the cap collapses to the two paths that
+      // happened to speak up.
+      const double loss_compensation =
+          1.0 / (1.0 - std::clamp(member->random_loss_floor, 0.0, 0.5));
+      delivered_kbps +=
+          static_cast<int>(LatestAckedKbps(*member, kAckedMidMs) *
+                           loss_compensation);
+      if (std::find(congested_now_.begin(), congested_now_.end(),
+                    IndexOf(*member)) != congested_now_.end()) {
+        ++overloading;
+      }
+    }
+    if (overloading >= 2) {
+      // A shared bottleneck: what the group delivered together is its
+      // limit, not the sum of what each path can do alone. The headroom
+      // pays for the encoder target's own margin, so the group runs just
+      // under the link once the target is priced.
+      group_cap_kbps_[root] = std::max(
+          BackoffFloorKbps(),
+          static_cast<int>(config_.bottleneck_cap_headroom * delivered_kbps));
+      group_last_shared_overload_.insert_or_assign(root, now);
+    } else {
+      // The cap itself only grows on the word of a probe
+      // (`RaiseGroupCapFromProbe`); nothing to do on a quiet tick.
+      auto last = group_last_shared_overload_.find(root);
+      if (last != group_last_shared_overload_.end() &&
+          now - last->second > Ms(config_.bottleneck_group_decay_ms)) {
+        // Long without a shared overload: let the paths count separately.
+        for (PathRuntime* member : members) {
+          group_parent_[IndexOf(*member)] = static_cast<int>(IndexOf(*member));
+        }
+        group_cap_kbps_.erase(root);
+        group_last_shared_overload_.erase(last);
+      }
+    }
+  }
+}
+
+PathMetrics PathController::MetricsOf(const PathRuntime& path) const {
+  PathMetrics metrics;
+  metrics.id = path.id;
+  metrics.rtt_ms = RttMs(path);
+  // The filtered loss when one has been measured; the raw window only
+  // stands in until then.
+  metrics.loss_ratio = path.loss_ema < 0 ? path.loss_ratio : path.loss_ema;
+  metrics.loss_ema_updates = path.loss_ema_updates;
+  metrics.jitter_ms = static_cast<int>(path.jitter_ms);
+  // While the estimate is still inside the tolerance window of the band
+  // check, report it as in band so the selector does not drop the path for
+  // a few ticks of noise.
+  metrics.bandwidth_kbps =
+      path.below_band_ticks < kBelowBandTicks
+          ? std::clamp(path.capacity_kbps, kMinPathBandwidthKbps,
+                       kMaxPathBandwidthKbps)
+          : path.capacity_kbps;
+  metrics.feedback_alive = path.feedback_alive;
+  return metrics;
+}
+
+void PathController::RunSelection(Timestamp now) {
+  PathRuntime* direct =
+      direct_id_.has_value() ? Find(*direct_id_) : nullptr;
+
+  // "Direct path first": the direct path is used the moment it is up. It
+  // only counts as failed when it did not come up in time, lost its
+  // feedback or was evicted, and it may return after it has been stable
+  // for a while.
+  const bool has_relay_candidates =
+      paths_.size() > (direct ? 1u : 0u);
+  if (direct && !direct_failed_) {
+    const bool up = direct->phase == PathPhase::kReady ||
+                    direct->phase == PathPhase::kActive;
+    const bool gave_up = !up && started_ && has_relay_candidates &&
+                         now - started_at_ >
+                             Ms(config_.direct_connect_timeout_ms);
+    if (direct->phase == PathPhase::kFailed || direct->phase == PathPhase::kEvicted ||
+        gave_up) {
+      direct_failed_ = true;
+      direct_stable_since_ = Timestamp::MinusInfinity();
+    }
+  }
+  if (direct && direct_failed_) {
+    const bool stable =
+        (direct->phase == PathPhase::kReady ||
+         direct->phase == PathPhase::kActive) &&
+        direct->feedback_alive;
+    if (!stable) {
+      direct_stable_since_ = Timestamp::MinusInfinity();
+    } else if (direct_stable_since_.IsMinusInfinity()) {
+      direct_stable_since_ = now;
+    } else if (now - direct_stable_since_ >= kDirectRecoverTime) {
+      direct_failed_ = false;
+    }
+  }
+  const bool direct_in_use =
+      direct && !direct_failed_ &&
+      (direct->phase == PathPhase::kReady || direct->phase == PathPhase::kActive) &&
+      direct->feedback_alive;
+  const bool relays_allowed =
+      (!direct || direct_failed_ || config_.relay_augmentation) &&
+      (!direct || direct_failed_ || !has_relay_candidates ||
+       now - started_at_ >= Ms(config_.relay_selection_delay_ms));
+  const int limit =
+      (direct_in_use && !config_.relay_augmentation)
+          ? 1
+          : config_.selected_path_count;
+
+  // Which paths may be selected right now.
+  std::vector<PathRuntime*> eligible;
+  std::vector<PathRuntime*> unstable;
+  for (const auto& owned : paths_) {
+    PathRuntime& path = *owned;
+    if (path.phase != PathPhase::kReady && path.phase != PathPhase::kActive) {
+      continue;
+    }
+    const bool is_relay = !path.is_direct;
+    if (is_relay && !relays_allowed) {
+      if (path.active) {
+        path.active = false;
+        path.phase = PathPhase::kReady;
+        path.active_since = Timestamp::MinusInfinity();
+      }
+      continue;
+    }
+    if (!path.feedback_alive) {
+      continue;  // Handled by UpdateMeasurements.
+    }
+    if (now < path.cooldown_until) {
+      continue;
+    }
+    // The 2-10 Mbps band, with a few ticks of tolerance for the estimate.
+    if (!BandwidthInRange(path.capacity_kbps)) {
+      ++path.below_band_ticks;
+    } else {
+      path.below_band_ticks = 0;
+    }
+    if (path.below_band_ticks >= kBelowBandTicks) {
+      if (path.active) {
+        Evict(path, "bandwidth left 2-10 Mbps", now);
+      }
+      continue;
+    }
+    eligible.push_back(&path);
+  }
+
+  // Continuous stability check of the active set.
+  std::vector<PathMetrics> active_metrics;
+  std::vector<PathRuntime*> active;
+  for (PathRuntime* path : eligible) {
+    if (path->active) {
+      active_metrics.push_back(MetricsOf(*path));
+      active.push_back(path);
+    }
+  }
+  if (!active.empty()) {
+    const StabilityResult stability =
+        EvictUnstablePaths(active_metrics, config_.stability);
+    for (PathRuntime* path : active) {
+      const auto flagged = std::find_if(
+          stability.evicted.begin(), stability.evicted.end(),
+          [&](const PathDecision& decision) {
+            return decision.metrics.id == path->id;
+          });
+      if (flagged == stability.evicted.end()) {
+        path->unstable_ticks = 0;
+        continue;
+      }
+      // Continuous check: only a path that keeps failing the stability
+      // rules is thrown out.
+      if (++path->unstable_ticks >= config_.eviction_confirm_ticks) {
+        path->unstable_ticks = 0;
+        Evict(*path, flagged->reason, now);
+      }
+    }
+  }
+
+  // Select: RTT similar first, then lower loss, direct path first.
+  std::vector<PathMetrics> candidates;
+  std::vector<PathRuntime*> selectable;
+  std::vector<std::string> current_ids;
+  for (PathRuntime* path : eligible) {
+    if (path->phase != PathPhase::kReady && path->phase != PathPhase::kActive) {
+      continue;  // Evicted just now.
+    }
+    candidates.push_back(MetricsOf(*path));
+    selectable.push_back(path);
+    if (path->active) {
+      current_ids.push_back(path->id);
+    }
+  }
+  std::vector<PathRuntime*> chosen;
+  if (!candidates.empty()) {
+    SelectionOptions options;
+    options.limit = limit;
+    if (direct_in_use) {
+      options.preferred_id = *direct_id_;
+    }
+    options.current_ids = current_ids;
+    const SelectionResult selection = SelectPaths(candidates, options);
+    for (const PathDecision& decision : selection.selected) {
+      for (PathRuntime* path : selectable) {
+        if (path->id == decision.metrics.id) {
+          chosen.push_back(path);
+        }
+      }
+    }
+  }
+
+  active_ids_.clear();
+  active_count_ = 0;
+  for (const auto& owned : paths_) {
+    PathRuntime& path = *owned;
+    const bool selected =
+        std::find(chosen.begin(), chosen.end(), &path) != chosen.end();
+    if (selected) {
+      if (!path.active) {
+        path.active_since = now;
+      }
+      path.active = true;
+      path.phase = PathPhase::kActive;
+      path.bottleneck_group = GroupRoot(group_parent_, static_cast<int>(IndexOf(path)));
+      active_ids_.push_back(path.id);
+      ++active_count_;
+    } else if (path.active || path.phase == PathPhase::kActive) {
+      path.active = false;
+      path.phase = PathPhase::kReady;
+      path.active_since = Timestamp::MinusInfinity();
+      path.rate_kbps = 0;
+      path.capacity_kbps = std::max(path.capacity_kbps, config_.path_rate_floor_kbps);
+    }
+  }
+  if (!media_ready_ && active_count_ > 0) {
+    media_ready_ = true;
+    first_path_ready_at_ = now;
+  }
+}
+
+void PathController::UpdateAggregate(Timestamp now) {
+  aggregate_rate_kbps_ = 0;
+  drain_kbps_ = 0;
+  double loss_weighted = 0;
+  int loss_weight = 0;
+  for (const auto& owned : paths_) {
+    PathRuntime& path = *owned;
+    if (!path.active) {
+      continue;
+    }
+    // A probe step only sends while the step lasts; it is not bandwidth
+    // the set can carry, so the drain and the quality decision ignore it.
+    const bool probing_now = path.probing && now < path.probe_step_end;
+    const int rate = probing_now ? path.probe_rate_kbps
+                                 : EffectiveRateKbps(path);
+    path.rate_kbps = rate;
+    aggregate_rate_kbps_ += rate;
+    drain_kbps_ += EffectiveRateKbps(path);
+    if (rate > 0) {
+      loss_weighted += path.loss_ratio * rate;
+      loss_weight += rate;
+    }
+  }
+  const double measured_loss =
+      loss_weight > 0 ? loss_weighted / loss_weight : 0;
+  erasure_loss_ =
+      std::clamp(measured_loss * config_.erasure_loss_margin + 0.01,
+                 config_.erasure_loss_floor, config_.erasure_loss_cap);
+
+  // The overhead the media budget has to price: parity and
+  // retransmissions are proportional to the media rate, control traffic is
+  // a fixed allowance. Probe padding is left out - it is a short, hired
+  // burst, and pricing it in would dip the budget below the switch
+  // thresholds every time a path looks for spare capacity.
+  const int overhead_kbps =
+      parity_kbps_ + rtx_kbps_ + config_.control_overhead_kbps;
+  quality_.Update(drain_kbps_, overhead_kbps, now);
+}
+
+int PathController::EffectiveRateKbps(const PathRuntime& path) const {
+  const int root = path.bottleneck_group;
+  const auto cap = group_cap_kbps_.find(root);
+  if (cap == group_cap_kbps_.end()) {
+    return path.capacity_kbps;
+  }
+  int64_t capacity_kbps = 0;
+  for (const auto& owned : paths_) {
+    if (owned->active && owned->bottleneck_group == root) {
+      capacity_kbps += owned->capacity_kbps;
+    }
+  }
+  if (capacity_kbps <= 0) {
+    return path.capacity_kbps;
+  }
+  // The share of the group cap this path would get at its own estimate.
+  // The share is not clamped by the estimate: the cap is what the probes
+  // proved the shared link carries, and the estimates of paths that have
+  // been backed off to the floor would otherwise keep the whole group from
+  // using it. The pace is still a pace - the scheduler only sends what the
+  // encoder and the probes produce, spread by these credits.
+  const int64_t share =
+      static_cast<int64_t>(cap->second) * path.capacity_kbps / capacity_kbps;
+  return static_cast<int>(
+      std::min<int64_t>(std::max<int64_t>(share, 0),
+                        config_.path_rate_ceiling_kbps));
+}
+
+int PathController::EncoderTargetKbps() const {
+  int target = quality_.target().bitrate_kbps;
+  const int cap = MediaRateCapKbps();
+  if (cap > 0) {
+    // At 4K parity has to fit under the peak as well.
+    const int media_kbps = media_kbps_;
+    const double parity_ratio =
+        media_kbps > 0 ? std::clamp(static_cast<double>(parity_kbps_) / media_kbps, 0.02, 2.0)
+                       : 0.1;
+    const int room = cap - rtx_kbps_ - padding_kbps_ - 300;
+    target = std::min(target, static_cast<int>(room / (1.0 + parity_ratio)));
+  }
+  return std::max(config_.path_rate_floor_kbps, target);
+}
+
+int PathController::MediaRateCapKbps() const {
+  // Everything the scheduler sends except control traffic stays under what
+  // the active paths can drain right now: the group cap has already split
+  // the rates of paths that share a link, so `drain_kbps_` is what the
+  // wire can actually take. At 4k the transmitted peak bounds it as well.
+  // The cap reaches the encoder as part of its target and the scheduler as
+  // a token bucket, so an estimate that is briefly optimistic cannot queue
+  // a keyframe burst behind a link that is already full.
+  int cap = drain_kbps_;
+  if (quality_.target().resolution == VideoResolution::k4k) {
+    cap = std::min(cap, config_.peak_send_bitrate_kbps -
+                            config_.peak_control_reserve_kbps);
+  }
+  return cap;
+}
+
+int PathController::StragglerGraceMs() const {
+  int min_rtt = 0;
+  int max_rtt = 0;
+  for (const auto& owned : paths_) {
+    if (!owned->active) {
+      continue;
+    }
+    const int rtt = RttMs(*owned);
+    if (min_rtt == 0 || rtt < min_rtt) {
+      min_rtt = rtt;
+    }
+    max_rtt = std::max(max_rtt, rtt);
+  }
+  // A missing packet is only lost once every path of the set had the time
+  // to deliver it: the spread of the round trip times, plus a margin for
+  // the pacer and the jitter of the slowest path.
+  constexpr int kSpreadMarginMs = 15;
+  constexpr int kMaxGraceMs = 120;
+  return std::clamp(max_rtt - min_rtt + kSpreadMarginMs,
+                    config_.reassembler_straggler_grace_ms, kMaxGraceMs);
+}
+
+std::vector<SchedulerPath> PathController::SchedulerPaths(
+    Timestamp now) const {
+  std::vector<SchedulerPath> result;
+  for (const auto& owned : paths_) {
+    SchedulerPath path;
+    path.id = owned->id;
+    path.rtt_ms = RttMs(*owned);
+    path.loss_ratio = owned->loss_ratio;
+    // A probe step only sends while the step lasts. Once it is over the
+    // path waits for the reports that judge it, at its normal rate.
+    const bool probing_now =
+        owned->probing && now < owned->probe_step_end;
+    if (probing_now) {
+      path.rate_kbps = owned->probe_rate_kbps;
+      path.padding = true;
+    } else if (owned->active) {
+      path.rate_kbps = owned->probing ? EffectiveRateKbps(*owned)
+                                      : owned->rate_kbps;
+      // While the group probe runs, the group's rates are already raised
+      // (the cap holds the step). Padding fills whatever the encoder does
+      // not, so the step tests the link itself and not the encoder's
+      // appetite.
+      if (group_probe_.has_value() &&
+          GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned))) ==
+              group_probe_->root &&
+          now < group_probe_->start + Ms(config_.probe_duration_ms)) {
+        path.padding = true;
+      }
+    }
+    result.push_back(path);
+  }
+  return result;
+}
+
+std::vector<std::string> PathController::ActivePathIds() const {
+  return active_ids_;
+}
+
+std::vector<PathSnapshot> PathController::Snapshots() const {
+  std::vector<PathSnapshot> result;
+  for (const auto& owned : paths_) {
+    const PathRuntime& path = *owned;
+    PathSnapshot snapshot;
+    snapshot.id = path.id;
+    snapshot.is_direct = path.is_direct;
+    snapshot.phase = path.phase;
+    snapshot.rtt_ms = RttMs(path);
+    snapshot.jitter_ms = static_cast<int>(path.jitter_ms);
+    snapshot.queue_delay_ms = path.queue_delay_ms;
+    snapshot.loss_ratio = path.loss_ratio;
+    snapshot.random_loss_floor = path.random_loss_floor;
+    snapshot.bandwidth_kbps = path.capacity_kbps;
+    snapshot.rate_kbps = path.probing ? path.probe_rate_kbps : path.rate_kbps;
+    snapshot.acked_kbps = path.acked_kbps;
+    snapshot.sent_kbps = path.sent_kbps;
+    snapshot.feedback_alive = path.feedback_alive;
+    snapshot.probing = path.probing;
+    snapshot.active = path.active;
+    snapshot.overuse_events = path.overuse_events;
+    snapshot.evictions = path.evictions;
+    snapshot.evictions_for_loss = path.evictions_for_loss;
+    snapshot.last_evict_reason = path.last_evict_reason;
+    snapshot.bottleneck_group = path.bottleneck_group;
+    snapshot.ready_at = path.ready_at;
+    snapshot.active_since = path.active_since;
+    result.push_back(snapshot);
+  }
+  return result;
+}
+
+}  // namespace multipath
+}  // namespace webrtc
