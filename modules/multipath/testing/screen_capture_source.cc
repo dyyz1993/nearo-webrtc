@@ -20,7 +20,9 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "api/video/i420_buffer.h"
 #include "api/video/video_frame_buffer.h"
@@ -381,7 +383,10 @@ void ScreenCaptureSource::CaptureFrame() {
     MutexLock lock(&lock_);
     capture_times_.emplace(rtp_timestamp, capture_time);
     capture_order_.push_back(rtp_timestamp);
-    while (capture_order_.size() > 600) {
+    // Keep the whole session's history: the wire-to-capture alignment
+    // matches displayed frames against it, and a displayed frame can lag
+    // the capture by seconds at the top of the latency range.
+    while (capture_order_.size() > (1 << 16)) {
       capture_times_.erase(capture_order_.front());
       capture_order_.pop_front();
     }
@@ -468,33 +473,105 @@ void ScreenCaptureSource::RenderDesktop(int64_t frame_index, int64_t time_ms) {
   FillRect(desktop_, cursor_x + 28, cursor_y + 28, 16, 16, 250, 128, 128);
 }
 
-std::optional<Timestamp> ScreenCaptureSource::CaptureTimeOf(
-    uint32_t rtp_timestamp) const {
-  MutexLock lock(&lock_);
-  if (capture_times_.empty()) {
-    return std::nullopt;
-  }
-  // Frames that come back from the peer carry the RTP timestamp the send
-  // pipeline derived from the capture time, which need not match this
-  // source's own 90 kHz stamp bit for bit (it truncates the sub
-  // milliseconds and may carry an NTP offset). Take the closest frame and
-  // require it to be near, so a gap in the map reads as "unknown" instead
-  // of silently returning the wrong frame's capture time.
-  constexpr uint32_t kTolerance = 450;  // 5 ms at 90 kHz.
-  const auto next = capture_times_.upper_bound(rtp_timestamp);
-  std::optional<Timestamp> best;
+namespace {
+
+// How far a wire stamp may sit from a capture stamp and still count as the
+// same frame. The send pipeline rebuilds the RTP timestamps from the frame's
+// NTP time in whole milliseconds at the moment the frame reaches the stream
+// encoder (`VideoStreamEncoder::OnFrame`), so a wire stamp sits within a
+// few milliseconds of its frame's capture stamp -- a fraction of the 3000
+// tick (33 ms) capture interval, never ambiguous at this tolerance.
+constexpr uint32_t kStampTolerance = 1200;  // ~13 ms at 90 kHz.
+
+}  // namespace
+
+// Nearest capture stamp within `kStampTolerance` of `local`, under an
+// already-held lock.
+std::optional<std::pair<uint32_t, Timestamp>>
+ScreenCaptureSource::NearestCaptureStamp(uint32_t local) const {
+  const auto next = capture_times_.upper_bound(local);
+  std::optional<std::pair<uint32_t, Timestamp>> best;
   uint32_t best_distance = std::numeric_limits<uint32_t>::max();
   if (next != capture_times_.begin()) {
     const auto previous = std::prev(next);
-    best = previous->second;
-    best_distance = rtp_timestamp - previous->first;
+    best = std::make_pair(previous->first, previous->second);
+    best_distance = local - previous->first;
   }
   if (next != capture_times_.end() &&
-      next->first - rtp_timestamp < best_distance) {
-    best = next->second;
-    best_distance = next->first - rtp_timestamp;
+      next->first - local < best_distance) {
+    best = std::make_pair(next->first, next->second);
+    best_distance = next->first - local;
   }
-  return best_distance <= kTolerance ? best : std::nullopt;
+  if (best_distance <= kStampTolerance) {
+    return best;
+  }
+  return std::nullopt;
+}
+
+bool ScreenCaptureSource::AlignWireTimestamps(
+    std::span<const uint32_t> wire_stamps) {
+  MutexLock lock(&lock_);
+  if (wire_stamps.empty() || capture_times_.empty() ||
+      wire_offset_.has_value()) {
+    return wire_offset_.has_value();
+  }
+  // Try every captured stamp as the anchor of the first wire stamp and
+  // keep the offset that lands the most wire stamps on a captured one.
+  // The true offset hits (nearly) every stamp; a wrong one is off by
+  // whole frames and hits none. Until enough stamps pin the offset down,
+  // report "not learned" and let the caller retry with more stamps.
+  const size_t candidates =
+      std::min<size_t>(capture_times_.size(), 1 << 12);
+  int best_hits = 0;
+  int runner_up_hits = 0;
+  std::optional<uint32_t> best_offset;
+  auto anchor = capture_times_.begin();
+  for (size_t j = 0; j < candidates; ++j, ++anchor) {
+    // Unsigned arithmetic: the difference is taken modulo 2^32, exactly
+    // how the sender wraps the stamps.
+    const uint32_t offset = wire_stamps.front() - anchor->first;
+    int hits = 0;
+    for (const uint32_t wire : wire_stamps) {
+      if (NearestCaptureStamp(wire - offset).has_value()) {
+        ++hits;
+      }
+    }
+    if (hits > best_hits) {
+      runner_up_hits = best_hits;
+      best_hits = hits;
+      best_offset = offset;
+    } else if (hits > runner_up_hits) {
+      runner_up_hits = hits;
+    }
+    // Nothing beats an all-match; stop scanning once one is found.
+    if (best_hits == static_cast<int>(wire_stamps.size())) {
+      break;
+    }
+  }
+  const int needed = std::max<int>(1, static_cast<int>(wire_stamps.size()) *
+                                              9 / 10);
+  if (best_hits < needed || best_hits - runner_up_hits < 2) {
+    return false;
+  }
+  wire_offset_ = best_offset;
+  return true;
+}
+
+std::optional<Timestamp> ScreenCaptureSource::CaptureTimeOf(
+    uint32_t rtp_timestamp) const {
+  MutexLock lock(&lock_);
+  if (!wire_offset_.has_value() || capture_times_.empty()) {
+    return std::nullopt;
+  }
+  // The wire stamps are the capture stamps plus the constant offset that
+  // `AlignWireTimestamps` learned, plus a few milliseconds of quantization
+  // from the whole-ms NTP clock the sender derives them from, so the match
+  // is nearest-within-tolerance.
+  const auto found = NearestCaptureStamp(rtp_timestamp - *wire_offset_);
+  if (found.has_value()) {
+    return found->second;
+  }
+  return std::nullopt;
 }
 
 uint64_t ScreenCaptureSource::frames_captured() const {

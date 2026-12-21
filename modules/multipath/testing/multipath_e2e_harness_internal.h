@@ -114,11 +114,16 @@ class DisplaySink : public VideoSinkInterface<VideoFrame> {
 
  private:
   void Dump(const VideoFrame& frame);
+  // Fills in `frame.capture_to_display_ms` from the capture source.
+  void FillLatency(DisplayedFrame* frame, Timestamp displayed_at) const;
 
   Clock* const clock_;
   ScreenCaptureSource* const source_;
   mutable Mutex lock_;
   std::vector<DisplayedFrame> frames_ RTC_GUARDED_BY(&lock_);
+  // The wire RTP timestamps of the frames above, for the capture source's
+  // wire-to-capture stamp alignment.
+  std::vector<uint32_t> wire_stamps_ RTC_GUARDED_BY(&lock_);
   FILE* file_ = nullptr;
   int64_t dump_interval_ms_ = 500;
   int64_t last_dump_ms_ = -1;

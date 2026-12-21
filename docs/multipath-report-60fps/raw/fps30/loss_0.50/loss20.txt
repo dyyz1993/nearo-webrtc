@@ -1,0 +1,20 @@
+=== loss20 (VP9, simulated time, 24.4 s session, 24.5 s wall clock) ===
+connect: first path ready   320 ms, first frame   999 ms (1.00 s) on 'direct'
+candidates: 20 relays, rtt 40-201 ms, capacity 3147-9634 kbps, usable rtt span 162 ms
+selection: up to 10 active (7 in the first second), rtt span 25 ms, loss median 0.512 of 0.510 candidates
+evictions: 1 (0 for loss alone) [sustained overload below 2 Mbps]
+  1080p    1.0-   7.5 s:   4.3 fps (steady   2.2), hitches 0, freezes 1, max gap 223 ms, latency avg 966 p95 1102 ms, peak 24372 kbps
+  1440p    7.5-   8.1 s:   8.3 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 24607 kbps
+     4k    8.1-  13.0 s:   1.6 fps (steady   0.9), hitches 0, freezes 0, max gap 33 ms, latency avg 908 p95 915 ms, peak 20488 kbps
+  1440p   13.0-  23.5 s:   2.5 fps (steady   2.1), hitches 0, freezes 1, max gap 3586 ms, latency avg 925 p95 916 ms, peak 24186 kbps
+  1080p   23.5-  23.7 s:  38.8 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 20354 kbps
+input: sent 1465, received 1464, expired 0, latency p50 20 p99 63 max 97 ms
+wire: 14709 packets lost, 3770 recovered by parity, 634 frames repaired, 85 incomplete, 1280 stale dropped
+queue: 0 packets left (0 ms), reassembler: 722 released, 637 complete, hold max 72 ms
+decode: 77 decoded (9 key), 549 dropped by receiver, 7 freezes, jitter buffer 0 ms
+parity: 15295 packets sent, 690 groups went out short
+frames: 733 captured, 721 encoded, 77 displayed (12 dropped by sender)
+decode: 77 decoded (9 key), 549 dropped by receiver, 7 freezes, jitter buffer 0 ms
+parity: 15295 packets sent, 690 groups went out short
+checks: 4 of 5 passed
+  FAIL display_follows_encode: 77 of 721 encoded frames displayed (80% bar)

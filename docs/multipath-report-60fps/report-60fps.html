@@ -1,0 +1,540 @@
+<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Nearo multipath — 60 fps and loss sweep report</title>
+<style>
+:root { color-scheme: light; }
+.viz-root {
+  --page: #f9f9f9; --surface: #ffffff;
+  --ink: #191919; --ink-2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894;
+  --status-good: #0aac23; --status-critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919;
+    --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
+    --status-good: #0aac23; --status-critical: #dc3c3d;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface: #191919;
+  --ink: #efefef; --ink-2: #9c9c9c;
+  --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+  --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
+  --status-good: #0aac23; --status-critical: #dc3c3d;
+}
+.viz-root {
+  margin: 0; background: var(--page); color: var(--ink);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+.wrap { max-width: 1180px; margin: 0 auto; padding: 24px 20px 80px; }
+h1 { font-size: 26px; margin: 8px 0 4px; }
+h2 { font-size: 20px; margin: 40px 0 10px; border-top: 1px solid var(--border);
+     padding-top: 18px; }
+h3 { font-size: 17px; margin: 24px 0 8px; }
+h4 { font-size: 14px; margin: 0 0 2px; }
+.sub { color: var(--ink-2); font-size: 12.5px; margin: 0 0 8px; }
+.meta { color: var(--ink-2); font-size: 13px; }
+.note { background: var(--surface); border: 1px solid var(--border);
+        border-left: 4px solid var(--series-2); border-radius: 6px;
+        padding: 10px 14px; margin: 14px 0; }
+.note.crit { border-left-color: var(--status-critical); }
+.card { background: var(--surface); border: 1px solid var(--border);
+        border-radius: 8px; padding: 12px 14px; margin: 12px 0; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.panels { display: flex; gap: 10px; flex-wrap: wrap; }
+.panel { flex: 1 1 30%; min-width: 300px; }
+.panelhead { font-size: 12.5px; color: var(--ink-2); margin: 2px 0 0; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 2px 0 6px;
+          font-size: 12.5px; color: var(--ink-2); }
+.legend .item { display: inline-flex; align-items: center; gap: 7px; }
+.legend .key { width: 18px; height: 0; border-top: 3px solid var(--c);
+               border-radius: 2px; }
+.legend .key.dashed { border-top-style: dashed; border-top-width: 2px; }
+.tiles { display: flex; gap: 12px; flex-wrap: wrap; margin: 14px 0; }
+.tile { flex: 1 1 220px; background: var(--surface);
+        border: 1px solid var(--border); border-radius: 8px;
+        padding: 12px 14px; }
+.tile .k { color: var(--ink-2); font-size: 12.5px; }
+.tile .v { font-size: 26px; font-weight: 650; margin: 2px 0;
+           font-variant-numeric: tabular-nums; }
+.tile .d { color: var(--ink-2); font-size: 12.5px; }
+.tile.good { border-left: 4px solid var(--status-good); }
+.tile.bad { border-left: 4px solid var(--status-critical); }
+.viz-plot { outline: none; border-radius: 6px; }
+.viz-plot:focus-visible { box-shadow: 0 0 0 2px var(--series-1); }
+svg.viz { display: block; width: 100%; height: auto; }
+.plotbg { fill: var(--surface); }
+.grid { stroke: var(--grid); stroke-width: 1; }
+.axis, .tickmark { stroke: var(--axis); stroke-width: 1; }
+.refline { stroke: var(--ink-2); stroke-width: 1.5;
+           stroke-dasharray: 6 4; }
+.reflabel { fill: var(--ink-2); font-size: 11px; text-anchor: end; }
+.tick { fill: var(--ink-2); font-size: 11px; text-anchor: end;
+        font-variant-numeric: tabular-nums; }
+.tick.xtick { text-anchor: middle; }
+.axunit { fill: var(--ink-2); font-size: 11.5px; }
+.ln { fill: none; stroke-width: 2; stroke-linejoin: round;
+      stroke-linecap: round; }
+.dot { stroke: var(--surface); stroke-width: 2; }
+.endlab { fill: var(--ink); font-size: 11.5px; font-weight: 600; }
+.hit { fill: transparent; }
+.nodata { fill: var(--ink-2); font-size: 13px; text-anchor: middle;
+          dominant-baseline: middle; }
+.crosshair { stroke: var(--axis); stroke-width: 1; }
+.viz-tip { position: fixed; z-index: 10; background: var(--surface);
+           border: 1px solid var(--border); border-radius: 6px;
+           box-shadow: 0 4px 14px rgba(0,0,0,0.18); padding: 7px 10px;
+           font-size: 12.5px; pointer-events: none; min-width: 150px; }
+.viz-tip .t { color: var(--ink-2); margin-bottom: 4px; }
+.viz-tip .row { display: flex; align-items: center; gap: 7px; margin: 2px 0; }
+.viz-tip .k { width: 14px; height: 0; border-top: 3px solid var(--c);
+              border-radius: 2px; }
+.viz-tip .v { font-weight: 600; font-variant-numeric: tabular-nums; }
+.viz-tip .n { color: var(--ink-2); }
+table.tbl { border-collapse: collapse; width: 100%; font-size: 13px;
+            background: var(--surface); border: 1px solid var(--border); }
+.tbl th, .tbl td { padding: 6px 9px; text-align: left;
+                   border-bottom: 1px solid var(--grid); }
+.tbl thead th { color: var(--ink-2); font-weight: 600; font-size: 12px; }
+.tbl tbody tr:last-child th, .tbl tbody tr:last-child td
+  { border-bottom: none; }
+.tbl td.num, .tbl td.chk, .tbl td.na, .tbl th.num { text-align: center;
+  font-variant-numeric: tabular-nums; }
+.tbl td.na { color: var(--ink-2); }
+.tbl td.chk .mark { color: var(--c); margin-right: 5px; }
+.tbl tbody tr.grouprow th { color: var(--ink-2); font-size: 12px;
+  background: var(--page); text-align: left; }
+.tbl.small { font-size: 12px; }
+.tbl.small th, .tbl.small td { padding: 4px 7px;
+  font-variant-numeric: tabular-nums; }
+details { margin: 8px 0; font-size: 13px; }
+details summary { cursor: pointer; color: var(--ink-2); }
+.badge { display: inline-block; border: 1px solid var(--border);
+         border-radius: 12px; padding: 1px 9px; font-size: 12px;
+         color: var(--ink-2); background: var(--surface); margin-right: 6px; }
+pre { background: var(--surface); border: 1px solid var(--border);
+      border-radius: 6px; padding: 10px 12px; overflow-x: auto;
+      font-size: 12.5px; }
+code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas,
+            monospace; }
+@media print { .viz-tip { display: none; } }
+</style></head>
+<body><div class='viz-root'><div class='wrap'>
+<h1>Nearo multipath — 60 fps and loss sweep</h1>
+<p class='meta'>Generated 2026-12-21 18:24 UTC · harness multipath_e2e_harness · seed 7 · the <code>loss20</code> scenario shape (24 s, no shared bottleneck) at a ladder of uniform loss levels · 26 runs indexed</p>
+<p><button id='theme-toggle' class='badge' type='button'>toggle dark mode</button><span class='badge'>self-contained: inline SVG, no external libraries</span> <span class='badge'>colour follows the run configuration: blue = 60 fps, orange = 30 fps, green = raised RTT ceiling</span></p>
+<h2>Headline</h2>
+<p class="sub">&ldquo;Survived&rdquo; means every harness check of the run passed; the tiles also say where the 80% display bar alone held.  Thresholds are the unchanged acceptance ones.</p>
+<div class='tiles'>
+<div class="tile good"><div class="k">30 fps — highest loss survived</div><div class="v">40%</div><div class="d">highest loss with the 80% bar intact; every harness check passed up to here. fails the bar at: 50% (10.7% displayed)</div></div>
+<div class="tile good"><div class="k">60 fps — highest loss survived</div><div class="v">30%</div><div class="d">highest loss with the 80% bar intact; every harness check passed up to here. fails the bar at: 40% (29.0% displayed), 50% (4.0% displayed)</div></div>
+<div class="tile good"><div class="k">30 fps, --max_rtt_ms=500 — highest loss survived</div><div class="v">40%</div><div class="d">highest loss with the 80% bar intact; every harness check passed up to here. fails the bar at: 50% (8.3% displayed)</div></div>
+<div class="tile bad"><div class="k">30 fps at the top of the ladder (50% loss)</div><div class="v">10.7%</div><div class="d">77 of 721 encoded frames displayed</div></div>
+<div class="tile bad"><div class="k">60 fps at the top of the ladder (50% loss)</div><div class="v">4.0%</div><div class="d">57 of 1,426 encoded frames displayed</div></div>
+</div>
+<div class="note crit"><strong>Where the checks fail.</strong> Listed plainly, not smoothed over: <ul><li>30 fps at 50% loss: failed display_follows_encode — 10.7% displayed</li><li>60 fps at 40% loss: failed display_follows_encode — 29.0% displayed</li><li>60 fps at 50% loss: failed display_follows_encode — 4.0% displayed</li></ul></div>
+<h2>30 fps vs 60 fps per loss level</h2>
+<p class="sub">One row per loss level, both fps targets side by side.  The full metric set per run follows in the detail table.</p>
+<table class="tbl"><thead><tr><th rowspan="2">loss</th><th colspan="2">displayed % of encoded</th><th colspan="2">display fps (steady)</th><th colspan="2">avg latency</th><th colspan="2">80% bar</th><th colspan="2">checks</th></tr><tr><th>30</th><th>60</th><th>30</th><th>60</th><th>30</th><th>60</th><th>30</th><th>60</th><th>30</th><th>60</th></tr></thead><tbody><tr><th class="num">0%</th><td>99.6%</td><td>99.2%</td><td>29.9</td><td>60.0</td><td>77 ms</td><td>495 ms</td><td class="chk" style="--c:--status-good" title="720 of 723 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="chk" style="--c:--status-good" title="1426 of 1437 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">4/4</td><td class="num" style="color:var(--status-good)">4/4</td></tr><tr><th class="num">5%</th><td>99.4%</td><td>99.4%</td><td>29.9</td><td>59.9</td><td>323 ms</td><td>317 ms</td><td class="chk" style="--c:--status-good" title="718 of 722 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="chk" style="--c:--status-good" title="1433 of 1441 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">4/4</td><td class="num" style="color:var(--status-good)">4/4</td></tr><tr><th class="num">10%</th><td>99.2%</td><td>97.7%</td><td>29.9</td><td>59.9</td><td>532 ms</td><td>915 ms</td><td class="chk" style="--c:--status-good" title="716 of 722 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="chk" style="--c:--status-good" title="1410 of 1443 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">4/4</td><td class="num" style="color:var(--status-good)">4/4</td></tr><tr><th class="num">15%</th><td>98.2%</td><td>98.7%</td><td>29.8</td><td>60.0</td><td>723 ms</td><td>716 ms</td><td class="chk" style="--c:--status-good" title="711 of 724 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="chk" style="--c:--status-good" title="1411 of 1430 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">5/5</td><td class="num" style="color:var(--status-good)">5/5</td></tr><tr><th class="num">20%</th><td>98.9%</td><td>99.5%</td><td>29.9</td><td>60.0</td><td>322 ms</td><td>307 ms</td><td class="chk" style="--c:--status-good" title="715 of 723 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="chk" style="--c:--status-good" title="1430 of 1437 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">5/5</td><td class="num" style="color:var(--status-good)">5/5</td></tr><tr><th class="num">30%</th><td>98.1%</td><td>97.1%</td><td>29.4</td><td>58.7</td><td>558 ms</td><td>537 ms</td><td class="chk" style="--c:--status-good" title="706 of 720 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="chk" style="--c:--status-good" title="1383 of 1425 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">5/5</td><td class="num" style="color:var(--status-good)">5/5</td></tr><tr><th class="num">40%</th><td>80.7%</td><td>29.0%</td><td>24.0</td><td>16.4</td><td>929 ms</td><td>1,099 ms</td><td class="chk" style="--c:--status-good" title="582 of 721 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="chk" style="--c:--status-critical" title="414 of 1430 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10007;</span>FAIL</td><td class="num" style="color:var(--status-good)">5/5</td><td class="num" style="color:var(--status-critical)">4/5</td></tr><tr><th class="num">50%</th><td>10.7%</td><td>4.0%</td><td>1.9</td><td>2.3</td><td>937 ms</td><td>1,640 ms</td><td class="chk" style="--c:--status-critical" title="77 of 721 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10007;</span>FAIL</td><td class="chk" style="--c:--status-critical" title="57 of 1426 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10007;</span>FAIL</td><td class="num" style="color:var(--status-critical)">4/5</td><td class="num" style="color:var(--status-critical)">4/5</td></tr></tbody></table>
+<table class="tbl small"><thead><tr><th>target</th><th>loss</th><th>captured</th><th>encoded</th><th>displayed</th><th>displayed %</th><th>fps (steady)</th><th>max frame gap</th><th>freezes (&amp;gt;100 ms)</th><th>decoder freezes</th><th>avg latency</th><th>p95 latency</th><th>80% bar</th><th>checks</th></tr></thead><tbody><tr class="grouprow"><th colspan="14">30 fps ladder</th></tr><tr><th>30 fps</th><th class="num">0%</th><td>733</td><td>723</td><td>720</td><td>99.6%</td><td>29.9</td><td>38 ms</td><td>0</td><td>0</td><td>77 ms</td><td>82 ms</td><td class="chk" style="--c:--status-good" title="720 of 723 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">4/4</td></tr><tr><th>30 fps</th><th class="num">5%</th><td>733</td><td>722</td><td>718</td><td>99.4%</td><td>29.9</td><td>43 ms</td><td>0</td><td>0</td><td>323 ms</td><td>330 ms</td><td class="chk" style="--c:--status-good" title="718 of 722 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">4/4</td></tr><tr><th>30 fps</th><th class="num">10%</th><td>733</td><td>722</td><td>716</td><td>99.2%</td><td>29.9</td><td>55 ms</td><td>0</td><td>0</td><td>532 ms</td><td>540 ms</td><td class="chk" style="--c:--status-good" title="716 of 722 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">4/4</td></tr><tr><th>30 fps</th><th class="num">15%</th><td>733</td><td>724</td><td>711</td><td>98.2%</td><td>29.8</td><td>53 ms</td><td>0</td><td>0</td><td>723 ms</td><td>727 ms</td><td class="chk" style="--c:--status-good" title="711 of 724 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">5/5</td></tr><tr><th>30 fps</th><th class="num">20%</th><td>733</td><td>723</td><td>715</td><td>98.9%</td><td>29.9</td><td>59 ms</td><td>0</td><td>0</td><td>322 ms</td><td>342 ms</td><td class="chk" style="--c:--status-good" title="715 of 723 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">5/5</td></tr><tr><th>30 fps</th><th class="num">30%</th><td>733</td><td>720</td><td>706</td><td>98.1%</td><td>29.4</td><td>177 ms</td><td>1</td><td>1</td><td>558 ms</td><td>563 ms</td><td class="chk" style="--c:--status-good" title="706 of 720 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">5/5</td></tr><tr><th>30 fps</th><th class="num">40%</th><td>733</td><td>721</td><td>582</td><td>80.7%</td><td>24.0</td><td>404 ms</td><td>3</td><td>5</td><td>929 ms</td><td>1,138 ms</td><td class="chk" style="--c:--status-good" title="582 of 721 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">5/5</td></tr><tr><th>30 fps</th><th class="num">50%</th><td>733</td><td>721</td><td>77</td><td>10.7%</td><td>1.9</td><td>3,586 ms</td><td>2</td><td>7</td><td>937 ms</td><td>1,102 ms</td><td class="chk" style="--c:--status-critical" title="77 of 721 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10007;</span>FAIL</td><td class="num" style="color:var(--status-critical)">4/5</td></tr><tr class="grouprow"><th colspan="14">60 fps ladder</th></tr><tr><th>60 fps</th><th class="num">0%</th><td>1,465</td><td>1,437</td><td>1,426</td><td>99.2%</td><td>60.0</td><td>40 ms</td><td>0</td><td>0</td><td>495 ms</td><td>519 ms</td><td class="chk" style="--c:--status-good" title="1426 of 1437 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">4/4</td></tr><tr><th>60 fps</th><th class="num">5%</th><td>1,465</td><td>1,441</td><td>1,433</td><td>99.4%</td><td>59.9</td><td>27 ms</td><td>0</td><td>0</td><td>317 ms</td><td>320 ms</td><td class="chk" style="--c:--status-good" title="1433 of 1441 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">4/4</td></tr><tr><th>60 fps</th><th class="num">10%</th><td>1,465</td><td>1,443</td><td>1,410</td><td>97.7%</td><td>59.9</td><td>32 ms</td><td>0</td><td>0</td><td>915 ms</td><td>921 ms</td><td class="chk" style="--c:--status-good" title="1410 of 1443 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">4/4</td></tr><tr><th>60 fps</th><th class="num">15%</th><td>1,465</td><td>1,430</td><td>1,411</td><td>98.7%</td><td>60.0</td><td>31 ms</td><td>0</td><td>0</td><td>716 ms</td><td>723 ms</td><td class="chk" style="--c:--status-good" title="1411 of 1430 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">5/5</td></tr><tr><th>60 fps</th><th class="num">20%</th><td>1,465</td><td>1,437</td><td>1,430</td><td>99.5%</td><td>60.0</td><td>59 ms</td><td>0</td><td>0</td><td>307 ms</td><td>337 ms</td><td class="chk" style="--c:--status-good" title="1430 of 1437 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">5/5</td></tr><tr><th>60 fps</th><th class="num">30%</th><td>1,465</td><td>1,425</td><td>1,383</td><td>97.1%</td><td>58.7</td><td>546 ms</td><td>3</td><td>4</td><td>537 ms</td><td>560 ms</td><td class="chk" style="--c:--status-good" title="1383 of 1425 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10003;</span>PASS</td><td class="num" style="color:var(--status-good)">5/5</td></tr><tr><th>60 fps</th><th class="num">40%</th><td>1,465</td><td>1,430</td><td>414</td><td>29.0%</td><td>16.4</td><td>3,644 ms</td><td>13</td><td>17</td><td>1,099 ms</td><td>1,359 ms</td><td class="chk" style="--c:--status-critical" title="414 of 1430 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10007;</span>FAIL</td><td class="num" style="color:var(--status-critical)">4/5</td></tr><tr><th>60 fps</th><th class="num">50%</th><td>1,465</td><td>1,426</td><td>57</td><td>4.0%</td><td>2.3</td><td>6,284 ms</td><td>3</td><td>5</td><td>1,640 ms</td><td>1,650 ms</td><td class="chk" style="--c:--status-critical" title="57 of 1426 encoded frames displayed (80% bar)"><span class="mark" aria-hidden="true">&#10007;</span>FAIL</td><td class="num" style="color:var(--status-critical)">4/5</td></tr></tbody></table>
+<div class="grid2"><div class="card" data-pids="l:fps"><h4>Displayed fps against loss</h4><p class="sub">steady-window display fps (constant-resolution phases with the first 500 ms of each phase removed), one line per fps target; dashed lines are the capture targets</p><div class="legend"><span class="item"><span class="key" style="--c:var(--series-2)"></span>30 fps</span><span class="item"><span class="key" style="--c:var(--series-1)"></span>60 fps</span></div><div class="legend"><span class="item"><span class="key dashed" style="--c:var(--ink-2)"></span>30 fps target</span><span class="item"><span class="key dashed" style="--c:var(--ink-2)"></span>60 fps target</span></div><div class="viz-plot"><svg class="viz" data-plot="l:fps" viewBox="0 0 560 300" role="img" aria-label="display fps">
+<g class="plotroot" transform="translate(56,24)">
+<rect class="plotbg" width="430" height="242"/>
+<text class="axunit" x="-54" y="-10">display fps</text>
+<text class="axunit" x="430" y="272" text-anchor="end">loss (%)</text>
+<line class="grid" y1="242.0" y2="242.0" x2="430"/>
+<text class="tick" x="-8" y="246.0">0</text>
+<line class="grid" y1="207.4" y2="207.4" x2="430"/>
+<text class="tick" x="-8" y="211.4">10</text>
+<line class="grid" y1="172.9" y2="172.9" x2="430"/>
+<text class="tick" x="-8" y="176.9">20</text>
+<line class="grid" y1="138.3" y2="138.3" x2="430"/>
+<text class="tick" x="-8" y="142.3">30</text>
+<line class="grid" y1="103.7" y2="103.7" x2="430"/>
+<text class="tick" x="-8" y="107.7">40</text>
+<line class="grid" y1="69.1" y2="69.1" x2="430"/>
+<text class="tick" x="-8" y="73.1">50</text>
+<line class="grid" y1="34.6" y2="34.6" x2="430"/>
+<text class="tick" x="-8" y="38.6">60</text>
+<line class="grid" y1="0.0" y2="0.0" x2="430"/>
+<text class="tick" x="-8" y="4.0">70</text>
+<line class="axis" y1="242" y2="242" x2="430"/>
+<text class="tick xtick" x="0.0" y="262">0</text>
+<line class="tickmark" x1="0.0" y1="242" x2="0.0" y2="246"/>
+<text class="tick xtick" x="86.0" y="262">10</text>
+<line class="tickmark" x1="86.0" y1="242" x2="86.0" y2="246"/>
+<text class="tick xtick" x="172.0" y="262">20</text>
+<line class="tickmark" x1="172.0" y1="242" x2="172.0" y2="246"/>
+<text class="tick xtick" x="258.0" y="262">30</text>
+<line class="tickmark" x1="258.0" y1="242" x2="258.0" y2="246"/>
+<text class="tick xtick" x="344.0" y="262">40</text>
+<line class="tickmark" x1="344.0" y1="242" x2="344.0" y2="246"/>
+<text class="tick xtick" x="430.0" y="262">50</text>
+<line class="tickmark" x1="430.0" y1="242" x2="430.0" y2="246"/>
+<line class="refline" x1="0" x2="430" y1="138.3" y2="138.3"/>
+<text class="reflabel" x="426" y="133.3">30 fps target</text>
+<line class="refline" x1="0" x2="430" y1="34.6" y2="34.6"/>
+<text class="reflabel" x="426" y="29.6">60 fps target</text>
+<polyline class="ln" points="0.0,138.6 43.0,138.6 86.0,138.6 129.0,139.0 172.0,138.7 258.0,140.2 344.0,159.1 430.0,235.6" style="stroke:var(--series-2)"/>
+<circle class="dot" cx="0.0" cy="138.6" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="43.0" cy="138.6" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="86.0" cy="138.6" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="129.0" cy="139.0" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="172.0" cy="138.7" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="258.0" cy="140.2" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="344.0" cy="159.1" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="430.0" cy="235.6" r="3" style="fill:var(--series-2)"/>
+<polyline class="ln" points="0.0,34.7 43.0,34.9 86.0,34.8 129.0,34.5 172.0,34.5 258.0,39.2 344.0,185.3 430.0,234.1" style="stroke:var(--series-1)"/>
+<circle class="dot" cx="0.0" cy="34.7" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="43.0" cy="34.9" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="86.0" cy="34.8" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="129.0" cy="34.5" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="172.0" cy="34.5" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="258.0" cy="39.2" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="344.0" cy="185.3" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="430.0" cy="234.1" r="3" style="fill:var(--series-1)"/>
+<text class="endlab" x="438" y="238.1">60 fps</text>
+<text class="endlab" x="438" y="244.0">30 fps</text>
+<line class="crosshair" y2="242" visibility="hidden"/>
+<rect class="hit" width="430" height="242"/>
+</g></svg></div></div><div class="card" data-pids="l:share"><h4>Displayed share against loss</h4><p class="sub">frames_displayed / frames_encoded, the ratio the harness 80% acceptance bar gates, one line per fps target; dashed line is the 80% bar</p><div class="legend"><span class="item"><span class="key" style="--c:var(--series-2)"></span>30 fps</span><span class="item"><span class="key" style="--c:var(--series-1)"></span>60 fps</span></div><div class="legend"><span class="item"><span class="key dashed" style="--c:var(--ink-2)"></span>80% bar</span></div><div class="viz-plot"><svg class="viz" data-plot="l:share" viewBox="0 0 560 300" role="img" aria-label="% of encoded frames">
+<g class="plotroot" transform="translate(56,24)">
+<rect class="plotbg" width="430" height="242"/>
+<text class="axunit" x="-54" y="-10">% of encoded frames</text>
+<text class="axunit" x="430" y="272" text-anchor="end">loss (%)</text>
+<line class="grid" y1="242.0" y2="242.0" x2="430"/>
+<text class="tick" x="-8" y="246.0">0</text>
+<line class="grid" y1="193.6" y2="193.6" x2="430"/>
+<text class="tick" x="-8" y="197.6">20</text>
+<line class="grid" y1="145.2" y2="145.2" x2="430"/>
+<text class="tick" x="-8" y="149.2">40</text>
+<line class="grid" y1="96.8" y2="96.8" x2="430"/>
+<text class="tick" x="-8" y="100.8">60</text>
+<line class="grid" y1="48.4" y2="48.4" x2="430"/>
+<text class="tick" x="-8" y="52.4">80</text>
+<line class="grid" y1="0.0" y2="0.0" x2="430"/>
+<text class="tick" x="-8" y="4.0">100</text>
+<line class="axis" y1="242" y2="242" x2="430"/>
+<text class="tick xtick" x="0.0" y="262">0</text>
+<line class="tickmark" x1="0.0" y1="242" x2="0.0" y2="246"/>
+<text class="tick xtick" x="86.0" y="262">10</text>
+<line class="tickmark" x1="86.0" y1="242" x2="86.0" y2="246"/>
+<text class="tick xtick" x="172.0" y="262">20</text>
+<line class="tickmark" x1="172.0" y1="242" x2="172.0" y2="246"/>
+<text class="tick xtick" x="258.0" y="262">30</text>
+<line class="tickmark" x1="258.0" y1="242" x2="258.0" y2="246"/>
+<text class="tick xtick" x="344.0" y="262">40</text>
+<line class="tickmark" x1="344.0" y1="242" x2="344.0" y2="246"/>
+<text class="tick xtick" x="430.0" y="262">50</text>
+<line class="tickmark" x1="430.0" y1="242" x2="430.0" y2="246"/>
+<line class="refline" x1="0" x2="430" y1="48.4" y2="48.4"/>
+<text class="reflabel" x="426" y="43.4">80% bar</text>
+<polyline class="ln" points="0.0,1.0 43.0,1.3 86.0,2.0 129.0,4.3 172.0,2.7 258.0,4.7 344.0,46.7 430.0,216.2" style="stroke:var(--series-2)"/>
+<circle class="dot" cx="0.0" cy="1.0" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="43.0" cy="1.3" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="86.0" cy="2.0" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="129.0" cy="4.3" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="172.0" cy="2.7" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="258.0" cy="4.7" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="344.0" cy="46.7" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="430.0" cy="216.2" r="3" style="fill:var(--series-2)"/>
+<polyline class="ln" points="0.0,1.9 43.0,1.3 86.0,5.5 129.0,3.2 172.0,1.2 258.0,7.1 344.0,171.9 430.0,232.3" style="stroke:var(--series-1)"/>
+<circle class="dot" cx="0.0" cy="1.9" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="43.0" cy="1.3" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="86.0" cy="5.5" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="129.0" cy="3.2" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="172.0" cy="1.2" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="258.0" cy="7.1" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="344.0" cy="171.9" r="3" style="fill:var(--series-1)"/>
+<circle class="dot" cx="430.0" cy="232.3" r="3" style="fill:var(--series-1)"/>
+<text class="endlab" x="438" y="220.2">30 fps</text>
+<text class="endlab" x="438" y="236.3">60 fps</text>
+<line class="crosshair" y2="242" visibility="hidden"/>
+<rect class="hit" width="430" height="242"/>
+</g></svg></div></div></div>
+<h2>Resolution sweep (1080p → 1440p → 4k → 1080p)</h2>
+<p class="sub">The <code>sweep</code> scenario: the shared uplink steps 9 → 15 → 30 → 9 Mbps at 6/12/18 s.  Confirms the resolution policy still works when the encoder runs at the ladder's fps target and the bitrates are higher.</p>
+<table class="tbl"><thead><tr><th>run</th><th>change</th><th>expected</th><th>when shown</th><th>result</th></tr></thead><tbody><tr><th>30 fps</th><td>sweep-up-1440p</td><td>1440p</td><td class="num">shown at 6,586 ms (586 ms)</td><td class="chk" style="--c:--status-good">PASS</td></tr><tr><th>30 fps</th><td>sweep-up-4k</td><td>4k</td><td class="num">shown at 12,636 ms (636 ms)</td><td class="chk" style="--c:--status-good">PASS</td></tr><tr><th>30 fps</th><td>sweep-down-1080p</td><td>1080p</td><td class="num">shown at 18,534 ms (534 ms)</td><td class="chk" style="--c:--status-good">PASS</td></tr><tr><th>30 fps</th><td colspan="2">displayed</td><td class="num">710 of 724 encoded (98.1%)</td><td>7/7 checks</td></tr><tr><th>60 fps</th><td>sweep-up-1440p</td><td>1440p</td><td class="num">shown at 6,750 ms (750 ms)</td><td class="chk" style="--c:--status-good">PASS</td></tr><tr><th>60 fps</th><td>sweep-up-4k</td><td>4k</td><td class="num">shown at 12,623 ms (623 ms)</td><td class="chk" style="--c:--status-good">PASS</td></tr><tr><th>60 fps</th><td>sweep-down-1080p</td><td>1080p</td><td class="num">shown at 18,945 ms (945 ms)</td><td class="chk" style="--c:--status-good">PASS</td></tr><tr><th>60 fps</th><td colspan="2">displayed</td><td class="num">1,219 of 1,365 encoded (89.3%)</td><td>7/7 checks</td></tr></tbody></table>
+<details><summary>Phase detail (one row per constant-resolution stretch)</summary><table class="tbl small"><thead><tr><th>run</th><th>resolution</th><th>span</th><th>frames</th><th>fps (steady)</th><th>freezes</th><th>max gap</th><th>avg latency</th></tr></thead><tbody><tr><td>30 fps</td><td>1080p</td><td>1.0 s</td><td>28</td><td>19.7</td><td>0</td><td>50 ms</td><td>102 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.2 s</td><td>7</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1080p</td><td>3.8 s</td><td>108</td><td>27.9</td><td>2</td><td>322 ms</td><td>161 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.2 s</td><td>6</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1080p</td><td>1.0 s</td><td>30</td><td>29.9</td><td>0</td><td>34 ms</td><td>162 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.5 s</td><td>14</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1080p</td><td>0.3 s</td><td>10</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.4 s</td><td>8</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>4k</td><td>0.1 s</td><td>4</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1080p</td><td>0.8 s</td><td>24</td><td>26.9</td><td>0</td><td>34 ms</td><td>155 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.3 s</td><td>8</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>4k</td><td>0.2 s</td><td>7</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1080p</td><td>0.5 s</td><td>14</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.3 s</td><td>7</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>4k</td><td>0.2 s</td><td>6</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1080p</td><td>0.5 s</td><td>15</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.2 s</td><td>6</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1080p</td><td>0.4 s</td><td>12</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.3 s</td><td>7</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>4k</td><td>0.2 s</td><td>6</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1080p</td><td>0.7 s</td><td>22</td><td>27.9</td><td>0</td><td>34 ms</td><td>139 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.3 s</td><td>8</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>4k</td><td>0.7 s</td><td>20</td><td>24.4</td><td>0</td><td>34 ms</td><td>134 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.4 s</td><td>11</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>4k</td><td>0.6 s</td><td>18</td><td>20.4</td><td>0</td><td>33 ms</td><td>127 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.7 s</td><td>22</td><td>26.1</td><td>0</td><td>34 ms</td><td>124 ms</td></tr><tr><td>30 fps</td><td>4k</td><td>0.6 s</td><td>19</td><td>22.9</td><td>0</td><td>34 ms</td><td>122 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.2 s</td><td>7</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>4k</td><td>0.7 s</td><td>21</td><td>25.1</td><td>0</td><td>34 ms</td><td>120 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.7 s</td><td>21</td><td>23.7</td><td>0</td><td>34 ms</td><td>118 ms</td></tr><tr><td>30 fps</td><td>4k</td><td>0.2 s</td><td>6</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>1.1 s</td><td>27</td><td>18.9</td><td>0</td><td>78 ms</td><td>126 ms</td></tr><tr><td>30 fps</td><td>1080p</td><td>0.7 s</td><td>25</td><td>18.8</td><td>0</td><td>34 ms</td><td>134 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.2 s</td><td>8</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1080p</td><td>0.5 s</td><td>15</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.3 s</td><td>7</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1080p</td><td>0.9 s</td><td>30</td><td>27.6</td><td>0</td><td>34 ms</td><td>132 ms</td></tr><tr><td>30 fps</td><td>1440p</td><td>0.3 s</td><td>6</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>30 fps</td><td>1080p</td><td>2.9 s</td><td>90</td><td>29.6</td><td>0</td><td>66 ms</td><td>136 ms</td></tr></tbody></table></details>
+<details><summary>Phase detail (one row per constant-resolution stretch)</summary><table class="tbl small"><thead><tr><th>run</th><th>resolution</th><th>span</th><th>frames</th><th>fps (steady)</th><th>freezes</th><th>max gap</th><th>avg latency</th></tr></thead><tbody><tr><td>60 fps</td><td>1080p</td><td>0.8 s</td><td>47</td><td>57.4</td><td>0</td><td>18 ms</td><td>114 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.5 s</td><td>11</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1080p</td><td>3.0 s</td><td>164</td><td>54.9</td><td>0</td><td>86 ms</td><td>296 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.5 s</td><td>15</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1080p</td><td>1.4 s</td><td>99</td><td>61.8</td><td>0</td><td>33 ms</td><td>153 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>1.2 s</td><td>69</td><td>55.6</td><td>1</td><td>119 ms</td><td>138 ms</td></tr><tr><td>60 fps</td><td>1080p</td><td>0.5 s</td><td>28</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.6 s</td><td>18</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1080p</td><td>0.7 s</td><td>60</td><td>58.3</td><td>0</td><td>17 ms</td><td>136 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.3 s</td><td>13</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1080p</td><td>0.4 s</td><td>23</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.3 s</td><td>10</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1080p</td><td>0.9 s</td><td>59</td><td>60.3</td><td>0</td><td>17 ms</td><td>131 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.6 s</td><td>34</td><td>48.4</td><td>0</td><td>17 ms</td><td>124 ms</td></tr><tr><td>60 fps</td><td>1080p</td><td>0.2 s</td><td>15</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.3 s</td><td>15</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>4k</td><td>0.4 s</td><td>27</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.5 s</td><td>29</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>4k</td><td>0.4 s</td><td>27</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.3 s</td><td>18</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>4k</td><td>0.6 s</td><td>33</td><td>40.0</td><td>0</td><td>17 ms</td><td>113 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.3 s</td><td>18</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>4k</td><td>0.7 s</td><td>45</td><td>52.4</td><td>0</td><td>17 ms</td><td>121 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.4 s</td><td>24</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>4k</td><td>0.7 s</td><td>42</td><td>58.5</td><td>0</td><td>18 ms</td><td>115 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.4 s</td><td>21</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>4k</td><td>0.4 s</td><td>27</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.5 s</td><td>22</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>4k</td><td>0.7 s</td><td>3</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1080p</td><td>1.5 s</td><td>7</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.4 s</td><td>13</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1080p</td><td>2.6 s</td><td>160</td><td>65.0</td><td>0</td><td>63 ms</td><td>119 ms</td></tr><tr><td>60 fps</td><td>1440p</td><td>0.4 s</td><td>15</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr><tr><td>60 fps</td><td>1080p</td><td>0.4 s</td><td>8</td><td>0.0</td><td>0</td><td>0 ms</td><td>0 ms</td></tr></tbody></table></details>
+<h2>Raised candidate RTT ceiling (--max_rtt_ms=500)</h2>
+<p class="sub">Same ladder, same fps (30), but the 20 relay candidates are spread over the whole 40–500 ms range instead of the default 40–219 ms band (the far tier scales so at least one candidate sits at the ceiling).  Compared against the default band at the same loss levels.</p>
+<table class="tbl"><thead><tr><th rowspan="2">loss</th><th colspan="2">displayed %</th><th colspan="2">display fps (steady)</th><th colspan="2">avg latency</th><th colspan="2">freezes</th><th colspan="2">max active paths</th><th colspan="2">selection RTT span</th></tr><tr><th>default</th><th>500 ms</th><th>default</th><th>500 ms</th><th>default</th><th>500 ms</th><th>default</th><th>500 ms</th><th>default</th><th>500 ms</th><th>default</th><th>500 ms</th></tr></thead><tbody><tr><th class="num">0%</th><td>99.6%</td><td>99.4%</td><td>29.9</td><td>29.9</td><td>77 ms</td><td>117 ms</td><td>0</td><td>0</td><td>10</td><td>10</td><td>24 ms</td><td>78 ms</td></tr><tr><th class="num">5%</th><td>99.4%</td><td>99.3%</td><td>29.9</td><td>29.9</td><td>323 ms</td><td>152 ms</td><td>0</td><td>0</td><td>10</td><td>10</td><td>24 ms</td><td>78 ms</td></tr><tr><th class="num">10%</th><td>99.2%</td><td>98.8%</td><td>29.9</td><td>30.1</td><td>532 ms</td><td>561 ms</td><td>0</td><td>0</td><td>10</td><td>10</td><td>23 ms</td><td>78 ms</td></tr><tr><th class="num">15%</th><td>98.2%</td><td>97.8%</td><td>29.8</td><td>29.9</td><td>723 ms</td><td>799 ms</td><td>0</td><td>0</td><td>10</td><td>10</td><td>24 ms</td><td>76 ms</td></tr><tr><th class="num">20%</th><td>98.9%</td><td>99.0%</td><td>29.9</td><td>30.0</td><td>322 ms</td><td>525 ms</td><td>0</td><td>0</td><td>10</td><td>10</td><td>23 ms</td><td>78 ms</td></tr><tr><th class="num">30%</th><td>98.1%</td><td>99.0%</td><td>29.4</td><td>29.9</td><td>558 ms</td><td>561 ms</td><td>1</td><td>0</td><td>10</td><td>10</td><td>17 ms</td><td>77 ms</td></tr><tr><th class="num">40%</th><td>80.7%</td><td>95.2%</td><td>24.0</td><td>29.0</td><td>929 ms</td><td>769 ms</td><td>3</td><td>7</td><td>10</td><td>10</td><td>26 ms</td><td>78 ms</td></tr><tr><th class="num">50%</th><td>10.7%</td><td>8.3%</td><td>1.9</td><td>2.1</td><td>937 ms</td><td>766 ms</td><td>2</td><td>2</td><td>10</td><td>10</td><td>25 ms</td><td>70 ms</td></tr></tbody></table>
+<div class="note"><strong>What changes.</strong><ul><li>Candidate RTTs: default band 40–201 ms vs 42–500 ms with the ceiling (as the candidates declare them).</li><li>Selection still finds a tight cluster: the RTT span of the paths in use at loss 0 is 24 ms (default candidates) vs 78 ms (raised ceiling).</li><li>Active paths at loss 0: max 10 (default) vs 10 (raised ceiling), average over the session 9.7 vs 9.7.</li><li>Display fps at loss 0: 29.9 (default) vs 29.9 (raised ceiling); avg latency 77 ms vs 117 ms.</li></ul></div><div class="card" data-pids="rtt:share,rtt:lat,rtt:active"><h4>The raised ceiling across the ladder</h4><p class="sub">displayed share, average latency and average active paths against loss, one line per candidate RTT configuration</p><div class="legend"><span class="item"><span class="key" style="--c:var(--series-2)"></span>30 fps, default RTTs</span><span class="item"><span class="key" style="--c:var(--series-3)"></span>30 fps, --max_rtt_ms=500</span></div><div class="panels"><div class="panel"><div class="panelhead">displayed %</div><div class="viz-plot"><svg class="viz" data-plot="rtt:share" viewBox="0 0 364 252" role="img" aria-label="% of encoded frames">
+<g class="plotroot" transform="translate(50,20)">
+<rect class="plotbg" width="300" height="202"/>
+<text class="axunit" x="-48" y="-10">% of encoded frames</text>
+<text class="axunit" x="300" y="232" text-anchor="end">loss (%)</text>
+<line class="grid" y1="202.0" y2="202.0" x2="300"/>
+<text class="tick" x="-8" y="206.0">0</text>
+<line class="grid" y1="151.5" y2="151.5" x2="300"/>
+<text class="tick" x="-8" y="155.5">25</text>
+<line class="grid" y1="101.0" y2="101.0" x2="300"/>
+<text class="tick" x="-8" y="105.0">50</text>
+<line class="grid" y1="50.5" y2="50.5" x2="300"/>
+<text class="tick" x="-8" y="54.5">75</text>
+<line class="grid" y1="0.0" y2="0.0" x2="300"/>
+<text class="tick" x="-8" y="4.0">100</text>
+<line class="axis" y1="202" y2="202" x2="300"/>
+<text class="tick xtick" x="0.0" y="222">0</text>
+<line class="tickmark" x1="0.0" y1="202" x2="0.0" y2="206"/>
+<text class="tick xtick" x="60.0" y="222">10</text>
+<line class="tickmark" x1="60.0" y1="202" x2="60.0" y2="206"/>
+<text class="tick xtick" x="120.0" y="222">20</text>
+<line class="tickmark" x1="120.0" y1="202" x2="120.0" y2="206"/>
+<text class="tick xtick" x="180.0" y="222">30</text>
+<line class="tickmark" x1="180.0" y1="202" x2="180.0" y2="206"/>
+<text class="tick xtick" x="240.0" y="222">40</text>
+<line class="tickmark" x1="240.0" y1="202" x2="240.0" y2="206"/>
+<text class="tick xtick" x="300.0" y="222">50</text>
+<line class="tickmark" x1="300.0" y1="202" x2="300.0" y2="206"/>
+<line class="refline" x1="0" x2="300" y1="40.4" y2="40.4"/>
+<text class="reflabel" x="296" y="35.4">80% bar</text>
+<polyline class="ln" points="0.0,0.8 30.0,1.1 60.0,1.7 90.0,3.6 120.0,2.2 180.0,3.9 240.0,38.9 300.0,180.4" style="stroke:var(--series-2)"/>
+<circle class="dot" cx="0.0" cy="0.8" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="30.0" cy="1.1" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="60.0" cy="1.7" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="90.0" cy="3.6" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="120.0" cy="2.2" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="180.0" cy="3.9" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="240.0" cy="38.9" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="300.0" cy="180.4" r="3" style="fill:var(--series-2)"/>
+<polyline class="ln" points="0.0,1.1 30.0,1.4 60.0,2.5 90.0,4.5 120.0,2.0 180.0,2.0 240.0,9.8 300.0,185.2" style="stroke:var(--series-3)"/>
+<circle class="dot" cx="0.0" cy="1.1" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="30.0" cy="1.4" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="60.0" cy="2.5" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="90.0" cy="4.5" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="120.0" cy="2.0" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="180.0" cy="2.0" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="240.0" cy="9.8" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="300.0" cy="185.2" r="3" style="fill:var(--series-3)"/>
+<line class="crosshair" y2="202" visibility="hidden"/>
+<rect class="hit" width="300" height="202"/>
+</g></svg></div></div><div class="panel"><div class="panelhead">avg latency</div><div class="viz-plot"><svg class="viz" data-plot="rtt:lat" viewBox="0 0 364 252" role="img" aria-label="ms">
+<g class="plotroot" transform="translate(50,20)">
+<rect class="plotbg" width="300" height="202"/>
+<text class="axunit" x="-48" y="-10">ms</text>
+<text class="axunit" x="300" y="232" text-anchor="end">loss (%)</text>
+<line class="grid" y1="202.0" y2="202.0" x2="300"/>
+<text class="tick" x="-8" y="206.0">0</text>
+<line class="grid" y1="151.5" y2="151.5" x2="300"/>
+<text class="tick" x="-8" y="155.5">250</text>
+<line class="grid" y1="101.0" y2="101.0" x2="300"/>
+<text class="tick" x="-8" y="105.0">500</text>
+<line class="grid" y1="50.5" y2="50.5" x2="300"/>
+<text class="tick" x="-8" y="54.5">750</text>
+<line class="grid" y1="0.0" y2="0.0" x2="300"/>
+<text class="tick" x="-8" y="4.0">1000</text>
+<line class="axis" y1="202" y2="202" x2="300"/>
+<text class="tick xtick" x="0.0" y="222">0</text>
+<line class="tickmark" x1="0.0" y1="202" x2="0.0" y2="206"/>
+<text class="tick xtick" x="60.0" y="222">10</text>
+<line class="tickmark" x1="60.0" y1="202" x2="60.0" y2="206"/>
+<text class="tick xtick" x="120.0" y="222">20</text>
+<line class="tickmark" x1="120.0" y1="202" x2="120.0" y2="206"/>
+<text class="tick xtick" x="180.0" y="222">30</text>
+<line class="tickmark" x1="180.0" y1="202" x2="180.0" y2="206"/>
+<text class="tick xtick" x="240.0" y="222">40</text>
+<line class="tickmark" x1="240.0" y1="202" x2="240.0" y2="206"/>
+<text class="tick xtick" x="300.0" y="222">50</text>
+<line class="tickmark" x1="300.0" y1="202" x2="300.0" y2="206"/>
+<polyline class="ln" points="0.0,186.4 30.0,136.7 60.0,94.4 90.0,55.9 120.0,137.0 180.0,89.4 240.0,14.4 300.0,12.7" style="stroke:var(--series-2)"/>
+<circle class="dot" cx="0.0" cy="186.4" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="30.0" cy="136.7" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="60.0" cy="94.4" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="90.0" cy="55.9" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="120.0" cy="137.0" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="180.0" cy="89.4" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="240.0" cy="14.4" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="300.0" cy="12.7" r="3" style="fill:var(--series-2)"/>
+<polyline class="ln" points="0.0,178.5 30.0,171.3 60.0,88.7 90.0,40.6 120.0,95.9 180.0,88.7 240.0,46.6 300.0,47.2" style="stroke:var(--series-3)"/>
+<circle class="dot" cx="0.0" cy="178.5" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="30.0" cy="171.3" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="60.0" cy="88.7" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="90.0" cy="40.6" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="120.0" cy="95.9" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="180.0" cy="88.7" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="240.0" cy="46.6" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="300.0" cy="47.2" r="3" style="fill:var(--series-3)"/>
+<line class="crosshair" y2="202" visibility="hidden"/>
+<rect class="hit" width="300" height="202"/>
+</g></svg></div></div><div class="panel"><div class="panelhead">avg active paths</div><div class="viz-plot"><svg class="viz" data-plot="rtt:active" viewBox="0 0 364 252" role="img" aria-label="paths">
+<g class="plotroot" transform="translate(50,20)">
+<rect class="plotbg" width="300" height="202"/>
+<text class="axunit" x="-48" y="-10">paths</text>
+<text class="axunit" x="300" y="232" text-anchor="end">loss (%)</text>
+<line class="grid" y1="202.0" y2="202.0" x2="300"/>
+<text class="tick" x="-8" y="206.0">0</text>
+<line class="grid" y1="151.5" y2="151.5" x2="300"/>
+<text class="tick" x="-8" y="155.5">2.5</text>
+<line class="grid" y1="101.0" y2="101.0" x2="300"/>
+<text class="tick" x="-8" y="105.0">5</text>
+<line class="grid" y1="50.5" y2="50.5" x2="300"/>
+<text class="tick" x="-8" y="54.5">7.5</text>
+<line class="grid" y1="0.0" y2="0.0" x2="300"/>
+<text class="tick" x="-8" y="4.0">10</text>
+<line class="axis" y1="202" y2="202" x2="300"/>
+<text class="tick xtick" x="0.0" y="222">0</text>
+<line class="tickmark" x1="0.0" y1="202" x2="0.0" y2="206"/>
+<text class="tick xtick" x="60.0" y="222">10</text>
+<line class="tickmark" x1="60.0" y1="202" x2="60.0" y2="206"/>
+<text class="tick xtick" x="120.0" y="222">20</text>
+<line class="tickmark" x1="120.0" y1="202" x2="120.0" y2="206"/>
+<text class="tick xtick" x="180.0" y="222">30</text>
+<line class="tickmark" x1="180.0" y1="202" x2="180.0" y2="206"/>
+<text class="tick xtick" x="240.0" y="222">40</text>
+<line class="tickmark" x1="240.0" y1="202" x2="240.0" y2="206"/>
+<text class="tick xtick" x="300.0" y="222">50</text>
+<line class="tickmark" x1="300.0" y1="202" x2="300.0" y2="206"/>
+<polyline class="ln" points="0.0,5.9 30.0,6.0 60.0,6.2 90.0,6.0 120.0,6.0 180.0,6.2 240.0,6.1 300.0,6.6" style="stroke:var(--series-2)"/>
+<circle class="dot" cx="0.0" cy="5.9" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="30.0" cy="6.0" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="60.0" cy="6.2" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="90.0" cy="6.0" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="120.0" cy="6.0" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="180.0" cy="6.2" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="240.0" cy="6.1" r="3" style="fill:var(--series-2)"/>
+<circle class="dot" cx="300.0" cy="6.6" r="3" style="fill:var(--series-2)"/>
+<polyline class="ln" points="0.0,6.5 30.0,6.4 60.0,6.4 90.0,6.5 120.0,6.5 180.0,6.4 240.0,6.3 300.0,7.0" style="stroke:var(--series-3)"/>
+<circle class="dot" cx="0.0" cy="6.5" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="30.0" cy="6.4" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="60.0" cy="6.4" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="90.0" cy="6.5" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="120.0" cy="6.5" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="180.0" cy="6.4" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="240.0" cy="6.3" r="3" style="fill:var(--series-3)"/>
+<circle class="dot" cx="300.0" cy="7.0" r="3" style="fill:var(--series-3)"/>
+<line class="crosshair" y2="202" visibility="hidden"/>
+<rect class="hit" width="300" height="202"/>
+</g></svg></div></div></div></div>
+<h2>How this report was made</h2>
+<pre>multipath_e2e_harness --seed=7
+  ladder      : loss20 --fps=&lt;30|60&gt; --loss=&lt;0 .. 0.5&gt;
+  rtt ceiling : loss20 --fps=30 --loss=&lt;0 .. 0.5&gt; --max_rtt_ms=500
+  sweep       : sweep --fps=&lt;30|60&gt;  (1080p -&gt; 1440p -&gt; 4k -&gt; 1080p)</pre>
+<p class='meta'>Definitions: <b>displayed %</b> = frames_displayed / frames_encoded, the ratio the harness <code>display_follows_encode</code> check gates at 80%; <b>fps (steady)</b> = steady-window display fps over the constant-resolution phases with each phase's first 500 ms (keyframe restart) removed; <b>max frame gap</b> = largest gap between displayed frames inside the steady window; <b>freezes</b> = steady gaps over 100 ms; <b>avg latency</b> = mean capture-to-display time of the steady frames; <b>decoder freezes</b> = the receiver's own freeze counter. Charts are plain SVG from the harness JSON (inline, HTML namespace); hover or focus a chart with the arrow keys to read exact values, and every chart's numbers are in the tables above.</p>
+</div></div>
+<script>
+(function () {
+  'use strict';
+  var DATA = {"l:fps":{"w":560,"h":300,"ml":56,"pw":430,"ph":242,"x":[0.0,5.0,10.0,15.0,20.0,30.0,40.0,50.0],"xu":"% loss","x0":0.0,"x1":50.0,"series":[{"n":"30 fps target","c":"--ink-2","f":"f","v":[30.0,30.0,30.0,30.0,30.0,30.0,30.0,30.0]},{"n":"60 fps target","c":"--ink-2","f":"f","v":[60.0,60.0,60.0,60.0,60.0,60.0,60.0,60.0]},{"n":"30 fps","c":"--series-2","f":"f","v":[29.9211,29.9132,29.9205,29.806,29.869,29.4347,23.9709,1.856]},{"n":"60 fps","c":"--series-1","f":"f","v":[59.9738,59.9109,59.9326,60.0145,60.0228,58.6713,16.406,2.2889]}]},"l:share":{"w":560,"h":300,"ml":56,"pw":430,"ph":242,"x":[0.0,5.0,10.0,15.0,20.0,30.0,40.0,50.0],"xu":"% loss","x0":0.0,"x1":50.0,"series":[{"n":"80% bar","c":"--ink-2","f":"P","v":[80.0,80.0,80.0,80.0,80.0,80.0,80.0,80.0]},{"n":"30 fps","c":"--series-2","f":"P","v":[99.5851,99.446,99.169,98.2044,98.8935,98.0556,80.7212,10.6796]},{"n":"60 fps","c":"--series-1","f":"P","v":[99.2345,99.4448,97.7131,98.6713,99.5129,97.0526,28.951,3.9972]}]},"rtt:share":{"w":364,"h":252,"ml":50,"pw":300,"ph":202,"x":[0.0,5.0,10.0,15.0,20.0,30.0,40.0,50.0],"xu":"% loss","x0":0.0,"x1":50.0,"series":[{"n":"80% bar","c":"--ink-2","f":"P","v":[80.0,80.0,80.0,80.0,80.0,80.0,80.0,80.0]},{"n":"default RTTs (30 fps)","c":"--series-2","f":"P","v":[99.5851,99.446,99.169,98.2044,98.8935,98.0556,80.7212,10.6796]},{"n":"--max_rtt_ms=500 (30 fps)","c":"--series-3","f":"P","v":[99.4475,99.3084,98.7569,97.787,99.0331,99.0264,95.1524,8.3102]}]},"rtt:lat":{"w":364,"h":252,"ml":50,"pw":300,"ph":202,"x":[0.0,5.0,10.0,15.0,20.0,30.0,40.0,50.0],"xu":"% loss","x0":0.0,"x1":50.0,"series":[{"n":"default RTTs (30 fps)","c":"--series-2","f":"ms","v":[77.1777,323.191,532.4652,723.4081,321.8322,557.5149,928.5959,936.9966]},{"n":"--max_rtt_ms=500 (30 fps)","c":"--series-3","f":"ms","v":[116.5179,151.9094,560.6994,799.0757,525.4309,560.7201,769.3148,766.3579]}]},"rtt:active":{"w":364,"h":252,"ml":50,"pw":300,"ph":202,"x":[0.0,5.0,10.0,15.0,20.0,30.0,40.0,50.0],"xu":"% loss","x0":0.0,"x1":50.0,"series":[{"n":"default RTTs (30 fps)","c":"--series-2","f":"i","v":[9.7095,9.7054,9.6929,9.7012,9.7012,9.6929,9.6971,9.6722]},{"n":"--max_rtt_ms=500 (30 fps)","c":"--series-3","f":"i","v":[9.6763,9.6846,9.6846,9.6805,9.6805,9.6846,9.6888,9.6556]}]}};
+  var tip = document.createElement('div');
+  tip.className = 'viz-tip';
+  tip.hidden = true;
+  document.body.appendChild(tip);
+
+  function fmtVal(v, kind) {
+    if (kind === 'f') return v.toFixed(1) + ' fps';
+    if (kind === 'P') return v.toFixed(1) + ' %';
+    if (kind === 'ms') return Math.round(v) + ' ms';
+    if (kind === 'i') return String(Math.round(v));
+    return String(Math.round(v * 100) / 100);
+  }
+  function row(name, color, value, kind) {
+    var r = document.createElement('div'); r.className = 'row';
+    var k = document.createElement('span'); k.className = 'k';
+    k.style.setProperty('--c', color);
+    var v = document.createElement('span'); v.className = 'v';
+    v.textContent = fmtVal(value, kind);
+    var n = document.createElement('span'); n.className = 'n';
+    n.textContent = name;
+    r.appendChild(k); r.appendChild(v); r.appendChild(n);
+    return r;
+  }
+  function setup(svg) {
+    var d = DATA[svg.getAttribute('data-plot')];
+    var root = svg.querySelector('.plotroot');
+    if (!d || !root || !d.series.length || !d.x.length) return;
+    var cross = root.querySelector('.crosshair');
+    var wrap = svg.closest('.viz-plot') || svg;
+    wrap.tabIndex = 0;
+    wrap.setAttribute('role', 'application');
+    wrap.setAttribute('aria-label',
+      'chart; use left and right arrow keys to read values');
+    var idx = -1;
+    function show(i, cx, cy) {
+      if (i < 0 || i >= d.x.length) return;
+      idx = i;
+      var x = d.ml + d.pw * ((d.x[i] - d.x0) / Math.max(d.x1 - d.x0, 1e-9));
+      cross.setAttribute('x1', x); cross.setAttribute('x2', x);
+      cross.setAttribute('visibility', 'visible');
+      tip.textContent = '';
+      var t = document.createElement('div'); t.className = 't';
+      t.textContent = 'loss ' + d.x[i] + ' %';
+      tip.appendChild(t);
+      d.series.forEach(function (s) {
+        if (i < s.v.length && s.v[i] !== null)
+          tip.appendChild(row(s.n, s.c, s.v[i], s.f));
+      });
+      tip.hidden = false;
+      var r = wrap.getBoundingClientRect();
+      var tr = tip.getBoundingClientRect();
+      var px, py;
+      if (cx !== undefined) {
+        px = (cx - r.left) > r.width - 240 ? r.left - tr.width - 10
+                                           : cx + 14;
+        py = cy !== undefined ? cy + 14 : r.top + 10;
+      } else {
+        px = r.right - tr.width - 10;
+        py = r.top + 10;
+      }
+      px = Math.max(8, Math.min(px, window.innerWidth - tr.width - 8));
+      tip.style.left = px + 'px';
+      tip.style.top = Math.max(8, py) + 'px';
+    }
+    function hide() {
+      idx = -1;
+      cross.setAttribute('visibility', 'hidden');
+      tip.hidden = true;
+    }
+    svg.addEventListener('pointermove', function (e) {
+      var r = svg.getBoundingClientRect();
+      var vx = (e.clientX - r.left) * (d.w / r.width) - d.ml;
+      var t = d.x0 + (vx / Math.max(d.pw, 1e-9)) * (d.x1 - d.x0);
+      var best = 0, bd = Infinity;
+      for (var i = 0; i < d.x.length; i++) {
+        var dd = Math.abs(d.x[i] - t);
+        if (dd < bd) { bd = dd; best = i; }
+      }
+      show(best, e.clientX, e.clientY);
+    });
+    svg.addEventListener('pointerleave', hide);
+    wrap.addEventListener('keydown', function (e) {
+      if (e.key === 'ArrowRight') { show(Math.min(idx + 1, d.x.length - 1));
+        e.preventDefault(); }
+      else if (e.key === 'ArrowLeft') { show(Math.max(idx - 1, 0));
+        e.preventDefault(); }
+      else if (e.key === 'Home') { show(0); e.preventDefault(); }
+      else if (e.key === 'End') { show(d.x.length - 1); e.preventDefault(); }
+      else if (e.key === 'Escape') hide();
+    });
+    wrap.addEventListener('focus', function () {
+      show(idx >= 0 ? idx : d.x.length - 1);
+    });
+    wrap.addEventListener('blur', hide);
+  }
+  document.querySelectorAll('svg.viz[data-plot]').forEach(setup);
+})();
+</script>
+<script>
+(function () {
+  var btn = document.getElementById('theme-toggle');
+  if (!btn) return;
+  btn.addEventListener('click', function () {
+    var root = document.documentElement;
+    var cur = root.getAttribute('data-theme');
+    var dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    var next = !cur ? (dark ? 'light' : 'dark')
+                    : (cur === 'dark' ? 'light' : 'dark');
+    if ((next === 'dark') === dark) root.removeAttribute('data-theme');
+    else root.setAttribute('data-theme', next);
+  });
+})();
+</script>
+</body></html>

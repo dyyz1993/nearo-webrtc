@@ -346,21 +346,44 @@ void DisplaySink::EnableDump(const std::string& path, int fps) {
   }
 }
 
+void DisplaySink::FillLatency(DisplayedFrame* frame,
+                              Timestamp displayed_at) const {
+  const std::optional<Timestamp> capture =
+      source_->CaptureTimeOf(frame->rtp_timestamp);
+  frame->capture_to_display_ms =
+      capture.has_value() && displayed_at >= *capture
+          ? (displayed_at - *capture).ms()
+          : -1;
+}
+
 void DisplaySink::OnFrame(const VideoFrame& frame) {
   const Timestamp now = clock_->CurrentTime();
   DisplayedFrame displayed;
   displayed.at_ms = now.ms();
   displayed.rtp_timestamp = frame.rtp_timestamp();
-  const std::optional<Timestamp> capture =
-      source_->CaptureTimeOf(frame.rtp_timestamp());
-  displayed.capture_to_display_ms =
-      capture.has_value() && now >= *capture ? (now - *capture).ms() : -1;
   displayed.width = frame.width();
   displayed.height = frame.height();
   displayed.resolution = ResolutionOf(frame.width(), frame.height());
   {
     MutexLock lock(&lock_);
     frames_.push_back(displayed);
+    wire_stamps_.push_back(displayed.rtp_timestamp);
+    FillLatency(&frames_.back(), now);
+    // The capture source cannot resolve a wire stamp to a capture time
+    // until it has learned the send pipeline's random RTP start offset,
+    // which takes a handful of frames. Once it has, backfill every frame
+    // that was displayed before the offset was known.
+    const size_t count = wire_stamps_.size();
+    const bool attempt_alignment =
+        count == 8 || count == 16 || count == 32 || count == 64 ||
+        count == 128 || count == 256 || count == 512 || count == 1024 ||
+        (count >= 2048 && count % 2048 == 0);
+    if (attempt_alignment &&
+        source_->AlignWireTimestamps(wire_stamps_)) {
+      for (DisplayedFrame& buffered : frames_) {
+        FillLatency(&buffered, Timestamp::Millis(buffered.at_ms));
+      }
+    }
   }
   if (file_ != nullptr &&
       (last_dump_ms_ < 0 || now.ms() - last_dump_ms_ >= dump_interval_ms_)) {
@@ -438,6 +461,10 @@ Harness::Harness(const HarnessOptions& options)
   report_.scenario = options_.name;
   report_.codec = options_.codec;
   report_.real_time = options_.real_time;
+  report_.fps = options_.fps;
+  report_.duration_ms = options_.duration_ms;
+  report_.loss_ratio = options_.loss_ratio;
+  report_.max_rtt_ms = options_.max_rtt_ms.value_or(0);
 }
 
 Harness::~Harness() = default;
@@ -530,9 +557,32 @@ void Harness::BuildOnQueue() {
     candidate.id = RelayId(i);
     candidate.capacity_kbps =
         options_.min_capacity_kbps + static_cast<int>(rng() % capacity_span);
-    candidate.rtt_ms = i < 12      ? 40 + static_cast<int>(rng() % 25)
-                       : i < 17    ? 75 + static_cast<int>(rng() % 30)
-                                   : 130 + static_cast<int>(rng() % 90);
+    if (options_.max_rtt_ms.has_value()) {
+      // The same three tier shape (close, middle, far) spread over the
+      // whole 40..max_rtt_ms range: a quarter of the range near 40 ms, a
+      // middle band, and a far tier reaching the ceiling, with the last
+      // candidate pinned to it so the far end always has a representative.
+      const int low_rtt = 40;
+      const int span = std::max(0, *options_.max_rtt_ms - low_rtt);
+      candidate.rtt_ms =
+          i < 12 ? low_rtt + static_cast<int>(
+                             rng() % static_cast<uint32_t>(
+                                        std::max(1, span * 25 / 100)))
+          : i < 17
+              ? low_rtt + span * 30 / 100 +
+                    static_cast<int>(rng() % static_cast<uint32_t>(
+                                        std::max(1, span * 20 / 100)))
+              : low_rtt + span * 55 / 100 +
+                    static_cast<int>(rng() % static_cast<uint32_t>(
+                                        std::max(1, span * 45 / 100)));
+      if (i == options_.relay_count - 1) {
+        candidate.rtt_ms = *options_.max_rtt_ms;
+      }
+    } else {
+      candidate.rtt_ms = i < 12      ? 40 + static_cast<int>(rng() % 25)
+                         : i < 17    ? 75 + static_cast<int>(rng() % 30)
+                                     : 130 + static_cast<int>(rng() % 90);
+    }
     candidate.extra_loss = i < 17 && i % 5 == 3 ? 0.05 : 0.0;
     candidates.push_back(candidate);
   }
@@ -1543,6 +1593,10 @@ std::string HarnessReport::ToJson() const {
   AppendJsonField(&json, "codec", codec);
   AppendJsonField(&json, "real_time", real_time);
   AppendJsonField(&json, "wall_clock_ms", wall_clock_ms);
+  AppendJsonField(&json, "fps", fps);
+  AppendJsonField(&json, "duration_ms", duration_ms);
+  AppendJsonField(&json, "loss_ratio", loss_ratio);
+  AppendJsonField(&json, "max_rtt_ms", max_rtt_ms);
   AppendJsonField(&json, "relay_candidates", relay_candidates);
   AppendJsonField(&json, "candidate_rtt_min_ms", candidate_rtt_min_ms);
   AppendJsonField(&json, "candidate_rtt_max_ms", candidate_rtt_max_ms);
@@ -1759,6 +1813,15 @@ std::string HarnessReport::ToJson() const {
   AppendJsonField(&json, "reassembler_frames_complete",
                   reassembler_frames_complete);
   AppendJsonField(&json, "reassembler_max_hold_ms", reassembler_max_hold_ms);
+  // The receiver decoder state. Collected since the first harness version
+  // but left out of the JSON until now.
+  AppendJsonField(&json, "frames_decoded_receiver", frames_decoded_receiver);
+  AppendJsonField(&json, "key_frames_decoded_receiver",
+                  key_frames_decoded_receiver);
+  AppendJsonField(&json, "frames_dropped_receiver", frames_dropped_receiver);
+  AppendJsonField(&json, "freeze_count_receiver", freeze_count_receiver);
+  AppendJsonField(&json, "jitter_buffer_ms_receiver",
+                  jitter_buffer_ms_receiver);
 
   AppendJsonKey(&json, "checks");
   json += "[";
@@ -2017,6 +2080,7 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     std::optional<int> shared_kbps;
     std::optional<int> min_capacity_kbps;
     std::optional<int> max_capacity_kbps;
+    std::optional<int> max_rtt_ms;
     std::optional<uint32_t> seed;
     bool dump = false;
     int dump_fps = 2;
@@ -2124,6 +2188,13 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
         return 2;
       }
       flags.max_capacity_kbps = static_cast<int>(number);
+    } else if (ConsumeValue(args, i, "--max_rtt_ms", &value)) {
+      int64_t number = 0;
+      if (!ParseInt(value, &number) || number < 40 || number > 5000) {
+        std::fprintf(stderr, "--max_rtt_ms must be in [40, 5000]\n");
+        return 2;
+      }
+      flags.max_rtt_ms = static_cast<int>(number);
     } else if (ConsumeValue(args, i, "--seed", &value)) {
       int64_t number = 0;
       if (!ParseInt(value, &number) || number < 0) {
@@ -2233,6 +2304,9 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     }
     if (flags.max_capacity_kbps.has_value()) {
       options.max_capacity_kbps = *flags.max_capacity_kbps;
+    }
+    if (flags.max_rtt_ms.has_value()) {
+      options.max_rtt_ms = *flags.max_rtt_ms;
     }
     if (flags.min_capacity_kbps.has_value() &&
         flags.max_capacity_kbps.has_value() &&

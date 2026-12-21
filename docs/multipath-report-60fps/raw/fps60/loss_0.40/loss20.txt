@@ -1,0 +1,26 @@
+=== loss20 (VP9, simulated time, 24.4 s session, 40.4 s wall clock) ===
+connect: first path ready   320 ms, first frame   988 ms (0.99 s) on 'direct'
+candidates: 20 relays, rtt 40-201 ms, capacity 3147-9634 kbps, usable rtt span 164 ms
+selection: up to 10 active (8 in the first second), rtt span 34 ms, loss median 0.399 of 0.401 candidates
+evictions: 4 (0 for loss alone) [sustained overload below 2 Mbps]
+  1080p    1.0-   1.4 s:  61.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 11090 kbps
+  1440p    1.4-   7.9 s:  15.3 fps (steady  16.0), hitches 0, freezes 3, max gap 1230 ms, latency avg 1041 p95 1314 ms, peak 27166 kbps
+  1080p    7.9-   8.3 s:  22.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 30145 kbps
+  1440p    8.3-   8.9 s:  46.5 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 29656 kbps
+     4k    8.9-   8.9 s:  23.5 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 26395 kbps
+  1440p    8.9-  15.6 s:  24.6 fps (steady  22.1), hitches 2, freezes 8, max gap 3644 ms, latency avg 1126 p95 1342 ms, peak 29786 kbps
+  1080p   15.6-  15.9 s:   2.6 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 33263 kbps
+  1440p   15.9-  16.3 s:  59.3 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 32369 kbps
+     4k   16.3-  17.4 s:  11.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 30745 kbps
+  1080p   17.4-  17.8 s:  45.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 29735 kbps
+  1440p   17.8-  21.3 s:  10.9 fps (steady   8.7), hitches 0, freezes 2, max gap 464 ms, latency avg 1180 p95 1359 ms, peak 28597 kbps
+input: sent 1465, received 1463, expired 0, latency p50 15 p99 49 max 78 ms
+wire: 17171 packets lost, 5774 recovered by parity, 1288 frames repaired, 109 incomplete, 196 stale dropped
+queue: 0 packets left (0 ms), reassembler: 1425 released, 1316 complete, hold max 85 ms
+decode: 414 decoded (14 key), 687 dropped by receiver, 17 freezes, jitter buffer 20 ms
+parity: 20838 packets sent, 1402 groups went out short
+frames: 1465 captured, 1430 encoded, 414 displayed (35 dropped by sender)
+decode: 414 decoded (14 key), 687 dropped by receiver, 17 freezes, jitter buffer 20 ms
+parity: 20838 packets sent, 1402 groups went out short
+checks: 4 of 5 passed
+  FAIL display_follows_encode: 414 of 1430 encoded frames displayed (80% bar)
