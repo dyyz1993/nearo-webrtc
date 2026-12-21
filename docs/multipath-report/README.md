@@ -4,6 +4,22 @@ Open [`index.html`](index.html) in a browser. It is a single self-contained
 file: all charts are inline SVG and the four decoded-frame clips are embedded
 as data URIs, so it works offline with no sibling files.
 
+## Downloadable bundle
+
+A packaged copy with the 1080p clips and the raw harness data is attached to
+the [`nearo-multipath-v1`](https://github.com/dyyz1993/nearo-webrtc/releases/tag/nearo-multipath-v1)
+release:
+
+```
+https://github.com/dyyz1993/nearo-webrtc/releases/download/nearo-multipath-v1/nearo-deliverables.zip
+```
+
+It holds the standalone report, 1920x1080 30fps versions of the four clips,
+the lower-bitrate clips the report embeds, and `raw-data/` with the twelve
+harness JSON reports the charts are built from. The bundle is a release asset
+rather than a committed file so the 30 MB does not sit in the repository
+history.
+
 ## What it covers
 
 Three groups over four scenarios at seed 7:
