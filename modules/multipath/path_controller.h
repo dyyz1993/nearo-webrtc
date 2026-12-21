@@ -1,0 +1,547 @@
+/*
+ *  Copyright (c) 2026 The WebRTC project authors. All Rights Reserved.
+ *
+ *  Use of this source code is governed by a BSD-style license
+ *  that can be found in the LICENSE file in the root of the source
+ *  tree.  An additional intellectual property grant can be found
+ *  in the file PATENTS.  All contributing project authors may
+ *  be found in the AUTHORS file in the root of the source tree.
+ */
+
+#ifndef MODULES_MULTIPATH_PATH_CONTROLLER_H_
+#define MODULES_MULTIPATH_PATH_CONTROLLER_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "api/field_trials_view.h"
+#include "api/units/timestamp.h"
+#include "modules/multipath/multipath_protocol.h"
+#include "modules/multipath/path_scheduler.h"
+#include "modules/multipath/path_stability.h"
+#include "modules/multipath/path_types.h"
+#include "modules/multipath/quality_policy.h"
+
+namespace webrtc {
+class TrendlineEstimator;
+
+namespace multipath {
+
+enum class PathPhase {
+  kIdle,         // Known, not started.
+  kHandshaking,  // Path setup round trips in progress.
+  kProbing,      // Connected, capacity probe running.
+  kReady,        // Capacity known, waiting for a slot.
+  kActive,       // Carries media.
+  kEvicted,      // Thrown out as unstable; cools down before it may return.
+  kFailed,       // Setup failed or path is dead; tried again later.
+};
+
+struct ProbeStep {
+  int rate_kbps;
+  int duration_ms;
+};
+
+struct PathControllerConfig {
+  int selected_path_count = kSelectedPathCount;
+
+  // Connection.
+  // One message round trip per ICE connectivity check and DTLS flight.
+  int handshake_round_trips = 4;
+  int handshake_retry_ms = 30;
+  int handshake_timeout_ms = 300;
+  // A path whose setup failed is tried again after this long. A path that
+  // was up before keeps its last capacity and is usable as soon as its
+  // handshake goes through again.
+  int failed_retry_ms = 150;
+  // "Direct path first": the direct path gets this long to come up before
+  // the session gives up on it and uses the relay set.
+  int direct_connect_timeout_ms = 450;
+  // Relays are probed in parallel from the start so that they are ready
+  // when direct fails or when their bandwidth is needed. They only join
+  // once this delay has passed, which gives the probe of most of them time
+  // to finish and avoids locking in the first few that happen to answer.
+  int relay_selection_delay_ms = 300;
+  // Connect probes of paths that share a link measure the link together and
+  // every one of them comes back with a fraction of it, so at most this
+  // many connect probes run at once. Later probes wait a few milliseconds
+  // for a slot, which keeps the connect phase fast and the measurements
+  // honest.
+  int max_connect_probes = 2;
+  // Use relays for bandwidth while the direct path is healthy. With false
+  // the relays are kept ready and only take over when direct fails.
+  bool relay_augmentation = true;
+
+  // Capacity probe that runs when a path comes up: flat steps of
+  // (rate, duration). A step that the path cannot deliver ends the probe
+  // and its delivered rate is the capacity. Stepping keeps the queue that
+  // the probe builds on a slow path short.
+  std::vector<ProbeStep> connect_probe_steps = {{4000, 50}, {10000, 30}};
+  // Probe that looks for spare capacity later on: one step at
+  // capacity × factor, when the quality policy wants more bandwidth.
+  int probe_growth_percent = 250;
+  int probe_duration_ms = 40;
+  int probe_settle_ms = 25;  // Wait for reports after a step.
+  // A step counts as delivered when this much of it arrived (loss
+  // compensated).
+  double probe_success_ratio = 0.88;
+  int probe_cooldown_ms = 60;
+
+  // Rate control.
+  int path_rate_floor_kbps = 300;
+  int path_rate_ceiling_kbps = kMaxPathBandwidthKbps;
+  // Multiplicative decrease on overuse, and how long the path then holds.
+  double backoff_factor = 0.85;
+  int backoff_hold_rtt_multiples = 2;
+  int backoff_hold_extra_ms = 60;
+  // Growth per tick while media saturates the path (percent).
+  int ambient_growth_percent = 5;
+  int loss_window_ms = 1500;
+  // Loss above a path's own random loss floor that counts as congestion.
+  double excess_loss_backoff = 0.05;
+  // Default RTT before the first measurement.
+  int default_rtt_ms = 40;
+
+  // Feedback and stability.
+  StabilityConfig stability = {};
+  // Pings come back every 10 ms and reports every 20 ms, so 100 ms of
+  // silence is already (1 - 0.8 * 0.8)^10, a few per mille at 20% loss on
+  // both directions.
+  int feedback_timeout_ms = 100;
+  int evicted_cooldown_ms = 2000;
+  // Ticks in a row a path has to fail the stability rules before it is
+  // evicted. Loss measured over a short window is noisy; a path must not
+  // be thrown out for one unlucky window.
+  int eviction_confirm_ticks = 12;
+  // A path that keeps overloading although it was backed off to a trickle
+  // cannot carry the 2 Mbps band and is evicted.
+  int sustained_overuse_ms = 600;
+
+  // Shared bottleneck: paths that overload at the same time share a queue
+  // and their bandwidth must not be summed. When members of a group
+  // overload together, the group cap is set to what they delivered together
+  // times this headroom: delivery underestimates a link that a queue just
+  // drained, and the encoder target spends the headroom minus its own
+  // margin, so the wire settles just under the link instead of oscillating
+  // across it.
+  double bottleneck_cap_headroom = 1.10;
+  // A group probe raises the group's rates by this percent for one step.
+  int group_probe_step_percent = 130;
+  int bottleneck_group_decay_ms = 10000;
+
+  // Erasure code sizing. The margin prices the gap between the smoothed
+  // measured loss and the loss of the window a group actually rides
+  // through: a group sized for the average fails exactly when the loss
+  // spikes, and every group that fails stalls the decoder until the next
+  // key frame.
+  double erasure_loss_floor = 0.02;
+  double erasure_loss_margin = 1.6;
+  double erasure_loss_cap = 0.45;
+  // Floor for the quiet time before a missing packet of a protection group
+  // counts as lost; the delay spread of the active set raises it.
+  int reassembler_straggler_grace_ms = 10;
+
+  // 4K peak: everything except control traffic stays below this on the wire.
+  int peak_send_bitrate_kbps = kMax4kPeakBitrateKbps;
+  int peak_control_reserve_kbps = 500;
+  // Fixed allowance for RTCP, reports and control input when computing the
+  // video budget.
+  int control_overhead_kbps = 200;
+
+  QualityControllerConfig quality;
+};
+
+// Reportable state of one path.
+struct PathSnapshot {
+  std::string id;
+  bool is_direct = false;
+  PathPhase phase = PathPhase::kIdle;
+  int rtt_ms = 0;
+  int jitter_ms = 0;
+  int queue_delay_ms = 0;
+  double loss_ratio = 0.0;
+  double random_loss_floor = 0.0;
+  int bandwidth_kbps = 0;  // Capacity estimate.
+  int rate_kbps = 0;       // Rate the path is shaped to right now.
+  int acked_kbps = 0;
+  int sent_kbps = 0;
+  bool feedback_alive = false;
+  bool probing = false;
+  bool active = false;
+  int overuse_events = 0;
+  int evictions = 0;
+  // Evictions whose stated reason was a loss that stood out from the set.
+  int evictions_for_loss = 0;
+  std::string last_evict_reason;
+  int bottleneck_group = -1;
+  Timestamp ready_at = Timestamp::MinusInfinity();
+  Timestamp active_since = Timestamp::MinusInfinity();
+};
+
+// Control plane of one endpoint of a multipath session.
+//
+// `PathController` owns every decision about paths and quality:
+//  * brings candidates up (handshake, capacity probe),
+//  * keeps ten of them active: RTT similar first, then lower loss, with the
+//    direct path first,
+//  * evicts unstable paths continuously and replaces them, without letting
+//    a uniform 20% loss evict anything by itself,
+//  * runs a delay/loss based rate control per path (the GoogCC trendline
+//    detector, one per path) and sums the result,
+//  * detects paths that share a bottleneck and stops summing their
+//    bandwidth,
+//  * maps the usable bandwidth on 1080p/1440p/4K with a 40 Mbps 4K peak.
+//
+// All methods run on the transport queue.
+class PathController {
+ public:
+  class Sink {
+   public:
+    virtual ~Sink() = default;
+    virtual void SendHandshake(const std::string& path_id,
+                               uint8_t step,
+                               uint8_t total_steps) = 0;
+  };
+
+  PathController(PathControllerConfig config,
+                 const FieldTrialsView* field_trials,
+                 Sink* sink);
+  ~PathController();
+
+  PathController(const PathController&) = delete;
+  PathController& operator=(const PathController&) = delete;
+
+  void AddCandidate(const std::string& path_id, bool is_direct);
+  // Begins the handshake on every candidate.
+  void Start(Timestamp now);
+
+  // Events from the session.
+  void OnHandshakeAck(const std::string& path_id,
+                      const HandshakeMessage& message,
+                      Timestamp now);
+  void OnPingEcho(const std::string& path_id,
+                  const PingEchoMessage& message,
+                  Timestamp now);
+  void OnReport(const std::string& path_id,
+                const PathReportMessage& message,
+                Timestamp now);
+  void OnSent(const std::string& path_id, size_t wire_bytes, Timestamp now);
+  // Probe padding: counted for the totals, but not for `sent_kbps` - a
+  // capacity probe exists to exceed the rate the path was given, and
+  // counting it there would read every probe as the path using its whole
+  // share.
+  void OnProbeSent(const std::string& path_id, size_t wire_bytes,
+                   Timestamp now);
+  // Bytes the scheduler sent in the last tick, for the overhead estimate.
+  void OnSchedulerCounters(uint64_t media_bytes,
+                           uint64_t parity_bytes,
+                           uint64_t rtx_bytes,
+                           uint64_t padding_bytes,
+                           Timestamp now);
+
+  // Path setup progress (handshake retries, probe steps). Cheap, meant to
+  // run every few milliseconds so that probe steps start and stop on time.
+  void FastTick(Timestamp now);
+  // Periodic control, every `control_interval_ms`.
+  void Tick(Timestamp now);
+
+  // Outputs, read by the session after events and ticks.
+  std::vector<SchedulerPath> SchedulerPaths(Timestamp now) const;
+  std::vector<PathSnapshot> Snapshots() const;
+  std::vector<std::string> ActivePathIds() const;
+  int AggregateRateKbps() const { return aggregate_rate_kbps_; }
+  // Video bitrate target: what the paths carry minus parity and control.
+  int EncoderTargetKbps() const;
+  // On wire cap for media, parity, RTX and probes. Never above what the
+  // active paths can drain (shared bottlenecks are not summed), and never
+  // above the 4k transmitted peak when the 4k step is up. 0 when uncapped.
+  int MediaRateCapKbps() const;
+  // Quiet time the receiver should allow before a missing packet of a
+  // protection group counts as lost: the delay spread of the active set.
+  int StragglerGraceMs() const;
+  double ErasureLoss() const { return erasure_loss_; }
+  const QualityController& quality() const { return quality_; }
+  bool MediaReady() const { return media_ready_; }
+  Timestamp FirstPathReadyAt() const { return first_path_ready_at_; }
+  bool direct_failed() const { return direct_failed_; }
+  size_t active_count() const { return active_count_; }
+  int control_interval_ms() const { return control_interval_ms_; }
+
+ private:
+  struct ReportSnapshot {
+    int64_t time_ms;  // Sender clock, when the report arrived.
+    uint64_t received_bytes;
+    // Of received_bytes, what the peer counted as kProbe padding: probe
+    // verdicts read this, so media in the same window cannot inflate a
+    // measurement.
+    uint64_t probe_bytes;
+    uint32_t expected;
+    uint32_t received;
+  };
+
+  struct PathRuntime {
+    std::string id;
+    bool is_direct = false;
+    PathPhase phase = PathPhase::kIdle;
+
+    // Handshake.
+    uint8_t hs_step = 0;
+    Timestamp hs_next_send = Timestamp::MinusInfinity();
+    Timestamp hs_started = Timestamp::MinusInfinity();
+    Timestamp retry_at = Timestamp::MinusInfinity();
+
+    // Round trip time.
+    bool have_rtt = false;
+    double rtt_ms = 0;
+    double previous_rtt_ms = 0;
+    double jitter_ms = 0;
+    double base_rtt_ms = 0;
+    std::deque<std::pair<int64_t, double>> rtt_history;
+    Timestamp previous_ping_send = Timestamp::MinusInfinity();
+    Timestamp previous_echo_arrival = Timestamp::MinusInfinity();
+
+    // Feedback.
+    std::deque<ReportSnapshot> reports;
+    Timestamp last_feedback = Timestamp::MinusInfinity();
+    bool feedback_alive = false;
+    Timestamp feedback_lost_at = Timestamp::MinusInfinity();
+
+    // Send accounting.
+    std::deque<std::pair<int64_t, uint64_t>> sent_bytes;
+    uint64_t total_sent_bytes = 0;
+    // Of which probe padding; kept apart so the data rate the rate control
+    // sees stays clean of probe bursts.
+    uint64_t total_probe_bytes = 0;
+
+    // Rate control.
+    int capacity_kbps = 0;
+    // Last measured capacity, kept while the path is down so that it can
+    // be used right after it comes back.
+    int known_capacity_kbps = 0;
+    int rate_kbps = 0;
+    int acked_kbps = 0;
+    int sent_kbps = 0;
+    int queue_delay_ms = 0;
+    Timestamp hold_until = Timestamp::MinusInfinity();
+    int overuse_events = 0;
+    std::deque<Timestamp> overuse_times;
+    Timestamp next_probe_time = Timestamp::MinusInfinity();
+
+    // Loss.
+    double loss_ratio = 0;
+    // The loss the stability check sees: a per second smoothing of the
+    // measurement windows, so the noise of one window does not evict a
+    // healthy path. -1 until the first measurement.
+    double loss_ema = -1.0;
+    int loss_ema_updates = 0;
+    int64_t next_loss_ema_ms = 0;
+    double random_loss_floor = 0;
+    std::deque<std::pair<int64_t, double>> loss_history;
+    int below_band_ticks = 0;
+
+    // Probe.
+    std::vector<ProbeStep> probe_steps;
+    size_t probe_step = 0;
+    bool probing = false;
+    bool connect_probe = false;
+    // Set while a finished handshake waits for a connect probe slot.
+    bool probe_deferred = false;
+    int probe_rate_kbps = 0;
+    int probe_capacity_before_kbps = 0;
+    // Arrival spread of the current step: one step of serialization when
+    // the link cannot carry the step rate. The verdict window and the rate
+    // it reads are sized by it.
+    int probe_step_ser_ms = 0;
+    // Total probe padding bytes sent when the current step began.
+    uint64_t probe_sent_before = 0;
+    // Rate the path carried when its capacity probe started; what arrived
+    // above this is room the shared bottleneck cap did not know about.
+    int probe_share_before_kbps = 0;
+    Timestamp probe_step_start = Timestamp::MinusInfinity();
+    Timestamp probe_step_end = Timestamp::MinusInfinity();
+    Timestamp probe_step_eval = Timestamp::MinusInfinity();
+    // Verdicts postponed while the reports that cover the step window are
+    // still on the wire.
+    int probe_eval_defers = 0;
+
+    // Stability.
+    Timestamp cooldown_until = Timestamp::MinusInfinity();
+    int unstable_ticks = 0;
+    int evictions = 0;
+    int evictions_for_loss = 0;
+    std::string last_evict_reason;
+
+    // Selection.
+    bool active = false;
+    Timestamp ready_at = Timestamp::MinusInfinity();
+    Timestamp active_since = Timestamp::MinusInfinity();
+    int bottleneck_group = -1;
+
+    std::unique_ptr<TrendlineEstimator> trend;
+  };
+
+  int control_interval_ms_ = 25;
+
+  // A running group probe. `root` is the union-find root of the group; the
+  // cap is raised for `probe_duration_ms` and judged at `eval_at`.
+  struct GroupProbe {
+    int root = -1;
+    Timestamp start = Timestamp::MinusInfinity();
+    Timestamp eval_at = Timestamp::MinusInfinity();
+    int cap_before_kbps = 0;
+    // The group's delivery rate when the step started; the next step is
+    // sized from it, so the probe padding never outruns the link by more
+    // than a fraction of what the group is already carrying.
+    int64_t delivered_kbps_before = 0;
+    // Bytes each member had sent when the step started. Membership can
+    // change while the step runs, so the verdict only reads the members
+    // that were in the group at both ends.
+    std::map<size_t, int64_t> sent_before;
+  };
+  std::optional<GroupProbe> group_probe_;
+  Timestamp next_group_probe_not_before_ = Timestamp::MinusInfinity();
+  // Consecutive failed group probes per root: a group whose steps never
+  // come back is not protecting anything - usually its members share the
+  // link with another group whose probes do the work - and is taken
+  // apart before its dead cap and its padding strangle the set.
+  std::map<int, int> group_probe_failures_;
+
+  PathRuntime* Find(const std::string& path_id);
+  PathRuntime& At(size_t index) { return *paths_[index]; }
+  size_t IndexOf(const PathRuntime& path) const;
+
+  // Handshake and probes.
+  int HandshakeTimeoutMs(const PathRuntime& path) const;
+  void StartHandshakeStep(PathRuntime& path, Timestamp now);
+  void BeginProbe(PathRuntime& path, Timestamp now);
+  int RunningConnectProbes() const;
+  // One step above the current estimate, to look for spare capacity of a
+  // path that is not known to share a link.
+  void StartCapacityProbe(PathRuntime& path, Timestamp now);
+  int RunningGrowthProbes() const;
+  // Reserves the next moment a growth probe may start.
+  void BookGrowthProbeSlot(const PathRuntime& path, Timestamp now);
+  void StartProbeStep(PathRuntime& path, Timestamp now);
+  void EvaluateProbeStep(PathRuntime& path, Timestamp now);
+  void FinishProbe(PathRuntime& path, Timestamp now);
+  // A shared bottleneck group is probed as a whole: the group's rates are
+  // raised by a step for a few frames, with the scheduler padding whatever
+  // the encoder does not fill, and the verdict is the group's delivery.
+  // Only a probe that exceeds the link can see it - delivery on its own
+  // says nothing when the encoder runs below the link, and a single path
+  // cannot push far enough to test a link that several paths share.
+  void MaintainGroupProbe(Timestamp now);
+  void StartGroupProbe(Timestamp now);
+  void EvaluateGroupProbe(Timestamp now);
+  // Takes a shared bottleneck group apart: the paths count separately
+  // again and their estimates come down to a share of what the group last
+  // justified, so stale individual highs cannot flood the link the group
+  // had been protecting.
+  void DissolveGroup(int root, int64_t justified_kbps, Timestamp now);
+  int64_t RttMsOfGroup(int root) const;
+  // Backoff target floor: the rate control never writes an estimate below
+  // the usable band, because every member of a shared bottleneck is backed
+  // off at the same time and the estimate is what keeps the path usable.
+  int BackoffFloorKbps() const {
+    return std::max(config_.path_rate_floor_kbps, kMinPathBandwidthKbps);
+  }
+
+  // Measurements.
+  int RttMs(const PathRuntime& path) const;
+  // Cumulative receive accounting as of `time_ms` (sender clock), read out
+  // of the report history. `probe` selects the probe padding bytes instead
+  // of all bytes.
+  double ReceivedBytesAt(const PathRuntime& path,
+                         int64_t time_ms,
+                         bool probe = false) const;
+  std::pair<double, double> ReportCountersAt(const PathRuntime& path,
+                                             int64_t time_ms) const;
+  int AckedKbps(const PathRuntime& path, int window_ms, Timestamp now) const;
+  // Delivery over the freshest window the reports can measure: the one
+  // ending at the newest report. While a shared queue holds the reports
+  // back, a window ending at `now` reads as zero exactly when the link is
+  // the most loaded - the moment the shared bottleneck cap has to be set
+  // from what got through.
+  int LatestAckedKbps(const PathRuntime& path, int window_ms) const;
+  int SentKbps(const PathRuntime& path, int window_ms, Timestamp now) const;
+  void UpdateLoss(PathRuntime& path, Timestamp now);
+  // Appends a data-sent sample (probe bytes excluded) to `path`.
+  void RecordSent(PathRuntime* path, size_t wire_bytes, Timestamp now);
+  void Evict(PathRuntime& path, const std::string& reason, Timestamp now);
+
+  // Control steps, in order.
+  void MaintainHandshakes(Timestamp now);
+  void MaintainProbes(Timestamp now);
+  void UpdateMeasurements(Timestamp now);
+  void RunRateControl(Timestamp now);
+  void UpdateBottlenecks(Timestamp now);
+  void RunSelection(Timestamp now);
+  void UpdateAggregate(Timestamp now);
+  int EffectiveRateKbps(const PathRuntime& path) const;
+  PathMetrics MetricsOf(const PathRuntime& path) const;
+
+  const PathControllerConfig config_;
+  const FieldTrialsView* field_trials_;
+  Sink* sink_;
+
+  std::vector<std::unique_ptr<PathRuntime>> paths_;
+  std::optional<std::string> direct_id_;
+  bool started_ = false;
+  Timestamp started_at_ = Timestamp::MinusInfinity();
+  bool direct_failed_ = false;
+  Timestamp direct_stable_since_ = Timestamp::MinusInfinity();
+  bool media_ready_ = false;
+  Timestamp first_path_ready_at_ = Timestamp::MinusInfinity();
+  size_t active_count_ = 0;
+  std::vector<std::string> active_ids_;
+
+  // Shared bottleneck groups (union find over path indexes).
+  std::vector<int> group_parent_;
+  std::map<std::pair<size_t, size_t>, int> co_overuse_count_;
+  std::map<std::pair<size_t, size_t>, Timestamp> co_overuse_last_;
+  std::map<int, int> group_cap_kbps_;
+  std::map<int, Timestamp> group_last_shared_overload_;
+  std::vector<size_t> overusing_now_;
+  // Paths with congestion evidence this tick: the delay detector says the
+  // queue is growing, or loss stands above the path's own random floor
+  // while its delay is inflated. Unlike `overusing_now_` this is not
+  // blocked by a backoff hold, so paths that share a queue are seen
+  // together even when their backoffs are staggered.
+  std::vector<size_t> congested_now_;
+
+  int aggregate_rate_kbps_ = 0;
+  // Before this time no growth probe may start, so probes of the paths
+  // that share a link run one after another instead of on top of each
+  // other.
+  Timestamp next_growth_probe_not_before_ = Timestamp::MinusInfinity();
+  // What the active paths can drain right now, probes left out. This is the
+  // honest aggregate: rates of paths that share a bottleneck are already
+  // split by the group cap of `EffectiveRateKbps`. It prices the encoder
+  // target and the on wire cap of everything the scheduler sends.
+  int drain_kbps_ = 0;
+  double erasure_loss_ = 0.05;
+  // Scheduler counters at the previous tick, for overhead rates.
+  uint64_t last_media_bytes_ = 0;
+  uint64_t last_parity_bytes_ = 0;
+  uint64_t last_rtx_bytes_ = 0;
+  uint64_t last_padding_bytes_ = 0;
+  Timestamp last_counters_at_ = Timestamp::MinusInfinity();
+  int media_kbps_ = 0;
+  int parity_kbps_ = 0;
+  int rtx_kbps_ = 0;
+  int padding_kbps_ = 0;
+
+  QualityController quality_;
+};
+
+}  // namespace multipath
+}  // namespace webrtc
+
+#endif  // MODULES_MULTIPATH_PATH_CONTROLLER_H_

@@ -21,6 +21,10 @@ inline constexpr int kMinPathBandwidthKbps = 2000;
 inline constexpr int kMaxPathBandwidthKbps = 10000;
 inline constexpr int kCandidatePathCount = 20;
 inline constexpr int kSelectedPathCount = 10;
+// Peak transmitted bitrate of the 4k step: what media, parity and
+// retransmissions together may put on the wire over a send window, keyframe
+// included. Not an encoder target by itself - senders price their overhead
+// into it (quality_policy.h, MediaKbpsForTransmittedPeak).
 inline constexpr int kMax4kPeakBitrateKbps = 40000;
 
 enum class PathState {
@@ -31,6 +35,12 @@ enum class PathState {
   kRejected,
 };
 
+// Loss based stability is trusted from this many updates of a path's
+// filtered loss; the controllers that do their own filtering pass the
+// count, and a caller that feeds an already steady measurement passes the
+// sentinel.
+constexpr int kLossAlwaysTrusted = 1 << 30;
+
 struct PathMetrics {
   std::string id;
   int rtt_ms = 0;
@@ -38,6 +48,10 @@ struct PathMetrics {
   int jitter_ms = 0;
   int bandwidth_kbps = 0;
   bool feedback_alive = true;
+  // Updates of the filtered loss this measurement has had. The first
+  // windows of a path are short and noisy; a young measurement must not
+  // evict on its own.
+  int loss_ema_updates = kLossAlwaysTrusted;
 };
 
 struct PathDecision {

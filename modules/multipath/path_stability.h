@@ -24,6 +24,10 @@ struct StabilityConfig {
   // not evict a path. Eviction looks for paths that are unstable relative to
   // the current active set, or that left the usable bandwidth band.
   double loss_margin = 0.10;
+  // The loss rule waits for this many updates of the path's filtered loss:
+  // the first measurement windows of a path are short and their noise would
+  // evict a healthy path.
+  int min_loss_ema_updates = 3;
   int rtt_jump_ms = 80;
   int jitter_limit_ms = 60;
 };

@@ -62,7 +62,8 @@ StabilityResult EvictUnstablePaths(const std::vector<PathMetrics>& active,
       reason = "jitter above limit";
     } else if (path.rtt_ms - median_rtt > config.rtt_jump_ms) {
       reason = "rtt diverged from stable set";
-    } else if (path.loss_ratio > median_loss + config.loss_margin) {
+    } else if (path.loss_ema_updates >= config.min_loss_ema_updates &&
+               path.loss_ratio > median_loss + config.loss_margin) {
       reason = "loss diverged from stable set";
     }
 

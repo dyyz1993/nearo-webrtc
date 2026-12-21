@@ -1,17 +1,32 @@
 # Copyright (c) 2026 The WebRTC project authors. All Rights Reserved.
 #
-# Use of this source code is governed by a BSD-style license
-# that can be found in the LICENSE file in the root of the source
-# tree. An additional intellectual property rights grant can be found
-# in the file PATENTS.  All contributing project authors may
-# be found in the AUTHORS file in the root of the source tree.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file in the root of the source tree. An additional
+# intellectual property grant can be found in the file PATENTS in the same
+# directory.
 
 import("../../webrtc.gni")
 
+# Multipath transport: candidate selection, per-path scheduling and FEC
+# stripping/reassembly of RTP media over several simultaneous paths.
 rtc_library("multipath") {
   sources = [
+    "erasure_coder.cc",
+    "erasure_coder.h",
+    "multipath_network_controller.cc",
+    "multipath_network_controller.h",
+    "multipath_protocol.cc",
+    "multipath_protocol.h",
+    "path_controller.cc",
+    "path_controller.h",
+    "path_reassembler.cc",
+    "path_reassembler.h",
+    "path_scheduler.cc",
+    "path_scheduler.h",
     "path_selector.cc",
     "path_selector.h",
+    "path_session.cc",
+    "path_session.h",
     "path_stability.cc",
     "path_stability.h",
     "path_types.h",
@@ -20,9 +35,86 @@ rtc_library("multipath") {
     "simulated_pipeline.cc",
     "simulated_pipeline.h",
   ]
+  deps = [
+    "../../api:field_trials_view",
+    "../../api:rtp_parameters",
+    "../../api:sequence_checker",
+    "../../api:transport_api",
+    "../../api/transport:bandwidth_usage",
+    "../../api/transport:network_control",
+    "../../api/units:data_rate",
+    "../../api/units:time_delta",
+    "../../api/units:timestamp",
+    "../../call:call_interfaces",
+    "../../modules/congestion_controller/goog_cc:estimators",
+    "../../modules/rtp_rtcp:rtp_rtcp_format",
+    "../../rtc_base:buffer",
+    "../../rtc_base:byte_order",
+    "../../rtc_base:checks",
+    "../../rtc_base:copy_on_write_buffer",
+    "../../rtc_base/containers:flat_map",
+    "../../rtc_base/network:sent_packet",
+    "../../rtc_base/synchronization:mutex",
+    "../../rtc_base/task_utils:repeating_task",
+    "../../system_wrappers",
+  ]
 }
 
 if (rtc_include_tests) {
+  # Simulation-only helpers shared by the end-to-end harness, the unit tests
+  # and the acceptance runs: a synthetic screen capture source with resolution
+  # switching and synthetic 4K frames, and a packet level simulated network
+  # with configurable latency/loss/bandwidth per path.
+  rtc_library("multipath_sim") {
+    testonly = true
+    sources = [
+      "testing/multipath_e2e_harness.cc",
+      "testing/multipath_e2e_harness.h",
+      "testing/multipath_e2e_harness_internal.h",
+      "testing/screen_capture_source.cc",
+      "testing/screen_capture_source.h",
+      "testing/simulated_path_network.cc",
+      "testing/simulated_path_network.h",
+    ]
+    deps = [
+      ":multipath",
+      "../../api:field_trials",
+      "../../api:network_state_predictor_api",
+      "../../api:rtp_headers",
+      "../../api:rtp_parameters",
+      "../../api:scoped_refptr",
+      "../../api:time_controller",
+      "../../api/environment",
+      "../../api/task_queue",
+      "../../api/task_queue:pending_task_safety_flag",
+      "../../api/units:data_rate",
+      "../../api/units:time_delta",
+      "../../api/units:timestamp",
+      "../../api/video:builtin_video_bitrate_allocator_factory",
+      "../../api/video:video_frame",
+      "../../api/video_codecs:builtin_video_decoder_factory",
+      "../../api/video_codecs:builtin_video_encoder_factory",
+      "../../api/video_codecs:scalability_mode",
+      "../../api/video_codecs:video_codecs_api",
+      "../../call:call_interfaces",
+      "../../call:video_receive_stream_api",
+      "../../call:video_send_stream_api",
+      "../../common_video",
+      "../../modules/rtp_rtcp:rtp_rtcp_format",
+      "../../rtc_base:checks",
+      "../../rtc_base:task_queue_for_test",
+      "../../rtc_base/synchronization:mutex",
+      "../../rtc_base/task_utils:repeating_task",
+      "../../system_wrappers",
+      "../../test:create_test_environment",
+      "../../test:fileutils",
+      "../../test/time_controller",
+      "../../video/config:encoder_config",
+      "//third_party/abseil-cpp/absl/strings:string_view",
+      "//third_party/libyuv",
+    ]
+  }
+
   rtc_test("multipath_unittests") {
     sources = [ "multipath_unittest.cc" ]
     deps = [
@@ -33,9 +125,28 @@ if (rtc_include_tests) {
     ]
   }
 
+  # Standalone executable that runs one deterministic simulated pipeline pass
+  # and prints the candidate/selection snapshot as JSON on stdout. The
+  # acceptance runs (connect-time measurement, loss, resolution switch, 4K
+  # bitrate cap) are driven through this binary and through
+  # RunMultipathHarness() once the e2e runner tests land.
   rtc_executable("multipath_simulated_pipeline") {
     testonly = true
     sources = [ "simulated_pipeline_main.cc" ]
     deps = [ ":multipath" ]
+  }
+
+  # Executable entry point of the packet level end to end harness. The main()
+  # only forwards to RunMultipathHarnessMain() in testing/, which keeps the
+  # flag parsing and report writing out of the build files. The acceptance
+  # runs (`--list`, then one named scenario per run) are driven through this
+  # binary.
+  rtc_executable("multipath_e2e_harness") {
+    testonly = true
+    sources = [ "testing/multipath_e2e_harness_main.cc" ]
+    deps = [
+      ":multipath_sim",
+      "../../call",
+    ]
   }
 }
