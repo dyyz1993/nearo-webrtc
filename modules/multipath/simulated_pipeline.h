@@ -48,7 +48,7 @@ struct SimulatedPipelineOptions {
   double loss_ratio = 0.0;
   // Manual mode: pin this resolution and only follow bandwidth with the
   // bitrate. Empty means automatic mode, where the quality policy moves
-  // between 1080p, 1440p and 4k.
+  // between 720p, 1080p, 1440p and 4k.
   std::optional<VideoResolution> fixed_resolution;
   // Extra ceiling for the encoded media bitrate. 0 means no ceiling beyond
   // what the quality policy allows (8 Mbps for 1080p, 20 for 1440p, and at
@@ -82,6 +82,9 @@ struct ConnectStats {
   int first_frame_attempts = 1;
   std::string first_frame_path;
   std::string resolution;
+  // What the fps ladder decided for the start budget. The model paces its
+  // frames at the configured rate; see `InitialTarget`.
+  int fps = 30;
   int bitrate_kbps = 0;
   int active_paths = 0;
   // The selected path with the lowest RTT acts as the direct path.
@@ -186,9 +189,9 @@ std::string SimulatedPipelineResultJson(const SimulatedPipelineResult& result);
 // Human readable, one block of lines.
 std::string PipelineResultSummaryText(const SimulatedPipelineResult& result);
 
-// "1080p", "1440p" and "4k" (any case, "2160p" also works) map to their
-// step. "auto" and anything unknown return empty; callers that need to tell
-// the two apart should check the text first.
+// "720p", "1080p", "1440p" and "4k" (any case, "2160p" also works) map to
+// their step. "auto" and anything unknown return empty; callers that need to
+// tell the two apart should check the text first.
 std::optional<VideoResolution> ParseResolution(const std::string& text);
 
 }  // namespace multipath

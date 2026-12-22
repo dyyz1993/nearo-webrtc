@@ -21,42 +21,159 @@ namespace webrtc {
 namespace multipath {
 
 enum class VideoResolution {
+  k720p,
   k1080p,
   k1440p,
   k4k,
+};
+
+// Frame level receive health as the receiving endpoint reported it (see
+// ReceiveHealthStats for how the receiver derives it). A missing report -
+// nothing received yet, or the last one stale - is carried as nullopt by
+// the callers and reads as neither health nor sickness.
+struct ReceiveHealthInput {
+  // Share of the receiver window's frames that were released complete
+  // (parity repair included).
+  double health_share = 1.0;
+  // Frames the share was computed over, and how many of them were
+  // released with a gap.
+  uint32_t window_frames = 0;
+  uint32_t incomplete_window = 0;
+  // Trailing run of frames released with a gap.
+  uint32_t incomplete_run = 0;
+  // How far the slowest frame of the window fell behind the fastest one,
+  // in ms (release time minus wire RTP timestamp, differences only: the
+  // stamp base is unknown). A stream where every frame is equally late is
+  // just a delayed stream; a stream whose tail falls behind its floor is
+  // queueing up, and the receiver drops the frames that queue past their
+  // display deadline before it ever decodes them.
+  int64_t delay_spread_ms = 0;
+  // Picture loss requests (RTCP PLI/FIR) the receiver's decoder made
+  // inside the window. This is the frame health of the picture itself,
+  // past the wire: a stream the decoder cannot keep whole asks for key
+  // frames over and over, while its frames arrive complete on the wire.
+  uint32_t pli_window = 0;
+  // Share of the window's released frames the receiver's decoder rendered,
+  // in [0, 1]. The frame health of the picture: a stream can release every
+  // frame complete and on time and still show none of them, when the
+  // frame buffer drops them past their display deadline. -1 when the
+  // receiver has no render feed or the window is too quiet to judge.
+  double decode_ratio = -1.0;
 };
 
 struct QualityTarget {
   VideoResolution resolution = VideoResolution::k1080p;
   int bitrate_kbps = 0;
   int usable_bandwidth_kbps = 0;
+  // Capture and encode frame rate the policy settled on. 30 is the floor of
+  // the normal case; the fps ladder below explains when it moves.
+  int fps = 30;
 };
 
-// Sums stable path bandwidth, then applies the shared-bottleneck cap when the
-// paths are known to share an upstream limit. `overhead_kbps` is what parity,
-// retransmissions and probes take on the paths before video gets any.
-// The 4K step's peak is capped at 40 Mbps, and that cap is a transmitted one:
-// media, parity and retransmissions together, over any send window, keyframe
-// included. Resolution moves between 1080p and 4K from the usable budget.
+// The policy, in the order the product gives way:
+//
+// 1. Fill the measured bandwidth with the highest resolution that fits, up
+//    to 4K. A step is affordable when the media budget - 80% of what is
+//    left of the usable bandwidth after the overhead (parity,
+//    retransmissions, control) is subtracted - reaches its threshold:
+//    25 Mbps for 4K, 12 Mbps for 1440p, 4.5 Mbps for 1080p. Below that the
+//    step is 720p, whose budget never starves the stream entirely: its
+//    bitrate follows the budget down to the floor.
+// 2. Framerate only gives way after resolution. Above the 30 fps floor the
+//    framerate is the first luxury the budget stops paying for: 30 fps is
+//    what every threshold above is calibrated for, and a stream running
+//    faster needs its budget scaled linearly (`FpsNeedKbps`). When the
+//    budget cannot sustain the chosen resolution at the current fps, the
+//    fps steps down towards 30: 60 -> 50 -> 40 -> 30 (steps of 10 above the
+//    floor; a `--fps` start above 60 walks the same rungs: 90 -> 80 -> ...).
+//    The policy never raises the fps above the start value.
+// 3. At 30 fps the resolution gives way first: 1440p -> 1080p -> 720p, per
+//    the thresholds above. 720p at 30 fps needs 3000 kbps of media budget -
+//    with the parity overhead already priced in, because the budget is
+//    taken after it. That is 3750 kbps of usable bandwidth before
+//    overhead at the 80% share.
+// 4. Only when the stream is at 720p/30 fps and the budget still cannot
+//    sustain it does the framerate drop below the floor, in steps of 5:
+//    30 -> 25 (budget under 3000 kbps, i.e. the 720p@30 need) -> 20
+//    (under 2500 kbps, the linear need at 25). 20 fps is the hard floor;
+//    below it the bitrate alone follows the budget.
+//
+// The rungs above are the policy (`ChooseQualityForBandwidth`). The stateful
+// `QualityController` filters measurement noise around them: the media
+// budget it decides on is a ~200 ms exponential average of the per-update
+// samples, so a single probe swing - a path re-probing after a bottleneck
+// change, a burst of parity scheduled against a collapsed media rate - does
+// not throw a switch. A budget change that holds decays through the filter
+// in a few hundred milliseconds and moves the ladder. Around the rungs the
+// resolution hysteresis applies as before: a step is given up when the
+// filtered budget falls below `down_switch_margin` (0.80) of its need -
+// 2400 kbps for the 720p@30 rung - and taken up only after the next rung's
+// full need held for `up_switch_dwell_ms`.
+//
+// The bandwidth ladder has one blind spot: it only reads capacity. A
+// resolution the loss can no longer show keeps the bandwidth estimate
+// perfectly healthy while the picture dies - frames can arrive complete
+// and on time and still not be shown, because the receiver drops them past
+// their display deadline and loses the dependency structure, and nothing
+// in the budget says so. The controller therefore also reads the frame
+// level receive health the receiving endpoint reports over the wire (the
+// kHealth message): the share of its window's released frames that the
+// decoder rendered, the gap frames of the window, and the completeness
+// share as the gross-collapse safety net. Any bar that stays crossed for
+// `health_downgrade_dwell_ms` forces the resolution down one rung whatever
+// the budget says, one dwell per rung; while the hold is on, the bandwidth
+// ladder may not climb. Going back up needs all of the healthy bars held
+// for the longer `health_recovery_dwell_ms`, so the policy settles instead
+// of oscillating between the rung the loss kills and the rung it can
+// carry. Health only ever pushes down and only unblocks the normal ladder
+// on the way back, so it cannot override the 4K transmitted-peak cap or
+// the fps floor rules: a step is given up first, the framerate follows the
+// budget at the resolution that is left.
+//
+// The 4K step's peak is capped at 40 Mbps, and that cap is a transmitted
+// one: media, parity and retransmissions together, over any send window,
+// keyframe included.
 QualityTarget ChooseQuality(const std::vector<PathMetrics>& stable_paths,
                             int shared_bottleneck_kbps = 0,
-                            int overhead_kbps = 0);
+                            int overhead_kbps = 0,
+                            int fps_cap = 30);
 
 // Same decision for a bundle whose usable bandwidth is already known.
+// `fps_cap` is the framerate the session starts with (`--fps`); the policy
+// picks the highest ladder rung at or under it that the budget sustains.
 QualityTarget ChooseQualityForBandwidth(int usable_bandwidth_kbps,
-                                        int overhead_kbps = 0);
+                                        int overhead_kbps = 0,
+                                        int fps_cap = 30);
 
 // Bandwidth a resolution step needs in automatic mode, and the bitrate
 // ceiling of each step. A step needs the media budget (80% of what is left
-// after overhead) to reach the thresholds of `ChooseQuality`: 12 Mbps for
-// 1440p and 25 Mbps for 4K.
+// after overhead) to reach the thresholds of `ChooseQuality`: 4.5 Mbps for
+// 1080p, 12 Mbps for 1440p and 25 Mbps for 4K. 720p is the floor step and
+// needs no minimum.
 int MinUsableKbpsFor(VideoResolution resolution);
-// The bitrate ceiling of each step. 1080p and 1440p are encoder caps. The 4k
-// value is the transmitted peak (`kMax4kPeakBitrateKbps`): an encoder that
-// runs at it would transmit well past it once parity and retransmissions are
-// added, so a 4k sender prices its overhead into the cap with
-// `MediaKbpsForTransmittedPeak` before encoding.
+// The bitrate ceiling of each step. 720p, 1080p and 1440p are encoder caps.
+// The 4k value is the transmitted peak (`kMax4kPeakBitrateKbps`): an encoder
+// that runs at it would transmit well past it once parity and
+// retransmissions are added, so a 4k sender prices its overhead into the cap
+// with `MediaKbpsForTransmittedPeak` before encoding.
 int MaxBitrateKbpsFor(VideoResolution resolution);
+
+// Media budget a resolution step needs at `fps` (the step thresholds are
+// the same number at 30 fps, the calibration rate). Linear in fps.
+int FpsNeedKbps(VideoResolution resolution, int fps);
+
+// The fps ladder: the highest rung at or under `fps_cap` whose need
+// (`FpsNeedKbps`) fits `media_budget_kbps`. Steps down towards 30 while the
+// budget cannot pay for the rung, and below 30 (only ever at 720p) down to
+// the 20 fps hard floor.
+int ChooseFpsForBudget(int media_budget_kbps,
+                       VideoResolution resolution,
+                       int fps_cap);
+// One rung down and up the fps ladder. 20 fps is the floor; above 30 the
+// rungs are 10 apart (60 -> 50 -> 40 -> 30), below it 5 apart
+// (30 -> 25 -> 20). `NextFpsUp` never goes past `fps_cap`.
+int NextFpsDown(int fps);
+int NextFpsUp(int fps, int fps_cap);
 
 // Encoder rate that keeps a transmitted peak at `transmitted_peak_kbps`: the
 // wire also carries the parity and retransmission overhead, which
@@ -78,8 +195,73 @@ struct QualityControllerConfig {
   // Switch down as soon as the bandwidth for the current step falls below
   // its threshold times this margin.
   double down_switch_margin = 0.80;
+  // Receive health, as reported by the receiving endpoint over its sliding
+  // window (kReceiveHealthWindowMs). The bars were set from the harness
+  // measurements this feedback path was built from; see the header comment
+  // of `Update` for the reasoning.
+  //
+  // Decode side: the share of the window's released frames the receiver's
+  // decoder rendered. This is the picture's own verdict. Measured at 40%
+  // uniform loss with the display dead, it sits under 0.45 for seconds at
+  // a time on every seed; the worst healthy case measured (20% loss,
+  // degraded-but-alive at 1440p) holds 0.87, and a stream that loses the
+  // picture for a switch gap reads unknown because the sender stopped
+  // releasing. The bar between those is 0.5.
+  double health_decode_downgrade_ratio = 0.50;
+  // Wire side: frames released with a gap inside the window. One such
+  // frame costs the display its dependents until RTX fills the hole
+  // (measured: ~13 display frames per gap frame at 40% loss). Healthy runs
+  // at 0-30% loss never held 4 in the window (0 sustained samples across
+  // the calibration matrix); dead runs at 40% held it for 1.7-2.4 s. Gaps
+  // on their own are not sickness though: a bandwidth ramp that briefly
+  // overruns a shared uplink drops packets too, and the picture survives
+  // it - so the bar only counts when the render share confirms the damage
+  // (below `health_gap_confirm_ratio`), or when there is no render feed at
+  // all to confirm with.
+  uint32_t health_max_incomplete_window = 4;
+  // Render share under which gap frames count as damage rather than as a
+  // retransmission chore. The 0.9 healthy band sits above it; a stream at
+  // 0.9+ with gap frames is repairing in the background, which the 0-30%
+  // calibration runs show it does without losing the picture.
+  double health_gap_confirm_ratio = 0.80;
+  // Gross collapse of the completeness share - the erasure design giving
+  // up on half the frames. A safety net for loss patterns the calibration
+  // matrix did not contain; it never fired in it.
+  double health_downgrade_share = 0.50;
+  // How long any of the bars above has to hold before one rung is given
+  // up. The receiver window is 2 s, so a picture that dies is already
+  // ~2 s old when the evidence arrives; the dwell adds a small margin
+  // against a single unlucky window.
+  int health_downgrade_dwell_ms = 500;
+  // Healthy again: the decode ratio holds at or above this, the window
+  // holds at most this many gap frames and the share at or above
+  // `health_recovery_share`. Measured at 720p/40% loss (the rung the
+  // ladder can settle on when everything above dies): decode ratio ~1.0,
+  // gap frames 0-2 per window.
+  double health_decode_recovery_ratio = 0.90;
+  uint32_t health_recovery_max_incomplete_window = 1;
+  double health_recovery_share = 0.90;
+  // How long all of the healthy bars have to hold before the bandwidth
+  // ladder may climb again. A dead phase costs ~2-3 s (window fill plus
+  // the ladder's own detection), so the recovery dwell is set at ~3x that:
+  // one climb-back probe can cost at most ~25% of the session's display,
+  // and a loss level where the rung above keeps dying ends up parked at
+  // the rung that lives.
+  int health_recovery_dwell_ms = 8000;
+  // Windows smaller than this many frames carry too little evidence; the
+  // health input reads as unknown until the receiver released this many
+  // frames in its window.
+  uint32_t health_min_window_frames = 20;
   // Manual mode: keep this resolution and only adapt the bitrate.
   std::optional<VideoResolution> fixed_resolution;
+  // False pins the framerate at `start_fps` (the control runs of the fps
+  // ladder use this): the bitrate and the resolution still follow the
+  // budget, but the fps ladder is off.
+  bool adapt_fps = true;
+  // The framerate the session starts at (`--fps` of the harness). The fps
+  // ladder never rises above it; without a budget forcing a change the
+  // target stays at this value.
+  int start_fps = 30;
 };
 
 struct QualityChange {
@@ -90,27 +272,51 @@ struct QualityChange {
 };
 
 // Stateful "automatic mode": follows the usable bandwidth of the path set
-// up and down the 1080p -> 1440p -> 4K steps with hysteresis.
+// up and down the 720p -> 1080p -> 1440p -> 4K steps, and down and up the
+// fps ladder of the policy comment, with hysteresis. In manual mode
+// (`fixed_resolution`) the resolution and the framerate stay at their start
+// values and only the bitrate follows the budget.
 class QualityController {
  public:
   explicit QualityController(QualityControllerConfig config = {});
 
-  // Feeds the bandwidth the paths can carry right now.
+  // Feeds the bandwidth the paths can carry right now, and optionally the
+  // frame health the peer reported. An absent share - no report yet, or the
+  // last one stale - is neither health nor sickness: no downgrade and no
+  // recovery progress on this tick.
   const QualityTarget& Update(int usable_kbps,
                               int overhead_kbps,
-                              Timestamp now);
+                              Timestamp now,
+                              const std::optional<ReceiveHealthInput>&
+                                  receive_health = std::nullopt);
 
   const QualityTarget& target() const { return target_; }
   // True when more bandwidth would raise quality, which tells the path
   // controller to keep looking for spare capacity.
   bool bandwidth_limited() const { return bandwidth_limited_; }
+  // Set from the first health driven downgrade until the share has proven
+  // healthy again for `health_recovery_dwell_ms`. While it is on, the
+  // bandwidth ladder may not climb.
+  bool health_hold() const { return health_hold_; }
   const std::vector<QualityChange>& changes() const { return changes_; }
 
  private:
   const QualityControllerConfig config_;
   VideoResolution resolution_ = VideoResolution::k1080p;
+  int fps_ = 30;
   QualityTarget target_;
   Timestamp higher_since_ = Timestamp::MinusInfinity();
+  Timestamp higher_fps_since_ = Timestamp::MinusInfinity();
+  // Receive health timers: since when the share has been under the
+  // downgrade bar (`unhealthy_since_`), and since when it has been over the
+  // recovery bar (`healthy_since_`, only counted while the hold is on).
+  Timestamp unhealthy_since_ = Timestamp::MinusInfinity();
+  Timestamp healthy_since_ = Timestamp::MinusInfinity();
+  bool health_hold_ = false;
+  // The ~200 ms exponential average of the media budget samples, seeded
+  // from the first sample; -1 until then.
+  double filtered_media_budget_kbps_ = -1.0;
+  Timestamp last_update_ = Timestamp::MinusInfinity();
   bool bandwidth_limited_ = true;
   std::vector<QualityChange> changes_;
 };

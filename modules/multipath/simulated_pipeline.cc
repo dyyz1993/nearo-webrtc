@@ -59,12 +59,15 @@ constexpr int64_t kQualityUpdateMs = 200;
 constexpr double kRetransmissionShareOfMedia = 0.03;
 constexpr double kOverheadMarginShareOfMedia = 0.05;
 
+constexpr int kDecode720pMs = 5;
 constexpr int kDecode1080pMs = 8;
 constexpr int kDecode1440pMs = 14;
 constexpr int kDecode4kMs = 25;
 
 int DecodeMs(VideoResolution resolution) {
   switch (resolution) {
+    case VideoResolution::k720p:
+      return kDecode720pMs;
     case VideoResolution::k1080p:
       return kDecode1080pMs;
     case VideoResolution::k1440p:
@@ -72,7 +75,7 @@ int DecodeMs(VideoResolution resolution) {
     case VideoResolution::k4k:
       return kDecode4kMs;
   }
-  return kDecode1080pMs;
+  return kDecode720pMs;
 }
 
 class Lcg {
@@ -486,21 +489,24 @@ int TransmittedPeakMediaKbps(int transmitted_peak_kbps,
 // Resolution and bitrate the encoder starts with: the quality decision for
 // the capacity of the active paths, with the parity overhead the configured
 // loss will cause already priced in, and the cap applied. At 4k the encoder
-// target is also fitted under the transmitted peak.
+// target is also fitted under the transmitted peak. `fps` is the session's
+// capture rate and the cap of the policy's fps ladder; this model paces its
+// frames at that fixed rate, so a decided fps under it is reported (in the
+// snapshot) but does not reschedule the frames.
 QualityTarget InitialTarget(int usable_kbps,
                             double loss_ratio,
                             int fps,
                             const std::optional<VideoResolution>& fixed,
                             int bitrate_cap_kbps,
                             int transmitted_peak_media_kbps) {
-  QualityTarget target = ChooseQualityForBandwidth(usable_kbps, 0);
+  QualityTarget target = ChooseQualityForBandwidth(usable_kbps, 0, fps);
   // Price the overhead with the bitrate the first pass produced, then decide
   // again so the wire rate stays under the path capacity.
   const int overhead =
       static_cast<int>(target.bitrate_kbps *
                        ParityOverheadFraction(loss_ratio, target.bitrate_kbps,
                                               fps));
-  target = ChooseQualityForBandwidth(usable_kbps, overhead);
+  target = ChooseQualityForBandwidth(usable_kbps, overhead, fps);
   if (fixed) {
     target.resolution = *fixed;
     target.bitrate_kbps =
@@ -664,6 +670,7 @@ SimulatedPipelineResult RunSimulatedPipelineSession(
                     opts.fixed_resolution, opts.bitrate_cap_kbps,
                     transmitted_peak_media_kbps);
   connect.resolution = ResolutionName(initial.resolution);
+  connect.fps = initial.fps;
   connect.bitrate_kbps = initial.bitrate_kbps;
 
   const int64_t frame_interval = 1000 / opts.fps;
@@ -836,6 +843,10 @@ SimulatedPipelineResult RunSimulatedPipelineSession(
   // ---- Media loop: one frame every interval until the duration is up.
   QualityControllerConfig controller_config;
   controller_config.fixed_resolution = opts.fixed_resolution;
+  // The model paces its frames at `opts.fps`, so that is also the fps cap
+  // the policy sees; see `InitialTarget` for what a lower decided fps means
+  // here.
+  controller_config.start_fps = opts.fps;
   QualityController controller(controller_config);
   VideoResolution current_resolution = initial.resolution;
   int media_kbps = initial.bitrate_kbps;
@@ -1065,6 +1076,9 @@ std::optional<VideoResolution> ParseResolution(const std::string& text) {
   for (char c : text) {
     lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   }
+  if (lower == "720p" || lower == "1280x720") {
+    return VideoResolution::k720p;
+  }
   if (lower == "1080p" || lower == "1920x1080") {
     return VideoResolution::k1080p;
   }
@@ -1088,6 +1102,7 @@ std::string PipelineSnapshotJson(const PipelineSnapshot& snapshot) {
   out << "  \"evicted_count\": " << snapshot.evicted.size() << ",\n";
   out << "  \"resolution\": \"" << ResolutionName(snapshot.quality.resolution)
       << "\",\n";
+  out << "  \"fps\": " << snapshot.quality.fps << ",\n";
   out << "  \"bitrate_kbps\": " << snapshot.quality.bitrate_kbps << ",\n";
   out << "  \"usable_bandwidth_kbps\": "
       << snapshot.quality.usable_bandwidth_kbps << ",\n";
@@ -1152,6 +1167,7 @@ std::string SimulatedPipelineResultJson(const SimulatedPipelineResult& result) {
       << "\",\n";
   out << "    \"direct_path_id\": \"" << connect.direct_path_id << "\",\n";
   out << "    \"resolution\": \"" << connect.resolution << "\",\n";
+  out << "    \"fps\": " << connect.fps << ",\n";
   out << "    \"bitrate_kbps\": " << connect.bitrate_kbps << ",\n";
   out << "    \"active_paths\": " << connect.active_paths << "\n";
   out << "  },\n";
@@ -1268,6 +1284,11 @@ std::string PipelineResultSummaryText(const SimulatedPipelineResult& result) {
                 : "")
         << ", via " << connect.first_frame_path << ", " << connect.resolution
         << " @ " << connect.bitrate_kbps << " kbps)\n";
+    if (connect.fps != opts.fps) {
+      out << "quality: fps ladder decided " << connect.fps
+          << " fps at the start budget (model paces at " << opts.fps
+          << ")\n";
+    }
   } else {
     out << "connect: FAILED, no frame displayed\n";
   }

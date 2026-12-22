@@ -12,10 +12,12 @@
 #define MODULES_MULTIPATH_PATH_REASSEMBLER_H_
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <set>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "api/units/timestamp.h"
@@ -24,10 +26,45 @@
 namespace webrtc {
 namespace multipath {
 
+// Age an outcome keeps counting for the receive health share. Long enough
+// to hold a few dozen frames at the 30 fps the thresholds are calibrated
+// for, short enough that a dead picture drains the window and the share
+// falls instead of resting on old good frames.
+inline constexpr int kReceiveHealthWindowMs = 2000;
+
+// Derived, windowed frame health of the released frames. Cumulative
+// counters say how the stream went since it started; this says how it is
+// going now, which is what an adaptation decision can act on.
+struct ReceiveHealthStats {
+  // Share of the frames released inside the window that came out with
+  // every media packet (parity repair included), in [0, 1]. 1 when the
+  // window holds no frames: no evidence is never evidence of sickness.
+  double health_share = 1.0;
+  // Frames the share was computed over, and how many of them were
+  // released with a gap.
+  uint32_t window_frames = 0;
+  uint32_t window_incomplete = 0;
+  // Consecutive frames at the tail of the stream that were released with
+  // a gap. A long run means the receiver is not keeping up with the loss
+  // even with parity and RTX.
+  uint32_t incomplete_run = 0;
+  // Release time of the window's frames minus the frame's wire RTP
+  // timestamp (90 kHz, so ms): the transport delay of a frame, offset by
+  // the constant between the wire stamps and the clock. `delay_min_ms` is
+  // the smallest in the window, so `delay_max_ms - delay_min_ms` is the
+  // spread: a stream whose frames are all equally late is a delayed
+  // stream, a stream whose frames fall behind the floor of the window is
+  // queueing up, and queueing is what turns into frames the receiver has
+  // to drop before decoding.
+  int64_t delay_max_ms = -1;
+  int64_t delay_min_ms = -1;
+  int64_t delay_avg_ms = -1;
+};
+
 struct ReassemblerConfig {
   // Upper bound on how long a damaged frame is held for stragglers and
   // parity before it is released with a gap (RTX then takes over).
-  int frame_hold_ms = 60;
+  int frame_hold_ms = 150;
   // Quiet time after the last arrival of a group before a gap counts as a
   // loss and is repaired or given up. Has to exceed the delay spread
   // between the active paths, which the RTT similarity of the selected set
@@ -43,6 +80,9 @@ struct ReassemblerStats {
   uint64_t packets_recovered = 0;
   uint64_t media_packets = 0;
   uint64_t duplicate_packets = 0;
+  // Media packets of frames that were already released, passed through to
+  // the RTP stack for it to dedupe (stragglers of released gap frames).
+  uint64_t stragglers_passed = 0;
   uint64_t parity_packets = 0;
   uint64_t parity_bytes = 0;
   uint64_t group_decodes = 0;
@@ -100,6 +140,11 @@ class PathReassembler {
 
   ReassemblerStats stats() const;
 
+  // Frame health over the last `kReceiveHealthWindowMs` of releases, and
+  // the trailing run of incomplete frames. Slides the window forward to
+  // `now`, so it reads honestly even when releases have stopped.
+  ReceiveHealthStats Health(Timestamp now);
+
  private:
   static constexpr uint32_t kNoPacket = 0xFFFFFFFF;
 
@@ -134,7 +179,8 @@ class PathReassembler {
   int MissingInGroup(const Group& group) const;
   // Releases every frame that is complete or out of time.
   Timestamp ReleaseReadyFrames(Timestamp now);
-  void ReleaseRange(uint32_t begin, uint32_t end, Timestamp now);
+  void ReleaseRange(uint32_t begin, uint32_t end, Timestamp now,
+                    uint32_t frame_timestamp);
 
   const ReassemblerConfig config_;
   // Live view of `config_.straggler_grace_ms`, set by the session.
@@ -151,6 +197,18 @@ class PathReassembler {
   std::set<uint32_t> released_gaps_;
   std::map<uint32_t, PendingPacket> pending_;  // Keyed by extended sequence.
   std::map<uint32_t, Group> groups_;           // Keyed by first sequence.
+
+  // Receive health: outcome of every frame released inside the health
+  // window (complete = parity repair included, and the frame's transport
+  // delay), pruned on release and on read, and the run of incomplete
+  // frames at the tail.
+  struct FrameOutcome {
+    Timestamp released_at;
+    bool complete;
+    int64_t delay_ms;
+  };
+  std::deque<FrameOutcome> frame_outcomes_;
+  uint32_t consecutive_incomplete_ = 0;
 
   ReassemblerStats stats_;
 };

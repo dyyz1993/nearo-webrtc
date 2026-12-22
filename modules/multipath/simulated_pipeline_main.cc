@@ -46,8 +46,9 @@ void PrintUsage(std::FILE* out) {
       "Flags (all optional, --flag=value or --flag value):\n"
       "  --loss=<ratio>          Uniform per packet loss on every path.\n"
       "                          Fraction (0.2) or percent (20). Default 0.\n"
-      "  --resolution=<mode>     auto | 1080p | 1440p | 4k. auto follows the\n"
-      "                          bandwidth (1080p -> 1440p -> 4k); a fixed mode\n"
+      "  --resolution=<mode>     auto | 720p | 1080p | 1440p | 4k. auto follows the\n"
+      "                          bandwidth (720p -> 1080p -> 1440p -> 4k); a\n"
+      "                          fixed mode\n"
       "                          pins the resolution and only the bitrate\n"
       "                          adapts. Default auto.\n"
       "  --bitrate-cap-kbps=<n>  Ceiling for the encoded media bitrate, on\n"
@@ -182,7 +183,8 @@ int main(int argc, char* argv[]) {
           webrtc::multipath::ParseResolution(resolution_text);
       if (!parsed) {
         std::fprintf(stderr,
-                     "bad --resolution value '%s' (auto, 1080p, 1440p, 4k)\n",
+                     "bad --resolution value '%s' (auto, 720p, 1080p, 1440p, "
+                     "4k)\n",
                      resolution_text.c_str());
         return kExitUsage;
       }

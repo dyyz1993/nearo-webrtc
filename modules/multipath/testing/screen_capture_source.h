@@ -69,6 +69,11 @@ class ScreenCaptureSource : public VideoSourceInterface<VideoFrame> {
   int output_width() const { return out_width_; }
   int output_height() const { return out_height_; }
 
+  // Capture cadence from the next tick of the capture task on. This is how
+  // the harness applies the quality policy's fps ladder: the source simply
+  // produces fewer or more frames per second.
+  void SetFps(int fps);
+
   // VideoSourceInterface
   void AddOrUpdateSink(VideoSinkInterface<VideoFrame>* sink,
                        const VideoSinkWants& wants) override;
@@ -101,6 +106,9 @@ class ScreenCaptureSource : public VideoSourceInterface<VideoFrame> {
   RepeatingTaskHandle task_;
   int out_width_ = 1920;
   int out_height_ = 1080;
+  // Capture cadence, read by the capture task on `queue_` and written by
+  // `SetFps` on `queue_`.
+  int capture_fps_ = 30;
 
   scoped_refptr<I420Buffer> desktop_;
   // Static parts of the screen.

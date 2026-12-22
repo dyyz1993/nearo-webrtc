@@ -56,6 +56,9 @@ struct HarnessOptions {
   bool relay_augmentation = true;
   // Manual mode: keep this resolution, only the bitrate follows bandwidth.
   std::optional<VideoResolution> fixed_resolution;
+  // Control runs: pin the framerate at the start value, the fps ladder of
+  // the quality policy stays off.
+  bool fixed_fps = false;
   int input_rate_hz = 60;
   // Every relay also passes through one more queue of this capacity.
   std::optional<int> shared_bottleneck_kbps;
@@ -81,6 +84,15 @@ struct NetworkChange {
 struct TimelineSample {
   int64_t time_ms = 0;
   std::string resolution;
+  // The fps the quality policy's ladder is at, applied to the capture and
+  // the encoder.
+  int policy_fps = 0;
+  // The usable bandwidth and the media bitrate the policy decided on this
+  // tick. At the 720p floor step the bitrate is the media budget itself
+  // (under the 3500 kbps cap), which makes the fps rungs auditable from the
+  // timeline.
+  int policy_usable_kbps = 0;
+  int policy_bitrate_kbps = 0;
   int encoder_target_kbps = 0;
   int aggregate_rate_kbps = 0;
   int active_paths = 0;
@@ -94,6 +106,24 @@ struct TimelineSample {
   int probe_kbps_1s = 0;
   double display_fps_1s = 0;
   int64_t frame_latency_ms = 0;  // Capture to display of the last frame.
+  // Frame health the quality policy read on this tick: the peer reported
+  // share of released frames that came out complete or repaired, and how
+  // far the slowest frame of its window fell behind the fastest. -1 share
+  // until the first report with frames in it.
+  double receive_health = -1.0;
+  uint32_t receive_health_run = 0;
+  int64_t receive_delay_spread_ms = 0;
+  uint32_t receive_plis = 0;
+  uint32_t receive_window_frames = 0;
+  uint32_t receive_incomplete = 0;
+  double receive_decode_ratio = -1.0;
+  // The receiving endpoint's own reassembler frame transport delay level
+  // (release time minus wire RTP timestamp): minimum, average and maximum
+  // of its window. The level carries the queueing; only its rise above the
+  // floor it started at means anything, the stamp base is unknown.
+  int64_t recv_delay_min_ms = 0;
+  int64_t recv_delay_avg_ms = 0;
+  int64_t recv_delay_max_ms = 0;
   double path_loss = 0;
   double erasure_design_loss = 0;
   int encoder_bitrate_kbps = 0;  // What the encoder reports it produces.
@@ -186,6 +216,7 @@ struct HarnessReport {
   int64_t wall_clock_ms = 0;
   // The run configuration, so a directory of reports can be grouped by it.
   int fps = 0;
+  bool fps_adaptation = true;
   int duration_ms = 0;
   double loss_ratio = 0;
   int max_rtt_ms = 0;  // 0: the default candidate RTT tiering was used.
@@ -241,6 +272,7 @@ struct HarnessReport {
   int64_t queue_time_ms_at_end = 0;
   uint64_t reassembler_frames_released = 0;
   uint64_t reassembler_frames_complete = 0;
+  uint64_t reassembler_stragglers_passed = 0;
   int64_t reassembler_max_hold_ms = 0;
   uint64_t parity_short_groups = 0;
   uint64_t parity_packets_sent = 0;
@@ -283,7 +315,9 @@ bool BuildScenario(const std::string& name, HarnessOptions* options);
 //   --list                  Print the scenario names and exit.
 //   --out_dir=DIR           Where the reports go (default: test output dir).
 //   --codec=NAME            VP8, VP9 or AV1.
-//   --fps=N                 Capture frame rate.
+//   --fps=N                 Starting capture frame rate; the quality
+//                           policy's fps ladder adapts from here.
+//   --fixed_fps             Pin the framerate at --fps (fps ladder off).
 //   --duration_ms=MS        Session length.
 //   --real_time             Run on the wall clock instead of simulated time.
 //   --loss=FRACTION         Uniform loss on every path from the start.
@@ -291,7 +325,7 @@ bool BuildScenario(const std::string& name, HarnessOptions* options);
 //   --no_direct             Leave the direct path out.
 //   --direct_blackhole      Keep the direct path up but silent.
 //   --no_augment            Relays stay on standby until direct fails.
-//   --fixed=NAME            1080p, 1440p or 4k; "none" clears it.
+//   --fixed=NAME            720p, 1080p, 1440p or 4k; "none" clears it.
 //   --input_rate_hz=N       Control input events per second.
 //   --shared_kbps=N         Shared uplink bottleneck for the relays.
 //   --min_capacity_kbps=N / --max_capacity_kbps=N   Relay capacity band.

@@ -123,10 +123,111 @@ bool MultipathSession::SendRtcp(std::span<const uint8_t> packet,
     return false;
   }
   const Timestamp now = config_.clock->CurrentTime();
+  // RTCP that leaves this endpoint is this endpoint's receive side talking:
+  // picture loss requests say the local decoder cannot keep the picture
+  // whole, which is the one thing the wire counters cannot see.
+  CountPictureLoss(packet, now);
   scheduler_.EnqueueRtcp(packet, now);
   // RTCP leaves at once; without a pump it would wait for the next tick.
   Pump(now);
   return true;
+}
+
+void MultipathSession::CountPictureLoss(std::span<const uint8_t> packet,
+                                        Timestamp now) {
+  // Walk the RTCP compound. Each packet: version/P/FMT in byte 0, packet
+  // type in byte 1, length in 32 bit words minus one in bytes 2..3.
+  size_t offset = 0;
+  while (offset + 4 <= packet.size()) {
+    const uint8_t first = packet[offset];
+    const uint8_t type = packet[offset + 1];
+    const size_t words =
+        (static_cast<size_t>(packet[offset + 2]) << 8) + packet[offset + 3];
+    const size_t size = (words + 1) * 4;
+    if ((first >> 6) != 2 || size == 0 || offset + size > packet.size()) {
+      return;  // Not a compound anyone can parse; stop counting here.
+    }
+    // PSFB (206) FMT 1 is PLI, FMT 4 is FIR: both mean the decoder lost
+    // the picture and wants a key frame.
+    if (type == 206) {
+      const uint8_t fmt = first & 0x1F;
+      if (fmt == 1 || fmt == 4) {
+        ++pli_count_;
+        pli_times_.push_back(now);
+      }
+    }
+    offset += size;
+  }
+}
+
+void MultipathSession::CountRtcpFeedback(std::span<const uint8_t> packet) {
+  size_t offset = 0;
+  while (offset + 4 <= packet.size()) {
+    const uint8_t first = packet[offset];
+    const uint8_t type = packet[offset + 1];
+    const size_t words =
+        (static_cast<size_t>(packet[offset + 2]) << 8) + packet[offset + 3];
+    const size_t size = (words + 1) * 4;
+    if ((first >> 6) != 2 || size == 0 || offset + size > packet.size()) {
+      return;
+    }
+    if (type == 205 && (first & 0x1F) == 1) {
+      ++nack_received_;
+    } else if (type == 206 && (first & 0x1F) == 1) {
+      ++pli_received_;
+    }
+    offset += size;
+  }
+}
+
+uint64_t MultipathSession::PictureLossWindow(Timestamp now) {
+  while (!pli_times_.empty() &&
+         (now - pli_times_.front()).ms() > kReceiveHealthWindowMs) {
+    pli_times_.pop_front();
+  }
+  return pli_times_.size();
+}
+
+void MultipathSession::OnRenderedFrames(uint64_t cumulative_rendered,
+                                        Timestamp now) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  if (have_render_feed_ && cumulative_rendered < rendered_since_) {
+    return;  // The app restarted its counter; the past is no evidence.
+  }
+  have_render_feed_ = true;
+  rendered_since_ = cumulative_rendered;
+  decode_health_.push_back(
+      {now.ms(), reassembler_.stats().frames_released, cumulative_rendered});
+  while (!decode_health_.empty() &&
+         now.ms() - decode_health_.front().time_ms >
+             kReceiveHealthWindowMs) {
+    decode_health_.pop_front();
+  }
+}
+
+double MultipathSession::DecodeHealthRatio(Timestamp now) {
+  if (!have_render_feed_) {
+    return -1.0;
+  }
+  while (!decode_health_.empty() &&
+         now.ms() - decode_health_.front().time_ms >
+             kReceiveHealthWindowMs) {
+    decode_health_.pop_front();
+  }
+  if (decode_health_.size() < 2) {
+    return -1.0;
+  }
+  const uint64_t released =
+      decode_health_.back().released - decode_health_.front().released;
+  const uint64_t rendered =
+      decode_health_.back().rendered - decode_health_.front().rendered;
+  if (released <= 2) {
+    // Nothing (or almost nothing) was released in the window: a quiet or
+    // restarting stream judges neither health nor sickness.
+    return -1.0;
+  }
+  return std::clamp(static_cast<double>(rendered) / static_cast<double>(released),
+                    0.0, 1.0);
 }
 
 // Session control ---------------------------------------------------------
@@ -265,6 +366,40 @@ void MultipathSession::SendPingsAndReports(Timestamp now) {
       Buffer payload;
       WriteReport(report, &payload);
       SendOnPath(scheduler_path.id, PathFrameType::kReport, payload);
+      // Frame health rides next to the report, on the same schedule. The
+      // endpoint that receives the media has the real numbers; the
+      // sender's own reassembler never releases a frame, so its messages
+      // carry an empty window, which the peer reads as no evidence.
+      const ReassemblerStats counters = reassembler_.stats();
+      const ReceiveHealthStats health = reassembler_.Health(now);
+      FrameHealthMessage message;
+      message.frames_released = counters.frames_released;
+      message.frames_complete = counters.frames_complete;
+      message.frames_repaired = counters.frames_repaired;
+      message.frames_incomplete = counters.frames_incomplete;
+      message.incomplete_run = health.incomplete_run;
+      message.health_per_mille =
+          static_cast<uint16_t>(std::clamp(
+              static_cast<int>(health.health_share * 1000.0 + 0.5), 0, 1000));
+      message.window_frames = static_cast<uint16_t>(
+          std::min<uint32_t>(health.window_frames, 0xFFFFu));
+      message.incomplete_window = static_cast<uint16_t>(
+          std::min<uint32_t>(health.window_incomplete, 0xFFFFu));
+      message.delay_min_ms = health.delay_min_ms;
+      message.delay_max_ms = health.delay_max_ms;
+      message.pli_window = static_cast<uint16_t>(
+          std::min<uint64_t>(PictureLossWindow(now), 0xFFFFu));
+      const double decode_ratio = DecodeHealthRatio(now);
+      message.decode_per_mille =
+          decode_ratio < 0
+              ? 0xFFFFu
+              : static_cast<uint16_t>(
+                    std::clamp(static_cast<int>(decode_ratio * 1000.0 + 0.5),
+                               0, 1000));
+      message.report_time_us = now.us();
+      Buffer health_payload;
+      WriteFrameHealth(message, &health_payload);
+      SendOnPath(scheduler_path.id, PathFrameType::kHealth, health_payload);
       path.next_report_ms = now.ms() + config_.report_interval_ms;
     }
   }
@@ -519,6 +654,13 @@ void MultipathSession::OnDatagram(const std::string& path_id,
       }
       break;
     }
+    case PathFrameType::kHealth: {
+      FrameHealthMessage message;
+      if (ParseFrameHealth(payload, &message)) {
+        controller_.OnFrameHealth(message, now);
+      }
+      break;
+    }
     case PathFrameType::kParity:
       reassembler_.OnParity(payload, now);
       break;
@@ -563,6 +705,10 @@ void MultipathSession::OnDatagram(const std::string& path_id,
       const uint64_t hash = Fnv1a(payload);
       if (rtcp_seen_.emplace(hash, now.ms()).second) {
         ++rtcp_received_;
+        // Count the feedback kinds we received, before the dedupe of the
+        // next layer: NACKs and key frame requests that arrive (or stop
+        // arriving) explain what the receiver's repair path is doing.
+        CountRtcpFeedback(payload);
         if (config_.receiver != nullptr) {
           config_.receiver->DeliverRtcpPacket(
               CopyOnWriteBuffer(payload.data(), payload.size()));
@@ -732,6 +878,7 @@ TimeDelta MultipathSession::RoundTripTime() const {
 
 void MultipathSession::UpdateSnapshot() {
   RTC_DCHECK(config_.queue->IsCurrent());
+  const Timestamp now = config_.clock->CurrentTime();
   SessionStats snapshot;
   snapshot.paths = controller_.Snapshots();
   double loss_weighted = 0;
@@ -764,11 +911,32 @@ void MultipathSession::UpdateSnapshot() {
   }
   snapshot.scheduler = scheduler_.stats();
   snapshot.reassembler = reassembler_.stats();
+  snapshot.receive_health = reassembler_.Health(now);
+  snapshot.picture_loss_requests = pli_count_;
+  snapshot.picture_loss_window = static_cast<uint32_t>(PictureLossWindow(now));
+  snapshot.decode_health_ratio = DecodeHealthRatio(now);
   snapshot.aggregate_rate_kbps = controller_.AggregateRateKbps();
   snapshot.encoder_target_kbps = EncoderTargetKbps();
   snapshot.media_rate_cap_kbps = controller_.MediaRateCapKbps();
   snapshot.quality = controller_.quality().target();
   snapshot.quality_changes = controller_.quality().changes();
+  const std::optional<ReceiveHealthInput> policy_health =
+      controller_.ReceiveHealth(now);
+  snapshot.policy_receive_health = policy_health.has_value()
+                                       ? policy_health->health_share
+                                       : -1.0;
+  snapshot.policy_receive_health_run =
+      policy_health.has_value() ? policy_health->incomplete_run : 0;
+  snapshot.policy_receive_delay_spread_ms =
+      policy_health.has_value() ? policy_health->delay_spread_ms : 0;
+  snapshot.policy_receive_plis =
+      policy_health.has_value() ? policy_health->pli_window : 0;
+  snapshot.policy_receive_window_frames =
+      policy_health.has_value() ? policy_health->window_frames : 0;
+  snapshot.policy_receive_incomplete =
+      policy_health.has_value() ? policy_health->incomplete_window : 0;
+  snapshot.policy_receive_decode_ratio =
+      policy_health.has_value() ? policy_health->decode_ratio : -1.0;
   snapshot.erasure_loss = controller_.ErasureLoss();
 
   MutexLock lock(&stats_mutex_);
@@ -780,6 +948,8 @@ void MultipathSession::UpdateSnapshot() {
   snapshot.active_count = controller_.active_count();
   snapshot.rtcp_received = rtcp_received_;
   snapshot.rtcp_duplicates = rtcp_duplicates_;
+  snapshot.nack_received = nack_received_;
+  snapshot.pli_received = pli_received_;
   stats_ = std::move(snapshot);
 }
 

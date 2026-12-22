@@ -115,6 +115,11 @@ struct PathControllerConfig {
   // silence is already (1 - 0.8 * 0.8)^10, a few per mille at 20% loss on
   // both directions.
   int feedback_timeout_ms = 100;
+  // The frame health messages ride next to the reports (every 20 ms, on
+  // every active path, at the acceptance loss rate that leaves many copies
+  // per interval). Past this age the last share is stale: it stops being
+  // evidence, for a downgrade or for a recovery hold.
+  int receive_health_stale_ms = 1000;
   int evicted_cooldown_ms = 2000;
   // Ticks in a row a path has to fail the stability rules before it is
   // evicted. Loss measured over a short window is noisy; a path must not
@@ -232,6 +237,10 @@ class PathController {
   void OnReport(const std::string& path_id,
                 const PathReportMessage& message,
                 Timestamp now);
+  // Frame health the receiving endpoint reported. `path_id` is not needed:
+  // the message is about the media stream, not about the path it rode in
+  // on.
+  void OnFrameHealth(const FrameHealthMessage& message, Timestamp now);
   void OnSent(const std::string& path_id, size_t wire_bytes, Timestamp now);
   // Probe padding: counted for the totals, but not for `sent_kbps` - a
   // capacity probe exists to exceed the rate the path was given, and
@@ -268,6 +277,10 @@ class PathController {
   int StragglerGraceMs() const;
   double ErasureLoss() const { return erasure_loss_; }
   const QualityController& quality() const { return quality_; }
+  // The frame health the quality policy reads on this tick: what the peer
+  // reported over its window, when the report is fresh enough to count as
+  // evidence.
+  std::optional<ReceiveHealthInput> ReceiveHealth(Timestamp now) const;
   bool MediaReady() const { return media_ready_; }
   Timestamp FirstPathReadyAt() const { return first_path_ready_at_; }
   bool direct_failed() const { return direct_failed_; }
@@ -537,6 +550,13 @@ class PathController {
   int parity_kbps_ = 0;
   int rtx_kbps_ = 0;
   int padding_kbps_ = 0;
+
+  // Frame health the peer reported, with the cumulative frames_released of
+  // the freshest sample (every active path carries the same message, so a
+  // sample that does not advance this is a duplicate or a late arrival).
+  ReceiveHealthInput receive_health_;
+  uint64_t receive_health_sample_ = 0;
+  Timestamp receive_health_at_ = Timestamp::MinusInfinity();
 
   QualityController quality_;
 };

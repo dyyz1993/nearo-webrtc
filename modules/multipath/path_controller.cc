@@ -443,6 +443,47 @@ void PathController::OnReport(const std::string& path_id,
   path->feedback_alive = true;
 }
 
+void PathController::OnFrameHealth(const FrameHealthMessage& message,
+                                   Timestamp now) {
+  // An endpoint that never received a frame reports an empty window. That
+  // is no evidence of health and none of sickness - the media sender's own
+  // reassembler reads exactly this, and its messages must not overwrite
+  // the peer's real ones.
+  if (message.frames_released == 0) {
+    return;
+  }
+  // Every active path carries the same cumulative counters, so a sample
+  // that does not advance on the freshest one is a duplicate or arrived
+  // late on a slower path.
+  if (receive_health_at_.IsFinite() &&
+      message.frames_released <= receive_health_sample_) {
+    return;
+  }
+  receive_health_sample_ = message.frames_released;
+  receive_health_.health_share =
+      static_cast<double>(message.health_per_mille) / 1000.0;
+  receive_health_.window_frames = message.window_frames;
+  receive_health_.incomplete_window = message.incomplete_window;
+  receive_health_.incomplete_run = message.incomplete_run;
+  receive_health_.delay_spread_ms = message.delay_max_ms - message.delay_min_ms;
+  receive_health_.pli_window = message.pli_window;
+  receive_health_.decode_ratio = message.decode_per_mille == 0xFFFF
+                                     ? -1.0
+                                     : static_cast<double>(message.decode_per_mille) / 1000.0;
+  receive_health_at_ = now;
+}
+
+std::optional<ReceiveHealthInput> PathController::ReceiveHealth(
+    Timestamp now) const {
+  if (receive_health_at_.IsFinite() &&
+      now - receive_health_at_ <= Ms(config_.receive_health_stale_ms)) {
+    return receive_health_;
+  }
+  // Nothing fresh: no evidence, which the policy reads as neither health
+  // nor sickness.
+  return std::nullopt;
+}
+
 void PathController::OnSent(const std::string& path_id,
                             size_t wire_bytes,
                             Timestamp now) {
@@ -1543,7 +1584,7 @@ void PathController::UpdateAggregate(Timestamp now) {
   // thresholds every time a path looks for spare capacity.
   const int overhead_kbps =
       parity_kbps_ + rtx_kbps_ + config_.control_overhead_kbps;
-  quality_.Update(drain_kbps_, overhead_kbps, now);
+  quality_.Update(drain_kbps_, overhead_kbps, now, ReceiveHealth(now));
 }
 
 int PathController::EffectiveRateKbps(const PathRuntime& path) const {

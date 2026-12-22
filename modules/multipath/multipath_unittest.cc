@@ -133,12 +133,15 @@ TEST(QualityPolicyTest, SharedBottleneckPreventsNaiveSum) {
   EXPECT_EQ(capped.resolution, VideoResolution::k1080p);
 }
 
-TEST(QualityPolicyTest, MovesFrom1080pToward4k) {
-  std::vector<PathMetrics> low = {MakePath("a", 50, 0.01, 4000)};
+TEST(QualityPolicyTest, MovesFrom720pThrough1080pToward4k) {
+  std::vector<PathMetrics> lowest = {MakePath("a", 50, 0.01, 4000)};
+  std::vector<PathMetrics> low = {MakePath("a", 50, 0.01, 6000)};
   std::vector<PathMetrics> high;
   for (int i = 0; i < 6; ++i) {
     high.push_back(MakePath("p" + std::to_string(i), 50, 0.01, 8000));
   }
+  // Under the 1080p threshold the 720p floor step takes over.
+  EXPECT_EQ(ChooseQuality(lowest).resolution, VideoResolution::k720p);
   EXPECT_EQ(ChooseQuality(low).resolution, VideoResolution::k1080p);
   EXPECT_EQ(ChooseQuality(high).resolution, VideoResolution::k4k);
 }
@@ -1191,7 +1194,8 @@ TEST(PathStabilityTest, LimitsAreExclusiveUpperBounds) {
 }
 
 TEST(QualityPolicyTest, BandwidthThresholdsMatchStepMinimums) {
-  EXPECT_EQ(MinUsableKbpsFor(VideoResolution::k1080p), 0);
+  EXPECT_EQ(MinUsableKbpsFor(VideoResolution::k720p), 0);
+  EXPECT_EQ(MinUsableKbpsFor(VideoResolution::k1080p), 5625);
   EXPECT_EQ(MinUsableKbpsFor(VideoResolution::k1440p), 15000);
   EXPECT_EQ(MinUsableKbpsFor(VideoResolution::k4k), 31250);
   // At the threshold the step is chosen, one kbps below it is not.
@@ -1199,12 +1203,19 @@ TEST(QualityPolicyTest, BandwidthThresholdsMatchStepMinimums) {
             VideoResolution::k1440p);
   EXPECT_EQ(ChooseQualityForBandwidth(14999).resolution,
             VideoResolution::k1080p);
+  EXPECT_EQ(ChooseQualityForBandwidth(5625).resolution,
+            VideoResolution::k1080p);
+  EXPECT_EQ(ChooseQualityForBandwidth(5624).resolution,
+            VideoResolution::k720p);
   EXPECT_EQ(ChooseQualityForBandwidth(31250).resolution, VideoResolution::k4k);
   EXPECT_EQ(ChooseQualityForBandwidth(31249).resolution,
             VideoResolution::k1440p);
   // At a threshold the bitrate is the media budget (80%), not the step max.
   EXPECT_EQ(ChooseQualityForBandwidth(15000).bitrate_kbps, 12000);
   EXPECT_EQ(ChooseQualityForBandwidth(31250).bitrate_kbps, 25000);
+  EXPECT_EQ(ChooseQualityForBandwidth(5625).bitrate_kbps, 4500);
+  // One kbps below, 720p takes over and its own encoder cap binds.
+  EXPECT_EQ(ChooseQualityForBandwidth(5624).bitrate_kbps, 3500);
 }
 
 TEST(QualityPolicyTest, OverheadIsSubtractedBeforeThresholds) {
@@ -1221,9 +1232,10 @@ TEST(QualityPolicyTest, OverheadIsSubtractedBeforeThresholds) {
   const QualityTarget squeezed = ChooseQualityForBandwidth(20000, 6000);
   EXPECT_EQ(squeezed.resolution, VideoResolution::k1080p);
   EXPECT_EQ(squeezed.bitrate_kbps, 8000);  // The 1080p cap, not the budget.
-  // Overhead larger than the bandwidth clamps to a zero budget.
+  // Overhead larger than the bandwidth clamps to a zero budget. The floor
+  // step takes over and its bitrate follows the budget to zero.
   const QualityTarget upside_down = ChooseQualityForBandwidth(30000, 40000);
-  EXPECT_EQ(upside_down.resolution, VideoResolution::k1080p);
+  EXPECT_EQ(upside_down.resolution, VideoResolution::k720p);
   EXPECT_EQ(upside_down.bitrate_kbps, 0);
   EXPECT_EQ(upside_down.usable_bandwidth_kbps, 30000);
   // Overhead that still leaves 28000 of budget keeps 4K.
@@ -1269,7 +1281,7 @@ TEST(QualityPolicyTest, TransmittedPeakPricesOverheadIntoTheEncoderTarget) {
 
 TEST(QualityPolicyTest, ChooseQualityHandlesDegenerateInputs) {
   const QualityTarget empty = ChooseQuality({});
-  EXPECT_EQ(empty.resolution, VideoResolution::k1080p);
+  EXPECT_EQ(empty.resolution, VideoResolution::k720p);
   EXPECT_EQ(empty.bitrate_kbps, 0);
   EXPECT_EQ(empty.usable_bandwidth_kbps, 0);
 
@@ -1290,6 +1302,7 @@ TEST(QualityPolicyTest, ChooseQualityHandlesDegenerateInputs) {
 }
 
 TEST(QualityPolicyTest, ResolutionMetadataIsConsistent) {
+  EXPECT_EQ(MaxBitrateKbpsFor(VideoResolution::k720p), 3500);
   EXPECT_EQ(MaxBitrateKbpsFor(VideoResolution::k1080p), 8000);
   EXPECT_EQ(MaxBitrateKbpsFor(VideoResolution::k1440p), 20000);
   EXPECT_EQ(MaxBitrateKbpsFor(VideoResolution::k4k), kMax4kPeakBitrateKbps);
@@ -1299,6 +1312,7 @@ TEST(QualityPolicyTest, ResolutionMetadataIsConsistent) {
     int height;
     const char* name;
   } rows[] = {
+      {VideoResolution::k720p, 1280, 720, "720p"},
       {VideoResolution::k1080p, 1920, 1080, "1080p"},
       {VideoResolution::k1440p, 2560, 1440, "1440p"},
       {VideoResolution::k4k, 3840, 2160, "4k"},
@@ -1308,6 +1322,201 @@ TEST(QualityPolicyTest, ResolutionMetadataIsConsistent) {
     EXPECT_EQ(ResolutionHeight(row.resolution), row.height);
     EXPECT_STREQ(ResolutionName(row.resolution), row.name);
   }
+}
+
+TEST(QualityPolicyTest, FpsNeedsScaleLinearlyFromTheThirtyFpsCalibration) {
+  // The step thresholds are the 30 fps needs; the ladder scales them.
+  EXPECT_EQ(FpsNeedKbps(VideoResolution::k720p, 30), 3000);
+  EXPECT_EQ(FpsNeedKbps(VideoResolution::k720p, 25), 2500);
+  EXPECT_EQ(FpsNeedKbps(VideoResolution::k720p, 20), 2000);
+  EXPECT_EQ(FpsNeedKbps(VideoResolution::k1080p, 30), 4500);
+  EXPECT_EQ(FpsNeedKbps(VideoResolution::k1080p, 60), 9000);
+  EXPECT_EQ(FpsNeedKbps(VideoResolution::k1440p, 30), 12000);
+  EXPECT_EQ(FpsNeedKbps(VideoResolution::k4k, 30), 25000);
+  EXPECT_EQ(FpsNeedKbps(VideoResolution::k4k, 60), 50000);
+}
+
+TEST(QualityPolicyTest, FpsLadderWalksOneRungAtATime) {
+  // Above the floor the rungs sit 10 apart, below it 5, and 20 is hard.
+  EXPECT_EQ(NextFpsDown(90), 80);
+  EXPECT_EQ(NextFpsDown(60), 50);
+  EXPECT_EQ(NextFpsDown(50), 40);
+  EXPECT_EQ(NextFpsDown(41), 40);
+  EXPECT_EQ(NextFpsDown(40), 30);
+  EXPECT_EQ(NextFpsDown(30), 25);
+  EXPECT_EQ(NextFpsDown(25), 20);
+  EXPECT_EQ(NextFpsDown(20), 20);
+  EXPECT_EQ(NextFpsUp(20, 60), 25);
+  EXPECT_EQ(NextFpsUp(25, 60), 30);
+  EXPECT_EQ(NextFpsUp(30, 60), 40);
+  EXPECT_EQ(NextFpsUp(40, 60), 50);
+  EXPECT_EQ(NextFpsUp(50, 60), 60);
+  // Never past the start fps, and never up from the floor of a tight cap.
+  EXPECT_EQ(NextFpsUp(50, 50), 50);
+  EXPECT_EQ(NextFpsUp(30, 30), 30);
+  EXPECT_EQ(NextFpsUp(20, 20), 20);
+}
+
+TEST(QualityPolicyTest, FpsNeverExceedsTheStartFramerate) {
+  // The default cap is 30 fps: however rich the budget, the target stays at
+  // the calibration framerate.
+  EXPECT_EQ(ChooseQualityForBandwidth(40000).fps, 30);
+  EXPECT_EQ(ChooseQualityForBandwidth(100000).fps, 30);
+  // With a 60 fps start the whole ladder above the floor opens up.
+  EXPECT_EQ(ChooseQualityForBandwidth(100000, 0, 60).fps, 60);
+  EXPECT_EQ(ChooseQualityForBandwidth(62500, 0, 60).fps, 60);  // 4k needs 50k.
+  EXPECT_EQ(ChooseQualityForBandwidth(62499, 0, 60).fps, 50);
+  EXPECT_EQ(ChooseQualityForBandwidth(100000, 0, 90).fps, 90);
+  // 80000 of budget at 4k: 100k would be needed for 120, 90 fits.
+  EXPECT_EQ(ChooseQualityForBandwidth(100000, 0, 120).fps, 90);
+  // 32000 of budget at 4k: 30 fps needs 25000, 40 would need 33333.
+  EXPECT_EQ(ChooseQualityForBandwidth(40000, 0, 60).fps, 30);
+}
+
+TEST(QualityPolicyTest, FpsGivesWayBeforeResolutionAboveTheFloor) {
+  // 16000 of media budget: 1440p is chosen, but 1440p at 60 fps would need
+  // 24000, so the framerate pays: 50 would need 20000, 40 needs 16000.
+  const QualityTarget want = ChooseQualityForBandwidth(20000, 0, 60);
+  EXPECT_EQ(want.resolution, VideoResolution::k1440p);
+  EXPECT_EQ(want.fps, 40);
+  // 4800 of budget: 1080p fits at 30 fps (4500), so 30 it is, even at a
+  // 60 fps start. The framerate never dips below the floor while a higher
+  // resolution step can still give way.
+  const QualityTarget tight = ChooseQualityForBandwidth(6000, 0, 60);
+  EXPECT_EQ(tight.resolution, VideoResolution::k1080p);
+  EXPECT_EQ(tight.fps, 30);
+}
+
+TEST(QualityPolicyTest, FpsDropsBelowThirtyOnlyWhen720p30CannotFit) {
+  // The 720p@30 need is 3000 kbps of media budget (3750 usable before
+  // overhead at the 80% share). At the threshold the framerate holds.
+  const QualityTarget holds = ChooseQualityForBandwidth(3750, 0, 60);
+  EXPECT_EQ(holds.resolution, VideoResolution::k720p);
+  EXPECT_EQ(holds.fps, 30);
+  EXPECT_EQ(holds.bitrate_kbps, 3000);
+  // One kbps less and the ladder steps to 25.
+  const QualityTarget step25 = ChooseQualityForBandwidth(3749, 0, 60);
+  EXPECT_EQ(step25.resolution, VideoResolution::k720p);
+  EXPECT_EQ(step25.fps, 25);
+  EXPECT_EQ(step25.bitrate_kbps, 2999);
+  // 2500 of budget is what 25 fps needs; below it the ladder reaches its
+  // 20 fps hard floor and only the bitrate follows the budget further.
+  const QualityTarget at25 = ChooseQualityForBandwidth(3125, 0, 60);
+  EXPECT_EQ(at25.resolution, VideoResolution::k720p);
+  EXPECT_EQ(at25.fps, 25);
+  const QualityTarget at20 = ChooseQualityForBandwidth(3124, 0, 60);
+  EXPECT_EQ(at20.resolution, VideoResolution::k720p);
+  EXPECT_EQ(at20.fps, 20);
+  const QualityTarget floor = ChooseQualityForBandwidth(2000, 0, 60);
+  EXPECT_EQ(floor.resolution, VideoResolution::k720p);
+  EXPECT_EQ(floor.fps, 20);
+  EXPECT_EQ(floor.bitrate_kbps, 1600);
+  // No resolution between 720p and 4k can produce a sub-floor framerate:
+  // every step's 30 fps need equals the threshold it is chosen at.
+  for (int usable = 0; usable <= 100000; usable += 11) {
+    const QualityTarget target = ChooseQualityForBandwidth(usable, 0, 60);
+    if (target.resolution != VideoResolution::k720p) {
+      EXPECT_GE(target.fps, 30) << "usable " << usable;
+    }
+  }
+}
+
+TEST(QualityPolicyTest, The720pStepCapsTheBitrate) {
+  // 4000 of media budget at the floor step: the 720p encoder cap of
+  // 3500 kbps keeps the sender from crowding a small pipe, keyframe
+  // included. The fps ladder is above the floor here: 720p at 40 fps needs
+  // 4000, which the budget exactly affords.
+  const QualityTarget capped = ChooseQualityForBandwidth(5000, 0, 60);
+  EXPECT_EQ(capped.resolution, VideoResolution::k720p);
+  EXPECT_EQ(capped.bitrate_kbps, 3500);
+  EXPECT_EQ(capped.fps, 40);
+}
+
+TEST(QualityControllerTest, FpsWalksDownOneRungPerUpdateAndBackUpOnDwell) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+
+  // Starved: 720p, and the fps ladder steps 60 -> 50 -> 40 -> 30 -> 25 -> 20
+  // one rung per update.
+  const int starved_update_ms = 100;
+  for (int fps = 50; fps >= 20; fps -= (fps > 30 ? 10 : 5)) {
+    controller.Update(1000, 0,
+                      Timestamp::Millis(starved_update_ms * (60 - fps)));
+    EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+    EXPECT_EQ(controller.target().fps, fps) << "fps " << fps;
+  }
+  // The floor holds however long the famine lasts.
+  controller.Update(1000, 0, Timestamp::Millis(5000));
+  EXPECT_EQ(controller.target().fps, 20);
+
+  // A rich budget: the rungs come back, but only after the dwell.
+  controller.Update(100000, 0, Timestamp::Millis(5100));
+  EXPECT_EQ(controller.target().fps, 20);
+  controller.Update(100000, 0, Timestamp::Millis(5300));
+  EXPECT_EQ(controller.target().fps, 25);
+  controller.Update(100000, 0, Timestamp::Millis(5500));
+  EXPECT_EQ(controller.target().fps, 30);
+  controller.Update(100000, 0, Timestamp::Millis(5700));
+  EXPECT_EQ(controller.target().fps, 40);
+  controller.Update(100000, 0, Timestamp::Millis(5900));
+  EXPECT_EQ(controller.target().fps, 50);
+  controller.Update(100000, 0, Timestamp::Millis(6100));
+  EXPECT_EQ(controller.target().fps, 60);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+}
+
+TEST(QualityControllerTest, ManualModeKeepsTheStartFramerate) {
+  QualityControllerConfig config;
+  config.fixed_resolution = VideoResolution::k1080p;
+  config.start_fps = 60;
+  QualityController controller(config);
+  // However starved the budget, manual mode pins resolution and framerate
+  // and only the bitrate follows.
+  controller.Update(1000, 0, Timestamp::Millis(0));
+  controller.Update(1000, 0, Timestamp::Millis(5000));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_EQ(controller.target().fps, 60);
+  EXPECT_EQ(controller.target().bitrate_kbps, 800);
+  EXPECT_FALSE(controller.bandwidth_limited());
+}
+
+TEST(QualityControllerTest, FpsDownStepWaitsForTheDownMargin) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  // Settle at 720p@30: 3750 of usable budget minus no overhead is 3000 of
+  // media budget, exactly the 720p@30 need. The ladder comes down from the
+  // 60 start to meet it, one rung per update.
+  controller.Update(3750, 0, Timestamp::Millis(0));
+  controller.Update(3750, 0, Timestamp::Millis(100));
+  controller.Update(3750, 0, Timestamp::Millis(200));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.target().fps, 30);
+  // A probe dip into the margin band (2400..3000) must not start an encoder
+  // restart: the rung is given up only below 80% of its need.
+  controller.Update(3375, 0, Timestamp::Millis(300));  // Budget 2700.
+  EXPECT_EQ(controller.target().fps, 30);
+  // A sustained famine below the margin (budget 2240 < 2400) takes the
+  // filter and then the rung a few updates later, one rung.
+  controller.Update(2800, 0, Timestamp::Millis(400));
+  EXPECT_EQ(controller.target().fps, 30);
+  controller.Update(2800, 0, Timestamp::Millis(500));
+  EXPECT_EQ(controller.target().fps, 30);
+  controller.Update(2800, 0, Timestamp::Millis(600));
+  EXPECT_EQ(controller.target().fps, 25);
+  // And back up only after the full need of 30 holds, filtered and then for
+  // the dwell: 4000 of usable is 3200 of budget, above the 3000 need.
+  controller.Update(4000, 0, Timestamp::Millis(700));
+  EXPECT_EQ(controller.target().fps, 25);
+  controller.Update(4000, 0, Timestamp::Millis(800));
+  EXPECT_EQ(controller.target().fps, 25);
+  controller.Update(4000, 0, Timestamp::Millis(900));
+  EXPECT_EQ(controller.target().fps, 25);
+  controller.Update(4000, 0, Timestamp::Millis(1000));
+  EXPECT_EQ(controller.target().fps, 25);
+  controller.Update(4000, 0, Timestamp::Millis(1100));
+  EXPECT_EQ(controller.target().fps, 30);
 }
 
 TEST(QualityControllerTest, ClimbsOneStepPerDwell) {
@@ -1364,8 +1573,15 @@ TEST(QualityControllerTest, StepsDownQuicklyWithinMargin) {
   controller.Update(40000, 0, Timestamp::Millis(200));  // Up to 1440p.
   EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
 
-  // Bandwidth collapses: one step down per update, without any dwell.
+  // Bandwidth collapses: no dwell on the way down, but the ~200 ms input
+  // filter has to see the collapse hold before the step goes out. The
+  // bitrate follows the raw budget immediately.
   controller.Update(10000, 0, Timestamp::Millis(300));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  EXPECT_EQ(controller.target().bitrate_kbps, 8000);
+  controller.Update(10000, 0, Timestamp::Millis(700));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  controller.Update(10000, 0, Timestamp::Millis(800));
   EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
   ASSERT_EQ(controller.changes().size(), 2u);
   EXPECT_EQ(controller.changes()[1].from, VideoResolution::k1440p);
@@ -1373,8 +1589,8 @@ TEST(QualityControllerTest, StepsDownQuicklyWithinMargin) {
   EXPECT_EQ(controller.target().bitrate_kbps, 8000);
   EXPECT_TRUE(controller.bandwidth_limited());
 
-  // 1080p has no lower step and no threshold: it holds.
-  controller.Update(10000, 0, Timestamp::Millis(400));
+  // 1080p holds while the budget stays above the 720p step's margin.
+  controller.Update(10000, 0, Timestamp::Millis(900));
   EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
   EXPECT_EQ(controller.changes().size(), 2u);
 }
@@ -1402,6 +1618,227 @@ TEST(QualityControllerTest, FixedResolutionOnlyAdaptsBitrate) {
   EXPECT_EQ(controller.changes().size(), 0u);
 }
 
+// Builds a health report the way the wire message arrives: a window of 60
+// frames (2 s at 30 fps) with the given gap count, share and decode ratio.
+ReceiveHealthInput HealthAt(double share, uint32_t incomplete_window,
+                            double decode_ratio, uint32_t window_frames = 60) {
+  ReceiveHealthInput health;
+  health.health_share = share;
+  health.window_frames = window_frames;
+  health.incomplete_window = incomplete_window;
+  health.decode_ratio = decode_ratio;
+  return health;
+}
+
+TEST(QualityControllerTest, ReceiveHealthDowngradeWaitsForItsDwell) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  // A rich budget climbs to 4k while the stream reads healthy.
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 10; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+  EXPECT_FALSE(controller.health_hold());
+  EXPECT_EQ(controller.changes().size(), 2u);
+
+  // The picture dies at the receiver while the budget stays rich: frames
+  // complete on the wire, the decoder shows almost none. Nothing happens
+  // before the dwell - not even the bitrate cap moves, the resolution is
+  // still 4k.
+  for (int i = 0; i < 4; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+  EXPECT_FALSE(controller.health_hold());
+
+  // The dwell completes (the first sick update started the timer 500 ms
+  // ago): one rung down, budget or no budget, and the bitrate follows the
+  // new rung's cap - 1440p's 20000, not the 32000 the 4k budget would
+  // pay. The hold blocks the ladder from climbing back.
+  now += TimeDelta::Millis(100);
+  controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  EXPECT_EQ(controller.target().bitrate_kbps, 20000);
+  EXPECT_TRUE(controller.health_hold());
+  ASSERT_EQ(controller.changes().size(), 3u);
+  EXPECT_EQ(controller.changes()[2].from, VideoResolution::k4k);
+  EXPECT_EQ(controller.changes()[2].to, VideoResolution::k1440p);
+  now += TimeDelta::Millis(100);
+
+  // Still sick one rung down: the next rung goes after the same dwell
+  // again, until the 720p floor, which stays.
+  for (int rung = 0; rung < 2; ++rung) {
+    for (int i = 0; i < 4; ++i) {
+      controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+      now += TimeDelta::Millis(100);
+    }
+    EXPECT_EQ(controller.target().resolution,
+              rung == 0 ? VideoResolution::k1440p : VideoResolution::k1080p);
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.target().bitrate_kbps, 3500);  // The 720p encoder cap.
+  // Below the floor there is nothing left to give up, and the hold keeps
+  // the budget from climbing back on its own.
+  for (int i = 0; i < 10; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+}
+
+TEST(QualityControllerTest, ReceiveHealthGapFramesNeedDecodeConfirmation) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  // Settle at 1440p on a healthy stream.
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 10; ++i) {
+    controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+
+  // A bandwidth ramp overruns a shared link: four gap frames in the
+  // window while the picture is perfect. That is retransmission work, not
+  // sickness - the rung stays, the hold never sets, however long it
+  // lasts.
+  for (int i = 0; i < 30; ++i) {
+    controller.Update(20000, 0, now, HealthAt(0.93, 4, 0.96));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  EXPECT_FALSE(controller.health_hold());
+
+  // The same gaps with the render share under the confirm bar are damage:
+  // the rung goes after the dwell.
+  for (int i = 0; i < 4; ++i) {
+    controller.Update(20000, 0, now, HealthAt(0.93, 4, 0.79));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  now += TimeDelta::Millis(100);
+  controller.Update(20000, 0, now, HealthAt(0.93, 4, 0.79));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_TRUE(controller.health_hold());
+}
+
+TEST(QualityControllerTest, ReceiveHealthRecoveryNeedsTheLongDwell) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  config.health_recovery_dwell_ms = 2000;
+  QualityController controller(config);
+
+  // Climb to 1440p, lose the picture, give the rung up after the dwell.
+  Timestamp now = Timestamp::Millis(0);
+  controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+  now += TimeDelta::Millis(200);
+  controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  now += TimeDelta::Millis(500);
+  controller.Update(20000, 0, now, HealthAt(1.0, 0, 0.1));  // Timer starts.
+  now += TimeDelta::Millis(500);
+  controller.Update(20000, 0, now, HealthAt(1.0, 0, 0.1));  // Dwell fires.
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_TRUE(controller.health_hold());
+
+  // Health comes back. The hold stays on for the whole recovery dwell even
+  // though the budget asks for the rung back: slow recovery is what keeps
+  // the policy from oscillating across the band.
+  for (int i = 1; i <= 18; ++i) {
+    const QualityTarget& target =
+        controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+    EXPECT_EQ(target.resolution, VideoResolution::k1080p)
+        << "at " << now.ms();
+    EXPECT_TRUE(controller.health_hold());
+    now += TimeDelta::Millis(100);
+  }
+  // 1800 ms of health: one update short of the dwell.
+  controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+  EXPECT_TRUE(controller.health_hold());
+  now += TimeDelta::Millis(100);
+
+  // An unknown window (too few frames to judge) interrupts the recovery
+  // count instead of counting towards it.
+  controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0, 10));
+  now += TimeDelta::Millis(100);
+  for (int i = 1; i <= 19; ++i) {
+    controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+    EXPECT_TRUE(controller.health_hold()) << "at " << now.ms();
+    now += TimeDelta::Millis(100);
+  }
+  // 1900 ms since the restart: still one update short.
+  controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+  EXPECT_TRUE(controller.health_hold());
+  now += TimeDelta::Millis(100);
+
+  // The dwell completes: the hold clears and the ladder climbs again on
+  // its own dwell, one rung.
+  controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+  EXPECT_FALSE(controller.health_hold());
+  now += TimeDelta::Millis(200);
+  const QualityTarget& target =
+      controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+  EXPECT_EQ(target.resolution, VideoResolution::k1440p);
+}
+
+TEST(QualityControllerTest, HealthyStreamNeverDowngrades) {
+  QualityController controller;
+  Timestamp now = Timestamp::Millis(0);
+  // Half a minute of perfect health at a rich budget: the resolution
+  // follows the budget up, no health driven step ever fires, and no step
+  // of any kind goes down.
+  for (int i = 0; i < 300; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+  EXPECT_FALSE(controller.health_hold());
+  for (const QualityChange& change : controller.changes()) {
+    EXPECT_LT(change.from, change.to);
+  }
+
+  // The occasional single gap frame of a healthy lossy stream is inside
+  // the recovery band: neither timer moves, nothing fires. So are the
+  // gap-frame bursts of a bandwidth ramp overrunning a shared link - the
+  // picture is perfect (0.96 rendered), the wire repairs in the
+  // background, and braking the ladder for that would brake exactly the
+  // probing that climbs.
+  for (int i = 0; i < 50; ++i) {
+    controller.Update(40000, 0, now, HealthAt(0.98, 1, 0.87));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+  EXPECT_FALSE(controller.health_hold());
+  for (int i = 0; i < 50; ++i) {
+    controller.Update(40000, 0, now, HealthAt(0.93, 4, 0.96));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+  EXPECT_FALSE(controller.health_hold());
+  for (int i = 0; i < 50; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0, 10));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+  ReceiveHealthInput no_feed = HealthAt(1.0, 0, -1.0);
+  for (int i = 0; i < 50; ++i) {
+    controller.Update(40000, 0, now, no_feed);
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (const QualityChange& change : controller.changes()) {
+    EXPECT_LT(change.from, change.to);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Wire protocol edge cases
 // ---------------------------------------------------------------------------
@@ -1410,21 +1847,21 @@ TEST(MultipathProtocolTest, FrameHeaderRejectsUnknownType) {
   const uint8_t payload[5] = {1, 2, 3, 4, 5};
   Buffer frame;
   PathFrameHeader header;
-  header.type = PathFrameType::kInputAck;  // The largest legal type.
+  header.type = PathFrameType::kHealth;  // The largest legal type.
   header.path_seq = 65535;
   header.session_id = 0xFFFFFFFFu;
   WritePathFrameHeader(header, payload, &frame);
   PathFrameHeader parsed;
   std::span<const uint8_t> parsed_payload;
   ASSERT_TRUE(ParsePathFrameHeader(frame, &parsed, &parsed_payload));
-  EXPECT_EQ(parsed.type, PathFrameType::kInputAck);
+  EXPECT_EQ(parsed.type, PathFrameType::kHealth);
   EXPECT_EQ(parsed.path_seq, 65535);
   EXPECT_EQ(parsed.session_id, 0xFFFFFFFFu);
   ASSERT_EQ(parsed_payload.size(), 5u);
   EXPECT_EQ(parsed_payload[4], 5);
 
   // One past the largest type is not a multipath frame.
-  frame[1] = static_cast<uint8_t>(PathFrameType::kInputAck) + 1;
+  frame[1] = static_cast<uint8_t>(PathFrameType::kHealth) + 1;
   EXPECT_FALSE(ParsePathFrameHeader(frame, &parsed, &parsed_payload));
   frame[1] = 0xFF;
   EXPECT_FALSE(ParsePathFrameHeader(frame, &parsed, &parsed_payload));
@@ -1511,6 +1948,72 @@ TEST(MultipathProtocolTest, ControlMessagesValidateSizeAndFields) {
   EXPECT_FALSE(ParseInputAck(out, &ack));
   out.SetSize(kInputAckSize + 1);
   EXPECT_FALSE(ParseInputAck(out, &ack));
+}
+
+TEST(MultipathProtocolTest, FrameHealthRoundTripsAndValidates) {
+  Buffer out;
+  FrameHealthMessage message;
+  message.frames_released = 713;
+  message.frames_complete = 703;
+  message.frames_repaired = 51;
+  message.frames_incomplete = 10;
+  message.incomplete_run = 2;
+  message.health_per_mille = 986;
+  message.window_frames = 60;
+  message.incomplete_window = 1;
+  message.pli_window = 3;
+  message.decode_per_mille = 985;
+  message.delay_min_ms = -33842216;
+  message.delay_max_ms = -33842155;
+  message.report_time_us = 12345678;
+  WriteFrameHealth(message, &out);
+  ASSERT_EQ(out.size(), kFrameHealthSize);
+
+  FrameHealthMessage parsed;
+  ASSERT_TRUE(ParseFrameHealth(out, &parsed));
+  EXPECT_EQ(parsed.frames_released, message.frames_released);
+  EXPECT_EQ(parsed.frames_complete, message.frames_complete);
+  EXPECT_EQ(parsed.frames_repaired, message.frames_repaired);
+  EXPECT_EQ(parsed.frames_incomplete, message.frames_incomplete);
+  EXPECT_EQ(parsed.incomplete_run, message.incomplete_run);
+  EXPECT_EQ(parsed.health_per_mille, message.health_per_mille);
+  EXPECT_EQ(parsed.window_frames, message.window_frames);
+  EXPECT_EQ(parsed.incomplete_window, message.incomplete_window);
+  EXPECT_EQ(parsed.pli_window, message.pli_window);
+  EXPECT_EQ(parsed.decode_per_mille, message.decode_per_mille);
+  // The stamp base sits past the clock in practice: negative delays ride
+  // the wire as their two's complement pattern.
+  EXPECT_EQ(parsed.delay_min_ms, message.delay_min_ms);
+  EXPECT_EQ(parsed.delay_max_ms, message.delay_max_ms);
+  EXPECT_EQ(parsed.report_time_us, message.report_time_us);
+
+  // Size is pinned, both directions of a mismatch are rejected.
+  out.SetSize(kFrameHealthSize - 1);
+  EXPECT_FALSE(ParseFrameHealth(out, &parsed));
+  out.SetSize(kFrameHealthSize + 1);
+  EXPECT_FALSE(ParseFrameHealth(out, &parsed));
+
+  // The frame classes partition `released`, the share is a share, the
+  // window counts are consistent, and the delay window is ordered. The
+  // fields in order: released, complete, repaired, incomplete, run,
+  // per mille, window, incomplete window, PLI window, decode per mille,
+  // delay min, delay max, report time.
+  WriteFrameHealth({10, 11, 0, 0, 0, 1000, 5, 0, 0, 1000, 0, 0, 0}, &out);
+  EXPECT_FALSE(ParseFrameHealth(out, &parsed));
+  WriteFrameHealth({10, 8, 9, 0, 0, 1000, 5, 0, 0, 1000, 0, 0, 0}, &out);
+  EXPECT_FALSE(ParseFrameHealth(out, &parsed));
+  WriteFrameHealth({10, 8, 0, 0, 0, 1001, 5, 0, 0, 1000, 0, 0, 0}, &out);
+  EXPECT_FALSE(ParseFrameHealth(out, &parsed));
+  WriteFrameHealth({10, 8, 0, 0, 0, 1000, 5, 6, 0, 1000, 0, 0, 0}, &out);
+  EXPECT_FALSE(ParseFrameHealth(out, &parsed));
+  WriteFrameHealth({10, 8, 0, 0, 0, 1000, 5, 0, 0, 1000, 7, 6, 0}, &out);
+  EXPECT_FALSE(ParseFrameHealth(out, &parsed));
+
+  // Zero counters are a valid first report, and 0xFFFF is the "no render
+  // feed" sentinel, not a ratio.
+  WriteFrameHealth({0, 0, 0, 0, 0, 1000, 0, 0, 0, 0xFFFF, 0, 0, 0}, &out);
+  ASSERT_TRUE(ParseFrameHealth(out, &parsed));
+  EXPECT_EQ(parsed.decode_per_mille, 0xFFFFu);
 }
 
 TEST(MultipathProtocolTest, ParityHeaderRejectsInvalidFields) {
@@ -1757,7 +2260,11 @@ TEST(PathReassemblerTest, RepairsLostLastPacketFromParity) {
 }
 
 TEST(PathReassemblerTest, HoldsDamagedFrameThenReleasesGapAndPassesLateStraggler) {
-  ReassemblyRig rig;
+  // A pinned short hold: this test is about the hold-then-release-gaps
+  // mechanics, not about the production hold length.
+  ReassemblerConfig config;
+  config.frame_hold_ms = 60;
+  ReassemblyRig rig(config);
   const uint32_t ts = 7000;
   std::vector<Buffer> media;
   for (int i = 0; i < 4; ++i) {
@@ -1848,6 +2355,58 @@ TEST(PathReassemblerTest, OtherRtpPassesThroughAndInvalidMediaIsIgnored) {
   EXPECT_EQ(stats.media_packets, 0u);
   EXPECT_EQ(stats.frames_released, 0u);
   EXPECT_EQ(rig.deliveries().size(), 1u);
+}
+
+TEST(PathReassemblerTest, ReceiveHealthShareTracksWindowRunAndSlide) {
+  ReassemblerConfig config;
+  config.frame_hold_ms = 60;
+  ReassemblyRig rig(config);
+
+  // Three complete frames, released as soon as their marker arrives.
+  for (int frame = 0; frame < 3; ++frame) {
+    const uint32_t ts = 1000 + frame * 3000;
+    const int64_t at = 800 + frame * 50;
+    rig.reassembler().OnMediaPacket(
+        MakeRtpPacket(frame * 3 + 0, ts, false, 1200), Timestamp::Millis(at));
+    rig.reassembler().OnMediaPacket(
+        MakeRtpPacket(frame * 3 + 1, ts, false, 1200), Timestamp::Millis(at + 1));
+    rig.reassembler().OnMediaPacket(
+        MakeRtpPacket(frame * 3 + 2, ts, true, 700), Timestamp::Millis(at + 2));
+  }
+  ReceiveHealthStats health = rig.reassembler().Health(Timestamp::Millis(950));
+  EXPECT_EQ(health.window_frames, 3u);
+  EXPECT_EQ(health.window_incomplete, 0u);
+  EXPECT_DOUBLE_EQ(health.health_share, 1.0);
+  EXPECT_EQ(health.incomplete_run, 0u);
+
+  // Two damaged frames: the middle packet of each never arrives and there
+  // is no parity, so the hold deadline releases them with a gap.
+  for (int frame = 0; frame < 2; ++frame) {
+    const uint32_t ts = 10000 + frame * 3000;
+    const int64_t at = 1000 + frame * 500;
+    const uint16_t base = static_cast<uint16_t>(9 + frame * 3);
+    rig.reassembler().OnMediaPacket(MakeRtpPacket(base, ts, false, 1200),
+                                    Timestamp::Millis(at));
+    rig.reassembler().OnMediaPacket(MakeRtpPacket(base + 2, ts, true, 700),
+                                    Timestamp::Millis(at + 2));
+    // The hold deadline of the frame is first arrival + 60 ms.
+    rig.reassembler().Pump(Timestamp::Millis(at + 61));
+  }
+  health = rig.reassembler().Health(Timestamp::Millis(1600));
+  EXPECT_EQ(health.window_frames, 5u);
+  EXPECT_EQ(health.window_incomplete, 2u);
+  EXPECT_NEAR(health.health_share, 3.0 / 5.0, 1e-9);
+  EXPECT_EQ(health.incomplete_run, 2u);
+
+  // The window slides by wall time, not by release time: a stream whose
+  // frames stopped coming out drains its window instead of resting on the
+  // good frames of the past. An empty window is no evidence of sickness;
+  // the trailing run of gaps stays.
+  health = rig.reassembler().Health(Timestamp::Millis(3800));
+  EXPECT_EQ(health.window_frames, 0u);
+  EXPECT_EQ(health.window_incomplete, 0u);
+  EXPECT_DOUBLE_EQ(health.health_share, 1.0);
+  EXPECT_EQ(health.incomplete_run, 2u);
 }
 
 // ---------------------------------------------------------------------------
