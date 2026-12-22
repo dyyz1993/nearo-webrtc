@@ -42,6 +42,8 @@ enum class PathPhase {
   kActive,       // Carries media.
   kEvicted,      // Thrown out as unstable; cools down before it may return.
   kFailed,       // Setup failed or path is dead; tried again later.
+  kRetired,      // Its lease is gone; kept but never used again. Not a
+                 // verdict about the path, so it never recovers on its own.
 };
 
 struct ProbeStep {
@@ -175,8 +177,17 @@ struct PathSnapshot {
   double random_loss_floor = 0.0;
   int bandwidth_kbps = 0;  // Capacity estimate.
   int rate_kbps = 0;       // Rate the path is shaped to right now.
+  // Send quota of the lease that brought this path, kbps. 0 = unlimited:
+  // a lease that wants a path silenced retires it instead.
+  int quota_kbps = 0;
+  bool retired = false;
   int acked_kbps = 0;
   int sent_kbps = 0;
+  // Cumulative receive accounting of the freshest report the peer sent
+  // for this path (its view of what we sent). The usage report diffs
+  // these into the window's outbound loss.
+  uint64_t report_expected = 0;
+  uint64_t report_received = 0;
   bool feedback_alive = false;
   bool probing = false;
   bool active = false;
@@ -188,6 +199,13 @@ struct PathSnapshot {
   int bottleneck_group = -1;
   Timestamp ready_at = Timestamp::MinusInfinity();
   Timestamp active_since = Timestamp::MinusInfinity();
+  // True when the quota actually binds: a positive quota at or below the
+  // capacity estimate. On such a path growth and group probes are
+  // suppressed - probing past the quota would measure capacity the
+  // control plane forbids using.
+  bool quota_bound() const {
+    return quota_kbps > 0 && quota_kbps <= bandwidth_kbps;
+  }
 };
 
 // Control plane of one endpoint of a multipath session.
@@ -226,6 +244,25 @@ class PathController {
   void AddCandidate(const std::string& path_id, bool is_direct);
   // Begins the handshake on every candidate.
   void Start(Timestamp now);
+  // Begins the handshake on one candidate that was added after `Start`.
+  // A path that came with a lease joins the session while it runs.
+  void StartPath(const std::string& path_id, Timestamp now);
+  // Send quota of a leased path, kbps; 0 = unlimited. The quota enters as
+  // usable bandwidth: `EffectiveRateKbps` clamps to it, so the shaping
+  // rate, the aggregate drain and the encoder target all derive from the
+  // same clamped number and no second discount is taken.
+  void SetPathQuota(const std::string& path_id, int quota_kbps);
+  // Session level total of what all leased paths together may carry,
+  // kbps; 0 = no total cap. Applied to the aggregate drain, which bounds
+  // the on wire media cap of the scheduler.
+  void SetTotalQuotaKbps(int quota_kbps);
+  // The path's lease is gone. Quota 0 and a retired flag: no handshake
+  // restarts, not selectable, and the path stays in `paths_` - a lease is
+  // not a verdict about the path, so `Evict()`'s cooldown semantics do
+  // not apply.
+  void RetirePath(const std::string& path_id, Timestamp now);
+  // Clears the retired flag of a path that came back in a new lease.
+  void RevivePath(const std::string& path_id, int quota_kbps);
 
   // Events from the session.
   void OnHandshakeAck(const std::string& path_id,
@@ -304,6 +341,10 @@ class PathController {
     bool is_direct = false;
     PathPhase phase = PathPhase::kIdle;
 
+    // Lease.
+    int quota_kbps = 0;  // 0 = unlimited.
+    bool retired = false;
+
     // Handshake.
     uint8_t hs_step = 0;
     Timestamp hs_next_send = Timestamp::MinusInfinity();
@@ -325,6 +366,9 @@ class PathController {
     Timestamp last_feedback = Timestamp::MinusInfinity();
     bool feedback_alive = false;
     Timestamp feedback_lost_at = Timestamp::MinusInfinity();
+    // Cumulative counters of the freshest report, for the usage report.
+    uint64_t report_expected = 0;
+    uint64_t report_received = 0;
 
     // Send accounting.
     std::deque<std::pair<int64_t, uint64_t>> sent_bytes;
@@ -465,6 +509,16 @@ class PathController {
   int BackoffFloorKbps() const {
     return std::max(config_.path_rate_floor_kbps, kMinPathBandwidthKbps);
   }
+  // The quota of a leased path actually binds. While it does, growth and
+  // group probes are suppressed: their steps are sized from the capacity
+  // estimate times a few, so they would push far past the quota and the
+  // padding would be exactly the cross machine contention the control
+  // plane exists to prevent. Connect probes are exempt - a freshly leased
+  // path must be able to measure what it carries even when the quota is
+  // below it.
+  static bool QuotaBound(const PathRuntime& path) {
+    return path.quota_kbps > 0 && path.quota_kbps <= path.capacity_kbps;
+  }
 
   // Measurements.
   int RttMs(const PathRuntime& path) const;
@@ -534,6 +588,9 @@ class PathController {
   // that share a link run one after another instead of on top of each
   // other.
   Timestamp next_growth_probe_not_before_ = Timestamp::MinusInfinity();
+  // Session level total quota of the lease, 0 = none. Applied to
+  // `drain_kbps_` after the per path clamps.
+  int total_quota_kbps_ = 0;
   // What the active paths can drain right now, probes left out. This is the
   // honest aggregate: rates of paths that share a bottleneck are already
   // split by the group cap of `EffectiveRateKbps`. It prices the encoder

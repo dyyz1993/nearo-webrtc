@@ -397,10 +397,25 @@ bool PathScheduler::IsStale(const QueuedPacket& packet, Timestamp now) const {
   return it == frame_first_seen_ms_.end() || now.ms() - it->second > limit;
 }
 
+bool PathScheduler::QuotaStarvedNow() const {
+  int rate_bearing = 0;
+  for (const PathSlot& slot : slots_) {
+    if (slot.config.rate_kbps <= 0) {
+      continue;
+    }
+    if (!slot.config.quota_bound) {
+      return false;  // An unbound path exists: quota did not starve this.
+    }
+    ++rate_bearing;
+  }
+  return rate_bearing > 0;
+}
+
 void PathScheduler::DropStaleHead(Timestamp now) {
   if (queue_.empty() || !IsStale(queue_.front(), now)) {
     return;
   }
+  const bool quota_starved = QuotaStarvedNow();
   const uint32_t frame = queue_.front().frame;
   size_t dropped = 0;
   for (auto it = queue_.begin(); it != queue_.end();) {
@@ -413,6 +428,9 @@ void PathScheduler::DropStaleHead(Timestamp now) {
   }
   ++stats_.stale_frames_dropped;
   stats_.stale_packets_dropped += dropped;
+  if (quota_starved) {
+    stats_.quota_dropped_packets += dropped;
+  }
 }
 
 bool PathScheduler::Emit(PathSlot& slot, QueuedPacket& packet, Timestamp now) {
@@ -427,6 +445,14 @@ bool PathScheduler::Emit(PathSlot& slot, QueuedPacket& packet, Timestamp now) {
   }
   const size_t wire_bytes = packet.data.size() + kPathFrameHeaderSize;
   slot.credits -= wire_bytes;
+  // A path with a full bucket may take one larger packet and go into debt
+  // (`PickSlot`). That burst is the only legitimate way a shaped path can
+  // exceed its rate - here it is counted, per path and in total, so the
+  // quota acceptance can read the over-sent bytes it allows for.
+  if (slot.credits < 0) {
+    slot.stats.quota_overage_bytes += wire_bytes;
+    stats_.quota_overage_bytes += wire_bytes;
+  }
   if (media_rate_cap_kbps_ > 0) {
     media_cap_credits_ = std::max(0.0, media_cap_credits_ - wire_bytes);
   }
@@ -501,7 +527,13 @@ Timestamp PathScheduler::Pump(Timestamp now) {
     if (IsStale(packet, now)) {
       // Latest frames beat stale ones: an expired frame or retransmission
       // is dropped instead of taking wire time from the frames behind it.
+      // Queued packets have no path yet, so the drop is attributed to the
+      // quota only when every path that could have carried it is quota
+      // bound - the same rule `DropStaleHead` uses.
       ++stats_.stale_packets_dropped;
+      if (QuotaStarvedNow()) {
+        ++stats_.quota_dropped_packets;
+      }
       continue;
     }
     if (!Emit(*slot, packet, now)) {

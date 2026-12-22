@@ -133,10 +133,67 @@ void PathController::Start(Timestamp now) {
   started_ = true;
   started_at_ = now;
   for (const auto& path : paths_) {
+    if (path->retired) {
+      continue;
+    }
     path->phase = PathPhase::kHandshaking;
     path->hs_step = 0;
     path->hs_started = now;
     StartHandshakeStep(*path, now);
+  }
+}
+
+void PathController::StartPath(const std::string& path_id, Timestamp now) {
+  PathRuntime* path = Find(path_id);
+  if (!path || path->retired || path->phase != PathPhase::kIdle) {
+    return;
+  }
+  if (!started_) {
+    return;  // `Start` begins it with the rest.
+  }
+  path->phase = PathPhase::kHandshaking;
+  path->hs_step = 0;
+  path->hs_started = now;
+  StartHandshakeStep(*path, now);
+}
+
+void PathController::SetPathQuota(const std::string& path_id, int quota_kbps) {
+  PathRuntime* path = Find(path_id);
+  if (!path) {
+    return;
+  }
+  path->quota_kbps = std::max(0, quota_kbps);
+}
+
+void PathController::SetTotalQuotaKbps(int quota_kbps) {
+  total_quota_kbps_ = std::max(0, quota_kbps);
+}
+
+void PathController::RetirePath(const std::string& path_id,
+                                Timestamp /*now*/) {
+  PathRuntime* path = Find(path_id);
+  if (!path || path->retired) {
+    return;
+  }
+  path->retired = true;
+  path->quota_kbps = 0;
+  path->probing = false;
+  path->probe_rate_kbps = 0;
+  path->active = false;
+  path->active_since = Timestamp::MinusInfinity();
+  path->rate_kbps = 0;
+  path->phase = PathPhase::kRetired;
+}
+
+void PathController::RevivePath(const std::string& path_id, int quota_kbps) {
+  PathRuntime* path = Find(path_id);
+  if (!path) {
+    return;
+  }
+  path->retired = false;
+  path->quota_kbps = std::max(0, quota_kbps);
+  if (path->phase == PathPhase::kRetired) {
+    path->phase = PathPhase::kIdle;
   }
 }
 
@@ -435,6 +492,8 @@ void PathController::OnReport(const std::string& path_id,
   path->reports.push_back({now.ms(), message.received_bytes,
                            message.probe_bytes, message.expected,
                            message.received});
+  path->report_expected = message.expected;
+  path->report_received = message.received;
   while (!path->reports.empty() &&
          now.ms() - path->reports.front().time_ms > kReportHistory.ms()) {
     path->reports.pop_front();
@@ -718,6 +777,11 @@ void PathController::Tick(Timestamp now) {
 void PathController::MaintainHandshakes(Timestamp now) {
   for (const auto& owned : paths_) {
     PathRuntime& path = *owned;
+    if (path.phase == PathPhase::kRetired) {
+      // A retired path does not talk: its lease is gone, so neither the
+      // handshake retries nor the recovery of an eviction apply to it.
+      continue;
+    }
     if (path.phase == PathPhase::kHandshaking) {
       if (path.hs_step >= config_.handshake_round_trips) {
         // The handshake itself is done; this path waits for a connect
@@ -822,6 +886,14 @@ void PathController::MaintainProbes(Timestamp now) {
 void PathController::UpdateMeasurements(Timestamp now) {
   for (const auto& owned : paths_) {
     PathRuntime& path = *owned;
+    if (path.phase == PathPhase::kRetired) {
+      // A retired path keeps its counters for the usage report but is no
+      // evidence about anything: it must not flip into `kFailed` (which
+      // would restart its handshake) and it must not be evicted.
+      path.acked_kbps = 0;
+      path.sent_kbps = 0;
+      continue;
+    }
     path.feedback_alive =
         path.last_feedback.IsFinite() &&
         now - path.last_feedback <= Ms(config_.feedback_timeout_ms);
@@ -839,6 +911,12 @@ void PathController::UpdateMeasurements(Timestamp now) {
       if (path.feedback_lost_at.IsMinusInfinity()) {
         path.feedback_lost_at = now;
       } else if (now - path.feedback_lost_at > kFeedbackDeadForRetry) {
+        // The death itself is the verdict: record it as the eviction the
+        // usage contract reports (kUnreachable), even though selection has
+        // usually taken the path out of the active set long before this
+        // timeout - `Evict` only marks a path that still carries media.
+        path.last_evict_reason = "feedback lost";
+        ++path.evictions;
         Evict(path, "feedback lost", now);
         path.phase = PathPhase::kFailed;
         path.retry_at = MsAfter(now, config_.failed_retry_ms);
@@ -903,7 +981,11 @@ void PathController::RunRateControl(Timestamp now) {
       const bool capped =
           group_cap_kbps_.count(GroupRoot(group_parent_,
                                           static_cast<int>(IndexOf(path)))) > 0;
-      if (want_more && !capped && path.capacity_kbps > 0 &&
+      // A quota bound path is not asked for spare capacity: the step is
+      // sized from the capacity estimate, so it would probe past the
+      // quota the lease set.
+      if (want_more && !capped && !QuotaBound(path) &&
+          path.capacity_kbps > 0 &&
           path.capacity_kbps < config_.path_rate_ceiling_kbps &&
           now >= path.next_probe_time && !congested && growth_probe_free &&
           path.queue_delay_ms <= kGrowthProbeQueueDelayMs) {
@@ -979,11 +1061,14 @@ void PathController::RunRateControl(Timestamp now) {
     }
     // Idle capacity is only found by asking: send a short probe above the
     // estimate and keep it if the path delivered it. Not while congested -
-    // the probe would land on the queue that is already overflowing.
+    // the probe would land on the queue that is already overflowing - and
+    // not while the quota binds, where the step would ask for capacity
+    // the lease does not pay for.
     const bool capped =
         group_cap_kbps_.count(GroupRoot(group_parent_,
                                         static_cast<int>(IndexOf(path)))) > 0;
-    if (want_more && !capped && now >= path.next_probe_time && !congested &&
+    if (want_more && !capped && !QuotaBound(path) &&
+        now >= path.next_probe_time && !congested &&
         growth_probe_free && path.queue_delay_ms <= kGrowthProbeQueueDelayMs) {
       StartCapacityProbe(path, now);
       BookGrowthProbeSlot(path, now);
@@ -1066,6 +1151,13 @@ void PathController::StartGroupProbe(Timestamp now) {
       // One member with a full queue is enough: the group's delivery over
       // the step would then include that queue draining, which reads as
       // room that is not there.
+      congested_groups.insert(root);
+      continue;
+    }
+    if (QuotaBound(*owned)) {
+      // One member whose quota binds is enough: the group step would push
+      // the shared link past what the lease pays for, and the group's
+      // own capacity estimate is capped by that quota anyway.
       congested_groups.insert(root);
       continue;
     }
@@ -1577,6 +1669,14 @@ void PathController::UpdateAggregate(Timestamp now) {
       std::clamp(measured_loss * config_.erasure_loss_margin + 0.01,
                  config_.erasure_loss_floor, config_.erasure_loss_cap);
 
+  // A session level total quota bounds the drain on top of the per path
+  // clamps. The per path rates may still sum above it: the aggregate media
+  // cap (`MediaRateCapKbps`) enforces the total on the wire and the queue
+  // pushback folds the rest back into the encoder target.
+  if (total_quota_kbps_ > 0 && drain_kbps_ > total_quota_kbps_) {
+    drain_kbps_ = total_quota_kbps_;
+  }
+
   // The overhead the media budget has to price: parity and
   // retransmissions are proportional to the media rate, control traffic is
   // a fixed allowance. Probe padding is left out - it is a short, hired
@@ -1588,10 +1688,17 @@ void PathController::UpdateAggregate(Timestamp now) {
 }
 
 int PathController::EffectiveRateKbps(const PathRuntime& path) const {
+  // The quota is a hard cap and enters here, at the single choke point
+  // that feeds the shaping rate, the aggregate drain and the encoder
+  // target: clamping in the scheduler alone would leave the encoder
+  // producing for a drain the paths no longer carry, and clamping the
+  // encoder target alone would leave the scheduler willing to overdrive.
+  // 0 = unlimited, so a session without a lease is untouched.
+  const int quota = path.quota_kbps;
   const int root = path.bottleneck_group;
   const auto cap = group_cap_kbps_.find(root);
   if (cap == group_cap_kbps_.end()) {
-    return path.capacity_kbps;
+    return quota > 0 ? std::min(path.capacity_kbps, quota) : path.capacity_kbps;
   }
   int64_t capacity_kbps = 0;
   for (const auto& owned : paths_) {
@@ -1600,7 +1707,7 @@ int PathController::EffectiveRateKbps(const PathRuntime& path) const {
     }
   }
   if (capacity_kbps <= 0) {
-    return path.capacity_kbps;
+    return quota > 0 ? std::min(path.capacity_kbps, quota) : path.capacity_kbps;
   }
   // The share of the group cap this path would get at its own estimate.
   // The share is not clamped by the estimate: the cap is what the probes
@@ -1610,9 +1717,10 @@ int PathController::EffectiveRateKbps(const PathRuntime& path) const {
   // encoder and the probes produce, spread by these credits.
   const int64_t share =
       static_cast<int64_t>(cap->second) * path.capacity_kbps / capacity_kbps;
-  return static_cast<int>(
+  const int rate = static_cast<int>(
       std::min<int64_t>(std::max<int64_t>(share, 0),
                         config_.path_rate_ceiling_kbps));
+  return quota > 0 ? std::min(rate, quota) : rate;
 }
 
 int PathController::EncoderTargetKbps() const {
@@ -1672,6 +1780,13 @@ std::vector<SchedulerPath> PathController::SchedulerPaths(
     Timestamp now) const {
   std::vector<SchedulerPath> result;
   for (const auto& owned : paths_) {
+    // A retired path is absent from the scheduler's paths, which makes it
+    // carry control traffic no more and frees its slot. It stays in the
+    // controller: `Snapshots` still reports it, for the usage report and
+    // the logs.
+    if (owned->retired) {
+      continue;
+    }
     SchedulerPath path;
     path.id = owned->id;
     path.rtt_ms = RttMs(*owned);
@@ -1697,6 +1812,7 @@ std::vector<SchedulerPath> PathController::SchedulerPaths(
         path.padding = true;
       }
     }
+    path.quota_bound = QuotaBound(*owned);
     result.push_back(path);
   }
   return result;
@@ -1721,8 +1837,12 @@ std::vector<PathSnapshot> PathController::Snapshots() const {
     snapshot.random_loss_floor = path.random_loss_floor;
     snapshot.bandwidth_kbps = path.capacity_kbps;
     snapshot.rate_kbps = path.probing ? path.probe_rate_kbps : path.rate_kbps;
+    snapshot.quota_kbps = path.quota_kbps;
+    snapshot.retired = path.retired;
     snapshot.acked_kbps = path.acked_kbps;
     snapshot.sent_kbps = path.sent_kbps;
+    snapshot.report_expected = path.report_expected;
+    snapshot.report_received = path.report_received;
     snapshot.feedback_alive = path.feedback_alive;
     snapshot.probing = path.probing;
     snapshot.active = path.active;

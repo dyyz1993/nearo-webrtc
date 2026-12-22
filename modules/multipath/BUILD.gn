@@ -13,12 +13,19 @@ rtc_library("multipath") {
   sources = [
     "erasure_coder.cc",
     "erasure_coder.h",
+    "lease_client.cc",
+    "lease_client.h",
+    "lease_server.h",
+    "lease_types.cc",
+    "lease_types.h",
     "multipath_network_controller.cc",
     "multipath_network_controller.h",
     "multipath_protocol.cc",
     "multipath_protocol.h",
     "path_controller.cc",
     "path_controller.h",
+    "path_pool.cc",
+    "path_pool.h",
     "path_reassembler.cc",
     "path_reassembler.h",
     "path_scheduler.cc",
@@ -34,6 +41,8 @@ rtc_library("multipath") {
     "quality_policy.h",
     "simulated_pipeline.cc",
     "simulated_pipeline.h",
+    "usage_tracker.cc",
+    "usage_tracker.h",
   ]
   deps = [
     "../../api:field_trials_view",
@@ -61,6 +70,18 @@ rtc_library("multipath") {
 }
 
 if (rtc_include_tests) {
+  # Test fakes of the control plane seams, shared by the unit tests and the
+  # simulated pipeline: a scripted `LeaseServer` with no sockets, so the
+  # lease client, the pool and the session can be driven without a network.
+  rtc_library("multipath_test_fakes") {
+    testonly = true
+    sources = [
+      "testing/fake_lease_server.cc",
+      "testing/fake_lease_server.h",
+    ]
+    deps = [ ":multipath" ]
+  }
+
   # Simulation-only helpers shared by the end-to-end harness, the unit tests
   # and the acceptance runs: a synthetic screen capture source with resolution
   # switching and synthetic 4K frames, and a packet level simulated network
@@ -119,6 +140,9 @@ if (rtc_include_tests) {
     sources = [ "multipath_unittest.cc" ]
     deps = [
       ":multipath",
+      ":multipath_test_fakes",
+      "../../rtc_base:task_queue_for_test",
+      "../../test:create_test_field_trials",
       "../../test:test_main",
       "../../test:test_support",
       "//testing/gtest",
