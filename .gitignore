@@ -76,3 +76,5 @@
 /.vscode
 !webrtc/*
 rust-project.json
+
+/report-site/__cursor/assets/

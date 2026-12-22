@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nearo 多路径报告</title>
+  <style>
+    :root { color-scheme: light; }
+    body { margin: 0; font: 16px/1.55 "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif; color: #1c2430; background: #f4f6f8; }
+    main { max-width: 1080px; margin: 0 auto; padding: 32px 20px 64px; }
+    h1 { font-size: 28px; margin: 0 0 8px; }
+    h2 { font-size: 20px; margin: 36px 0 12px; }
+    p, li { color: #334155; }
+    .note { background: #fff; border: 1px solid #dbe3ea; border-radius: 10px; padding: 14px 16px; }
+    .links { display: flex; flex-wrap: wrap; gap: 12px; margin: 16px 0 0; }
+    a.card { display: block; background: #fff; border: 1px solid #dbe3ea; border-radius: 10px; padding: 14px 16px; color: #0f3d68; text-decoration: none; min-width: 240px; }
+    a.card strong { display: block; margin-bottom: 4px; }
+    table { width: 100%; border-collapse: collapse; background: #fff; }
+    th, td { border: 1px solid #dbe3ea; padding: 8px 10px; text-align: left; }
+    th { background: #eef3f7; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    figure { margin: 0; background: #fff; border: 1px solid #dbe3ea; border-radius: 10px; padding: 12px; }
+    video { width: 100%; background: #000; border-radius: 6px; }
+    figcaption { margin-top: 8px; font-size: 14px; color: #475569; }
+    .muted { color: #64748b; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Nearo 多路径报告</h1>
+    <p>这一页汇总已经跑完的对比报告、1080p 对比视频，以及路径往返时延和显示帧率的实测范围。数字来自 seed 7 的仿真会话，不是新的验收门槛。</p>
+
+    <div class="links">
+      <a class="card" href="reports/multipath.html"><strong>主报告</strong>A / C / D 三组，20% 丢包、分辨率切换、共享上行、直连中断</a>
+      <a class="card" href="reports/fps60.html"><strong>60 帧与丢包阶梯</strong>0% 到 50% 丢包，以及候选路径上限拉到 500 ms 的一组</a>
+    </div>
+
+    <h2>对比视频</h2>
+    <p class="muted">下面是 group D 解码画面的 1080p 片段。页面内嵌的较小版本也在主报告里。</p>
+    <div class="grid">
+      <figure>
+        <video controls preload="metadata" src="/__cursor/assets/video/loss20-1080p.mp4"></video>
+        <figcaption>20% 均匀丢包。多路径显示约 29.7 fps，715 / 733 帧。</figcaption>
+      </figure>
+      <figure>
+        <video controls preload="metadata" src="/__cursor/assets/video/sweep-1080p.mp4"></video>
+        <figcaption>分辨率切换：1080p 到 1440p 到 4K 再回到 1080p。</figcaption>
+      </figure>
+      <figure>
+        <video controls preload="metadata" src="/__cursor/assets/video/shared_uplink-1080p.mp4"></video>
+        <figcaption>共享上行瓶颈。</figcaption>
+      </figure>
+      <figure>
+        <video controls preload="metadata" src="/__cursor/assets/video/direct_blackhole-1080p.mp4"></video>
+        <figcaption>直连路径中断后切到中继。</figcaption>
+      </figure>
+    </div>
+    <p class="muted">较小的 960×540 版本：
+      <a href="/__cursor/assets/video/loss20.mp4">loss20</a>、
+      <a href="/__cursor/assets/video/sweep.mp4">sweep</a>、
+      <a href="/__cursor/assets/video/shared_uplink.mp4">shared uplink</a>、
+      <a href="/__cursor/assets/video/direct_blackhole.mp4">direct blackhole</a>
+    </p>
+
+    <h2>200–300 ms 延时有没有单独测过</h2>
+    <div class="note">
+      <p>没有。现有测试里，候选中继的往返时延可以到 201 ms 或 500 ms，但选择器留下的活跃路径都明显低于 200 ms。没有任何一次运行的活跃路径落在 200–300 ms。</p>
+      <p>所以现在不能给出“路径延时 200–300 ms 时帧率是多少”。下面是已经测到的范围。</p>
+    </div>
+    <table>
+      <thead>
+        <tr><th>测试</th><th>候选路径 RTT</th><th>结束时活跃路径 RTT</th><th>显示结果</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>默认 30 fps，20% 丢包</td><td>40–201 ms</td><td>31–97 ms</td><td>715 / 733 帧，稳态约 29.9 fps</td></tr>
+        <tr><td>默认 60 fps，20% 丢包</td><td>40–201 ms</td><td>33–96 ms</td><td>1430 / 1465 帧，稳态 60.0 fps</td></tr>
+        <tr><td>候选上限 500 ms，30 fps，0% 丢包</td><td>42–500 ms</td><td>30–135 ms</td><td>稳态 30.0 fps</td></tr>
+        <tr><td>候选上限 500 ms，30 fps，20% 丢包</td><td>42–500 ms</td><td>30–124 ms</td><td>717 / 733 帧，稳态 30.0 fps</td></tr>
+        <tr><td>单路径对照组 A / C</td><td>固定 64 ms</td><td>64 ms</td><td>20% 丢包时显示帧明显低于多路径</td></tr>
+      </tbody>
+    </table>
+    <p class="muted">默认候选里最远一档是 130–219 ms，这一档没有被选进最终活跃集合。把上限拉到 500 ms 后，活跃路径最慢到 135 ms，30 fps 目标在 0–40% 丢包仍能维持约 30 fps 稳态。这只能说明“池子里有慢路径、但实际在用的仍是较快的一簇”，不能代替 200–300 ms 的专项测试。</p>
+  </main>
+</body>
+</html>
