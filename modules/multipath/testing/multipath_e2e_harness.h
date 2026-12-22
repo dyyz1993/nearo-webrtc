@@ -62,6 +62,10 @@ struct HarnessOptions {
   // Bandwidth the candidate relays are created with.
   int min_capacity_kbps = 2200;
   int max_capacity_kbps = 9800;
+  // When set, the relay candidate RTTs spread over the whole 40..N ms range
+  // (same three tier shape, the far tier scaled so at least one candidate
+  // sits at N) instead of the fixed 40-219 ms band.
+  std::optional<int> max_rtt_ms;
   // Write the displayed frames (960x540, I420) to this Y4M file.
   std::string display_dump_path;
   int display_dump_fps = 2;
@@ -180,6 +184,11 @@ struct HarnessReport {
   std::string codec;
   bool real_time = false;
   int64_t wall_clock_ms = 0;
+  // The run configuration, so a directory of reports can be grouped by it.
+  int fps = 0;
+  int duration_ms = 0;
+  double loss_ratio = 0;
+  int max_rtt_ms = 0;  // 0: the default candidate RTT tiering was used.
   int relay_candidates = 0;
   int candidate_rtt_min_ms = 0;
   int candidate_rtt_max_ms = 0;
@@ -286,6 +295,8 @@ bool BuildScenario(const std::string& name, HarnessOptions* options);
 //   --input_rate_hz=N       Control input events per second.
 //   --shared_kbps=N         Shared uplink bottleneck for the relays.
 //   --min_capacity_kbps=N / --max_capacity_kbps=N   Relay capacity band.
+//   --max_rtt_ms=N          Spread the relay candidate RTTs over 40..N ms
+//                           (default: the fixed 40-219 ms three tier band).
 //   --seed=N                Random seed of the candidate set and the wire.
 //   --dump[=FPS]            Write a y4m of the displayed frames.
 //   --event=MS:KIND[:PATH[:VALUE]]   Extra scripted change, where KIND is

@@ -1,0 +1,15 @@
+=== shared_uplink (VP9, simulated time, 20.4 s session, 5.0 s wall clock) ===
+connect: first path ready   470 ms, first frame  1061 ms (1.06 s) on 'relay-0'
+candidates: 1 relays, rtt 64-64 ms, capacity 7711-7711 kbps, usable rtt span 0 ms
+selection: up to 1 active (1 in the first second), rtt span 0 ms, loss median 0.000 of 0.000 candidates
+evictions: 0 (0 for loss alone)
+  1080p    1.1-  20.4 s:  18.8 fps (steady  18.9), hitches 102, freezes 2, max gap 324 ms, latency avg 0 p95 0 ms, peak 2447 kbps
+input: sent 1225, received 1223, expired 0, latency p50 33 p99 34 max 35 ms
+wire: 0 packets lost, 0 recovered by parity, 0 frames repaired, 4 incomplete, 311 stale dropped
+queue: 10 packets left (57 ms), reassembler: 413 released, 409 complete, hold max 60 ms
+decode: 364 decoded (2 key), 41 dropped by receiver, 1 freezes, jitter buffer 64 ms
+parity: 994 packets sent, 0 groups went out short
+frames: 613 captured, 413 encoded, 364 displayed (200 dropped by sender)
+decode: 364 decoded (2 key), 41 dropped by receiver, 1 freezes, jitter buffer 64 ms
+parity: 994 packets sent, 0 groups went out short
+checks: 4 of 4 passed

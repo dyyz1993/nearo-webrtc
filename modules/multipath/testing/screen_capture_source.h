@@ -15,7 +15,10 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "api/scoped_refptr.h"
 #include "api/task_queue/task_queue_base.h"
@@ -73,6 +76,17 @@ class ScreenCaptureSource : public VideoSourceInterface<VideoFrame> {
 
   // Any thread.
   std::optional<Timestamp> CaptureTimeOf(uint32_t rtp_timestamp) const;
+  // Learns the constant offset between the RTP timestamps the receiver
+  // reports (`wire_stamps`) and this source's own 90 kHz capture stamps,
+  // and stores it for `CaptureTimeOf`. The send pipeline adds a random
+  // start offset to the stream's RTP timestamps (RTPSender picks one per
+  // session), so the two stamp families are otherwise incomparable. The
+  // offset is found by trying each captured stamp as the anchor of the
+  // first wire stamp and keeping the only offset that lands every wire
+  // stamp exactly on a captured one; it gives up (returns false) while
+  // the stamps seen so far do not pin it down, so the caller can retry
+  // with more stamps. True once the offset is learned.
+  bool AlignWireTimestamps(std::span<const uint32_t> wire_stamps);
   uint64_t frames_captured() const;
 
  private:
@@ -99,6 +113,12 @@ class ScreenCaptureSource : public VideoSourceInterface<VideoFrame> {
   uint64_t frames_captured_ RTC_GUARDED_BY(&lock_) = 0;
   std::map<uint32_t, Timestamp> capture_times_ RTC_GUARDED_BY(&lock_);
   std::deque<uint32_t> capture_order_ RTC_GUARDED_BY(&lock_);
+  // The nearest captured stamp to `local` within the tolerance, or
+  // nullopt; called with `lock_` held.
+  std::optional<std::pair<uint32_t, Timestamp>> NearestCaptureStamp(
+      uint32_t local) const RTC_EXCLUSIVE_LOCKS_REQUIRED(&lock_);
+  // The wire-to-capture stamp offset once `AlignWireTimestamps` found it.
+  std::optional<uint32_t> wire_offset_ RTC_GUARDED_BY(&lock_);
 };
 
 }  // namespace testing

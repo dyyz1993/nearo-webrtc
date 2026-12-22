@@ -1,0 +1,20 @@
+=== sweep (VP9, simulated time, 24.4 s session, 6.8 s wall clock) ===
+connect: first path ready   320 ms, first frame   602 ms (0.60 s) on 'direct'
+candidates: 1 relays, rtt 64-64 ms, capacity 7711-7711 kbps, usable rtt span 0 ms
+selection: up to 1 active (1 in the first second), rtt span 0 ms, loss median 0.000 of 0.000 candidates
+evictions: 0 (0 for loss alone)
+  1080p    0.6-  24.4 s:  25.3 fps (steady  25.4), hitches 97, freezes 4, max gap 199 ms, latency avg 0 p95 0 ms, peak 3213 kbps
+  switch sweep-up-1440p     expect 1440p: never shown
+  switch sweep-up-4k        expect 4k   : never shown
+  switch sweep-down-1080p   expect 1080p: shown at 18037 ms (37 ms ok)
+input: sent 1465, received 1464, expired 0, latency p50 18 p99 32 max 33 ms
+wire: 0 packets lost, 0 recovered by parity, 0 frames repaired, 4 incomplete, 7 stale dropped
+queue: 0 packets left (0 ms), reassembler: 609 released, 605 complete, hold max 60 ms
+decode: 603 decoded (2 key), 0 dropped by receiver, 0 freezes, jitter buffer 70 ms
+parity: 1487 packets sent, 0 groups went out short
+frames: 733 captured, 605 encoded, 603 displayed (127 dropped by sender)
+decode: 603 decoded (2 key), 0 dropped by receiver, 0 freezes, jitter buffer 70 ms
+parity: 1487 packets sent, 0 groups went out short
+checks: 5 of 7 passed
+  FAIL switch:sweep-up-1440p: expected 1440p after sweep-up-1440p at 6000 ms, never shown
+  FAIL switch:sweep-up-4k: expected 4k after sweep-up-4k at 12000 ms, never shown

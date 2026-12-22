@@ -1,0 +1,16 @@
+=== loss20 (VP9, simulated time, 24.4 s session, 24.4 s wall clock) ===
+connect: first path ready   295 ms, first frame   486 ms (0.49 s) on 'direct'
+candidates: 20 relays, rtt 40-201 ms, capacity 3147-9634 kbps, usable rtt span 164 ms
+selection: up to 10 active (8 in the first second), rtt span 24 ms, loss median 0.000 of 0.000 candidates
+evictions: 0 (0 for loss alone)
+  1080p    0.5-   1.3 s:  32.8 fps (steady  27.3), hitches 0, freezes 0, max gap 36 ms, latency avg 61 p95 63 ms, peak 7495 kbps
+  1440p    1.3-  24.4 s:  30.0 fps (steady  30.0), hitches 0, freezes 0, max gap 38 ms, latency avg 77 p95 82 ms, peak 9129 kbps
+input: sent 1465, received 1464, expired 0, latency p50 15 p99 15 max 22 ms
+wire: 124 packets lost, 92 recovered by parity, 83 frames repaired, 1 incomplete, 1 stale dropped
+queue: 3 packets left (1 ms), reassembler: 722 released, 721 complete, hold max 60 ms
+decode: 720 decoded (3 key), 0 dropped by receiver, 0 freezes, jitter buffer 46 ms
+parity: 2926 packets sent, 0 groups went out short
+frames: 733 captured, 723 encoded, 720 displayed (10 dropped by sender)
+decode: 720 decoded (3 key), 0 dropped by receiver, 0 freezes, jitter buffer 46 ms
+parity: 2926 packets sent, 0 groups went out short
+checks: 4 of 4 passed

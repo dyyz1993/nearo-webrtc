@@ -1,0 +1,51 @@
+=== sweep (VP9, simulated time, 24.4 s session, 35.0 s wall clock) ===
+connect: first path ready   295 ms, first frame   542 ms (0.54 s) on 'direct'
+candidates: 20 relays, rtt 40-201 ms, capacity 3147-9634 kbps, usable rtt span 164 ms
+selection: up to 10 active (8 in the first second), rtt span 80 ms, loss median 0.000 of 0.000 candidates
+evictions: 2 (0 for loss alone) [sustained overload below 2 Mbps]
+  1080p    0.5-   1.3 s:  59.0 fps (steady  57.4), hitches 0, freezes 0, max gap 18 ms, latency avg 114 p95 124 ms, peak 8249 kbps
+  1440p    1.3-   1.9 s:  20.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 12169 kbps
+  1080p    1.9-   4.8 s:  55.4 fps (steady  54.9), hitches 1, freezes 0, max gap 86 ms, latency avg 296 p95 662 ms, peak 14842 kbps
+  1440p    4.8-   5.3 s:  30.9 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 12139 kbps
+  1080p    5.3-   6.8 s:  69.6 fps (steady  61.8), hitches 0, freezes 0, max gap 33 ms, latency avg 153 p95 189 ms, peak 13243 kbps
+  1440p    6.8-   7.9 s:  58.3 fps (steady  55.6), hitches 0, freezes 1, max gap 119 ms, latency avg 138 p95 207 ms, peak 18226 kbps
+  1080p    7.9-   8.5 s:  54.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 17799 kbps
+  1440p    8.5-   9.1 s:  28.7 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 17323 kbps
+  1080p    9.1-   9.8 s:  83.0 fps (steady  58.3), hitches 0, freezes 0, max gap 17 ms, latency avg 136 p95 138 ms, peak 17001 kbps
+  1440p    9.8-  10.1 s:  49.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 15128 kbps
+  1080p   10.1-  10.4 s:  65.5 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 15727 kbps
+  1440p   10.4-  10.7 s:  38.0 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 15940 kbps
+  1080p   10.7-  11.5 s:  68.2 fps (steady  60.3), hitches 0, freezes 0, max gap 17 ms, latency avg 131 p95 133 ms, peak 17075 kbps
+  1440p   11.5-  12.1 s:  60.5 fps (steady  48.4), hitches 0, freezes 0, max gap 17 ms, latency avg 124 p95 125 ms, peak 14074 kbps
+  1080p   12.1-  12.4 s:  60.5 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 17506 kbps
+  1440p   12.4-  12.6 s:  56.0 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 19376 kbps
+     4k   12.6-  13.1 s:  62.5 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 23430 kbps
+  1440p   13.1-  13.6 s:  58.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 23621 kbps
+     4k   13.6-  14.0 s:  63.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 24055 kbps
+  1440p   14.0-  14.3 s:  60.6 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 23134 kbps
+     4k   14.3-  14.9 s:  57.4 fps (steady  40.0), hitches 0, freezes 0, max gap 17 ms, latency avg 113 p95 113 ms, peak 23566 kbps
+  1440p   14.9-  15.2 s:  57.7 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 22941 kbps
+     4k   15.2-  15.9 s:  60.2 fps (steady  52.4), hitches 0, freezes 0, max gap 17 ms, latency avg 121 p95 121 ms, peak 26364 kbps
+  1440p   15.9-  16.3 s:  60.6 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 25686 kbps
+     4k   16.3-  17.0 s:  62.6 fps (steady  58.5), hitches 0, freezes 0, max gap 18 ms, latency avg 115 p95 116 ms, peak 24772 kbps
+  1440p   17.0-  17.3 s:  57.5 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 24365 kbps
+     4k   17.3-  17.8 s:  63.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 25100 kbps
+  1440p   17.8-  18.2 s:  46.0 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 22408 kbps
+     4k   18.2-  18.9 s:   4.3 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 22994 kbps
+  1080p   18.9-  20.5 s:   4.6 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 14424 kbps
+  1440p   20.5-  20.8 s:  36.9 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 11768 kbps
+  1080p   20.8-  23.4 s:  62.1 fps (steady  65.0), hitches 1, freezes 0, max gap 63 ms, latency avg 119 p95 251 ms, peak 13009 kbps
+  1440p   23.4-  23.8 s:  40.5 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 12104 kbps
+  1080p   23.8-  24.2 s:  19.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 11683 kbps
+  switch sweep-up-1440p     expect 1440p: shown at 6750 ms (750 ms ok)
+  switch sweep-up-4k        expect 4k   : shown at 12623 ms (623 ms ok)
+  switch sweep-down-1080p   expect 1080p: shown at 18945 ms (945 ms ok)
+input: sent 1465, received 1464, expired 0, latency p50 15 p99 21 max 22 ms
+wire: 165 packets lost, 183 recovered by parity, 125 frames repaired, 184 incomplete, 1007 stale dropped
+queue: 70 packets left (53 ms), reassembler: 1313 released, 1129 complete, hold max 211 ms
+decode: 1219 decoded (35 key), 85 dropped by receiver, 8 freezes, jitter buffer 68 ms
+parity: 4998 packets sent, 0 groups went out short
+frames: 1465 captured, 1365 encoded, 1219 displayed (100 dropped by sender)
+decode: 1219 decoded (35 key), 85 dropped by receiver, 8 freezes, jitter buffer 68 ms
+parity: 4998 packets sent, 0 groups went out short
+checks: 7 of 7 passed
