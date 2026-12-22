@@ -28,11 +28,12 @@
 <body>
   <main>
     <h1>Nearo 多路径报告</h1>
-    <p>这一页汇总已经跑完的对比报告、1080p 对比视频，以及路径往返时延和显示帧率的实测范围。数字来自 seed 7 的仿真会话，不是新的验收门槛。</p>
+    <p>先看数据分析。那里按时间画出网络、各策略的接收帧率和画质、纠错参数，以及总带宽。视频只是多路径接收端看到的画面，用来对照曲线。</p>
 
     <div class="links">
-      <a class="card" href="reports/multipath.html"><strong>主报告</strong>A / C / D 三组，20% 丢包、分辨率切换、共享上行、直连中断</a>
-      <a class="card" href="reports/fps60.html"><strong>60 帧与丢包阶梯</strong>0% 到 50% 丢包，以及候选路径上限拉到 500 ms 的一组</a>
+      <a class="card" href="analysis.html"><strong>数据分析</strong>网络、帧率、画质、纠错和带宽，按时间看走势</a>
+      <a class="card" href="reports/multipath.html"><strong>主报告</strong>A / C / D 三组原始图表</a>
+      <a class="card" href="reports/fps60.html"><strong>60 帧与丢包阶梯</strong>0% 到 50% 丢包的原始图表</a>
     </div>
 
     <h2>对比视频</h2>
@@ -40,7 +41,7 @@
     <div class="grid">
       <figure>
         <video controls preload="metadata" src="/__cursor/assets/video/loss20-1080p.mp4"></video>
-        <figcaption>20% 均匀丢包。多路径显示约 29.7 fps，715 / 733 帧。</figcaption>
+        <figcaption>20% 均匀丢包。多路径接收帧率约 29.7，显示 715 帧，编码 723 帧。</figcaption>
       </figure>
       <figure>
         <video controls preload="metadata" src="/__cursor/assets/video/sweep-1080p.mp4"></video>
