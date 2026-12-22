@@ -31,7 +31,7 @@
     <p><a href="index.html">返回报告首页</a></p>
     <h1>数据分析</h1>
     <p>下面按时间看网络、帧率、画质、纠错和带宽。先选一个场景。数字来自已经跑完的仿真，seed 7。</p>
-    <div class="tabs"><button type="button" data-target="loss20">20% 均匀丢包</button><button type="button" data-target="sweep">分辨率切换</button><button type="button" data-target="shared_uplink">共享上行</button><button type="button" data-target="direct_blackhole">直连中断</button><button type="button" data-target="fps">60 帧丢包阶梯</button></div>
+    <div class="tabs"><button type="button" data-target="loss20">20% 均匀丢包</button><button type="button" data-target="sweep">分辨率切换</button><button type="button" data-target="shared_uplink">共享上行</button><button type="button" data-target="direct_blackhole">直连中断</button><button type="button" data-target="fps">60 帧丢包阶梯</button><button type="button" data-target="rtt300">200–300 ms 延时</button></div>
     
 <section class="scenario" id="loss20" hidden>
   <h2>20% 均匀丢包</h2>
@@ -231,6 +231,29 @@
   </table>
 </section>
 
+<section class="scenario" id="rtt300" hidden>
+  <h2>200–300 ms 延时专项测试</h2>
+  <p>这一组回答的问题是：当实际在用的路径往返时延都在 200–300 ms 时，30 fps 和 60 fps 各能显示多少帧。做法是给测试工具加开关 <code>--relay_rtt_ms=200:300</code>，把 20 条中继候选的往返时延全部改到闭区间 [200, 300] ms 内（seed 7 实测 200–300 ms，seed 42 实测 202–296 ms），再跑关闭直连和保留直连的对照。会话 24 秒，VP9，仿真时间，丢包覆盖 0%、20%、40%，seed 7 和 seed 42 各跑一遍。丢包 0% 的组跑 4 项检查，其余组跑 5 项。</p>
+  <p class="muted">这是测量，不是新的通过门槛：显示比例只记录，画质策略、纠错参数、选择器和验收门槛都没有改。显示比例 = 显示帧数 ÷ 编码帧数。</p>
+
+  <h3>主表：关闭直连</h3>
+  <p>直连路径被明确关闭，会话结束时活跃路径全部是中继，实测往返时延都在 200–300 ms 带内（这 12 组最小 203 ms，最大 287 ms）。</p>
+  <table><thead><tr><th>seed</th><th>设定丢包</th><th>直连路径</th><th>活跃路径 RTT（30 fps 运行）</th><th>活跃路径 RTT（60 fps 运行）</th><th>显示比例 30 fps</th><th>显示比例 60 fps</th><th>检查通过（30 · 60 fps）</th></tr></thead><tbody><tr><td>7</td><td>0%</td><td>关闭</td><td>255–286（中位 270）</td><td>254–287（中位 270）</td><td>98.0%<br><span class="muted">679/693（29.8 fps）</span></td><td>98.5%<br><span class="muted">911/925（39.9 fps）</span></td><td>4/4 · 4/4</td></tr><tr><td>7</td><td>20%★</td><td>关闭</td><td>254–287（中位 270）</td><td>255–287（中位 271）</td><td>97.7%<br><span class="muted">674/690（29.7 fps）</span></td><td>98.0%<br><span class="muted">799/815（35.3 fps）</span></td><td>5/5 · 5/5</td></tr><tr><td>7</td><td>40%</td><td>关闭</td><td>255–286（中位 270）</td><td>244–279（中位 266）</td><td>79.2%<br><span class="muted">541/683（24.0 fps）</span></td><td>30.3%<br><span class="muted">400/1319（17.7 fps）</span></td><td>4/5 · 4/5</td></tr><tr><td>42</td><td>0%</td><td>关闭</td><td>204–235（中位 227）</td><td>203–235（中位 226）</td><td>98.1%<br><span class="muted">679/692（29.8 fps）</span></td><td>98.6%<br><span class="muted">911/924（40.0 fps）</span></td><td>4/4 · 4/4</td></tr><tr><td>42</td><td>20%</td><td>关闭</td><td>208–241（中位 230）</td><td>204–235（中位 227）</td><td>97.8%<br><span class="muted">675/690（29.6 fps）</span></td><td>98.2%<br><span class="muted">757/771（33.4 fps）</span></td><td>5/5 · 5/5</td></tr><tr><td>42</td><td>40%</td><td>关闭</td><td>204–235（中位 226）</td><td>204–235（中位 227）</td><td>80.9%<br><span class="muted">556/687（24.6 fps）</span></td><td>19.4%<br><span class="muted">256/1321（11.4 fps）</span></td><td>5/5 · 4/5</td></tr></tbody></table>
+  <p class="muted">★ 行的 30 fps 那一组由协调方用同一开关复跑过，结果一致（见下）；主表其余各行和对照表都来自 T2 交付的单次运行输出。结束画质：0% 和 20% 丢包各组停在 1440p（60 fps、0% 丢包落在 1440p @ 40 fps 档）；40% 丢包各组落到 720p。</p>
+
+  <h3>对照：保留直连</h3>
+  <p>直连候选本身只有 28 ms（seed 7）/ 32 ms（seed 42），低于 200 ms，而且会话结束时处于活跃状态，所以这些组的活跃路径 RTT 最小值只有 29–36 ms。其余活跃中继路径仍在带内（seed 7 实测 201–255 ms，seed 42 实测 203–234 ms）。保留直连是为了看低时延直连会不会把结果带偏。</p>
+  <table><thead><tr><th>seed</th><th>设定丢包</th><th>直连路径</th><th>活跃路径 RTT（30 fps 运行）</th><th>活跃路径 RTT（60 fps 运行）</th><th>显示比例 30 fps</th><th>显示比例 60 fps</th><th>检查通过（30 · 60 fps）</th></tr></thead><tbody><tr><td>7</td><td>0%</td><td>保留（直连候选 28 ms）</td><td>29–254（中位 214）</td><td>29–255（中位 214）</td><td>99.2%<br><span class="muted">704/710（29.5 fps）</span></td><td>99.0%<br><span class="muted">937/946（39.3 fps）</span></td><td>4/4 · 4/4</td></tr><tr><td>7</td><td>20%</td><td>保留（直连候选 28 ms）</td><td>30–255（中位 214）</td><td>29–255（中位 214）</td><td>99.0%<br><span class="muted">700/707（29.5 fps）</span></td><td>98.6%<br><span class="muted">937/950（40.2 fps）</span></td><td>5/5 · 5/5</td></tr><tr><td>7</td><td>40%</td><td>保留（直连候选 28 ms）</td><td>29–255（中位 214）</td><td>29–255（中位 214）</td><td>89.6%<br><span class="muted">631/704（27.3 fps）</span></td><td>66.5%<br><span class="muted">908/1366（40.2 fps）</span></td><td>5/5 · 4/5</td></tr><tr><td>42</td><td>0%</td><td>保留（直连候选 32 ms）</td><td>34–233（中位 221）</td><td>34–234（中位 222）</td><td>99.2%<br><span class="muted">704/710（29.5 fps）</span></td><td>99.2%<br><span class="muted">937/945（39.3 fps）</span></td><td>4/4 · 4/4</td></tr><tr><td>42</td><td>20%</td><td>保留（直连候选 32 ms）</td><td>33–233（中位 222）</td><td>34–233（中位 222）</td><td>98.7%<br><span class="muted">695/704（29.4 fps）</span></td><td>99.1%<br><span class="muted">757/764（31.6 fps）</span></td><td>5/5 · 5/5</td></tr><tr><td>42</td><td>40%</td><td>保留（直连候选 32 ms）</td><td>36–234（中位 222）</td><td>34–234（中位 222）</td><td>43.2%<br><span class="muted">301/697（13.3 fps）</span></td><td>42.4%<br><span class="muted">573/1350（24.4 fps）</span></td><td>4/5 · 4/5</td></tr></tbody></table>
+
+  <h3>协调方复跑（seed 7，30 fps，20% 丢包，关闭直连）</h3>
+  <p>协调方用同一开关复跑了这一组，与主表 ★ 行一致：20 条中继候选 RTT 200–300 ms；会话结束时活跃路径 RTT 254–287 ms（中位 270，span 33 ms）；采集 712 帧、编码 690 帧、显示 674 帧（发送端丢弃 22 帧），显示比例 97.7%；结束画质 1440p @ 30 fps；checks: 5 of 5 passed。</p>
+
+  <h3>怎么读这组数字</h3>
+  <p>0% 和 20% 丢包：30 fps 测到 29.6–29.8 显示 fps（显示比例 97.7–98.1%），两个种子一致；60 fps 在 0% 丢包测到 39.9–40.0 显示 fps（98.5–98.6%，画质档落在 1440p @ 40），在 20% 丢包测到 33.4–35.3 显示 fps（98.0–98.2%，画质档落到 1440p @ 30）。</p>
+  <p>40% 丢包是失败区：30 fps 掉到 24.0–24.6 显示 fps（79.2% / 80.9%，seed 7 一组低于现有 80% 显示线，display_follows_encode 检查失败）；60 fps 掉到 11.4–17.7 显示 fps（19.4–30.3%），两个种子的检查都没有过。保留直连的 40% 组里有三组同样低于 80% 线（66.5%、43.2%、42.4%），但 seed 7 的 30 fps 组是 89.6%——开/关直连哪个更好在种子间不一致，这是单种子单次的测量，不据此下结论。</p>
+  <p class="muted">数字来源：T2 专项测试每次运行的 harness 原始输出（loss20.json / loss20.txt 摘要）逐格抄录，不做估算；★ 行另有协调方复跑记录。本组没有画时间曲线，因为专项测试的原始 JSON 不在报告站点的数据目录里。</p>
+</section>
+
   </main>
   <script>
     const buttons = document.querySelectorAll("button[data-target]");
@@ -240,7 +263,9 @@
       buttons.forEach((button) => { button.classList.toggle("on", button.dataset.target === id); });
     }
     buttons.forEach((button) => button.addEventListener("click", () => show(button.dataset.target)));
-    show("loss20");
+    const hash = window.location.hash.replace("#", "");
+    const fromHash = Array.prototype.some.call(sections, (section) => section.id === hash);
+    show(fromHash ? hash : "loss20");
   </script>
 </body>
 </html>

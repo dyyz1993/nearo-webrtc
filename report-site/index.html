@@ -34,6 +34,7 @@
       <a class="card" href="analysis.html"><strong>数据分析</strong>网络、帧率、画质、纠错和带宽，按时间看走势</a>
       <a class="card" href="reports/multipath.html"><strong>主报告</strong>A / C / D 三组原始图表</a>
       <a class="card" href="reports/fps60.html"><strong>60 帧与丢包阶梯</strong>0% 到 50% 丢包的原始图表</a>
+      <a class="card" href="analysis.html#rtt300"><strong>200–300 ms 延时专项</strong>候选和活跃路径都在 200–300 ms 时的 30/60 帧显示结果</a>
     </div>
 
     <h2>对比视频</h2>
@@ -63,11 +64,27 @@
       <a href="/__cursor/assets/video/direct_blackhole.mp4">direct blackhole</a>
     </p>
 
-    <h2>200–300 ms 延时有没有单独测过</h2>
+    <h2>200–300 ms 延时专项测试</h2>
     <div class="note">
-      <p>没有。现有测试里，候选中继的往返时延可以到 201 ms 或 500 ms，但选择器留下的活跃路径都明显低于 200 ms。没有任何一次运行的活跃路径落在 200–300 ms。</p>
-      <p>所以现在不能给出“路径延时 200–300 ms 时帧率是多少”。下面是已经测到的范围。</p>
+      <p>现在测过了。专项测试用开关 <code>--relay_rtt_ms=200:300</code> 把 20 条中继候选的往返时延全部压进闭区间 [200, 300] ms（seed 7 实测候选 200–300 ms，seed 42 实测 202–296 ms），会话 24 秒，VP9，丢包 0%、20%、40% 各跑，seed 7 和 seed 42 各一遍，并另跑保留直连的对照组。<a href="analysis.html#rtt300">数据分析页里有全部 24 组结果。</a></p>
+      <p>下面的主表关闭了直连路径，会话结束时活跃路径全部是中继，实测 RTT 都在 200–300 ms 带内。显示比例 = 显示帧数 ÷ 编码帧数。</p>
     </div>
+    <table>
+      <thead>
+        <tr><th>seed</th><th>设定丢包</th><th>直连路径</th><th>活跃路径 RTT（30 fps）</th><th>活跃路径 RTT（60 fps）</th><th>显示比例 30 fps</th><th>显示比例 60 fps</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>7</td><td>0%</td><td>关闭</td><td>255–286 ms（中位 270）</td><td>254–287 ms（中位 270）</td><td>98.0%（679/693，29.8 fps）</td><td>98.5%（911/925，39.9 fps）</td></tr>
+        <tr><td>7</td><td>20%</td><td>关闭</td><td>254–287 ms（中位 270）</td><td>255–287 ms（中位 271）</td><td>97.7%（674/690，29.7 fps）★</td><td>98.0%（799/815，35.3 fps）</td></tr>
+        <tr><td>7</td><td>40%</td><td>关闭</td><td>255–286 ms（中位 270）</td><td>244–279 ms（中位 266）</td><td>79.2%（541/683，24.0 fps）</td><td>30.3%（400/1319，17.7 fps）</td></tr>
+        <tr><td>42</td><td>0%</td><td>关闭</td><td>204–235 ms（中位 227）</td><td>203–235 ms（中位 226）</td><td>98.1%（679/692，29.8 fps）</td><td>98.6%（911/924，40.0 fps）</td></tr>
+        <tr><td>42</td><td>20%</td><td>关闭</td><td>208–241 ms（中位 230）</td><td>204–235 ms（中位 227）</td><td>97.8%（675/690，29.6 fps）</td><td>98.2%（757/771，33.4 fps）</td></tr>
+        <tr><td>42</td><td>40%</td><td>关闭</td><td>204–235 ms（中位 226）</td><td>204–235 ms（中位 227）</td><td>80.9%（556/687，24.6 fps）</td><td>19.4%（256/1321，11.4 fps）</td></tr>
+      </tbody>
+    </table>
+    <p class="muted">★ 那一组（seed 7、30 fps、20% 丢包、关闭直连）由协调方用同一开关复跑过：候选 RTT 200–300 ms，活跃路径 RTT 254–287 ms（中位 270），采集 712 帧、编码 690 帧、显示 674 帧，显示比例 97.7%，结束画质 1440p @ 30 fps，checks: 5 of 5 passed。0% 和 20% 丢包下 30 fps 测到 29.6–29.8 显示 fps，两个种子一致。40% 丢包是失败区：30 fps 掉到 79.2% / 80.9%（seed 7 一组低于现有 80% 显示线，检查 4/5），60 fps 掉到 19.4–30.3%。保留直连的对照组（直连候选只有 28 ms / 32 ms，低于 200 ms）、各项检查的通过情况都在<a href="analysis.html#rtt300">数据分析页</a>里。</p>
+
+    <h3>此前的测量（活跃路径都在 200 ms 以下）</h3>
     <table>
       <thead>
         <tr><th>测试</th><th>候选路径 RTT</th><th>结束时活跃路径 RTT</th><th>显示结果</th></tr>
