@@ -598,7 +598,15 @@ void Harness::BuildOnQueue() {
     candidate.id = RelayId(i);
     candidate.capacity_kbps =
         options_.min_capacity_kbps + static_cast<int>(rng() % capacity_span);
-    if (options_.max_rtt_ms.has_value()) {
+    if (options_.relay_rtt_band_ms.has_value()) {
+      // A uniform draw over the closed [min, max] interval: every relay
+      // sits inside the band, endpoints included as draws, no tiering.
+      const int min_rtt = options_.relay_rtt_band_ms->first;
+      const int span =
+          options_.relay_rtt_band_ms->second - min_rtt + 1;
+      candidate.rtt_ms =
+          min_rtt + static_cast<int>(rng() % static_cast<uint32_t>(span));
+    } else if (options_.max_rtt_ms.has_value()) {
       // The same three tier shape (close, middle, far) spread over the
       // whole 40..max_rtt_ms range: a quarter of the range near 40 ms, a
       // middle band, and a far tier reaching the ceiling, with the last
@@ -633,6 +641,7 @@ void Harness::BuildOnQueue() {
     direct.is_direct = true;
     direct.capacity_kbps = 3000 + static_cast<int>(rng() % 2000);
     direct.rtt_ms = 28 + static_cast<int>(rng() % 10);
+    report_.direct_candidate_rtt_ms = direct.rtt_ms;
     candidates.push_back(direct);
   }
 
@@ -1184,19 +1193,13 @@ HarnessReport Harness::Finalize() {
   {
     std::vector<double> candidate_loss;
     std::vector<double> active_loss;
+    std::vector<double> active_rtt;
     std::vector<int> usable_relay_rtt;
-    bool have_active_rtt = false;
-    int active_rtt_min = 0;
-    int active_rtt_max = 0;
     for (const PathSnapshot& path : controlled.paths) {
       candidate_loss.push_back(path.loss_ratio);
       if (path.active) {
         active_loss.push_back(path.loss_ratio);
-        if (!have_active_rtt || path.rtt_ms < active_rtt_min) {
-          active_rtt_min = path.rtt_ms;
-        }
-        active_rtt_max = std::max(active_rtt_max, path.rtt_ms);
-        have_active_rtt = true;
+        active_rtt.push_back(static_cast<double>(path.rtt_ms));
       }
       if (!path.is_direct && (path.phase == PathPhase::kActive ||
                               path.phase == PathPhase::kReady)) {
@@ -1205,8 +1208,14 @@ HarnessReport Harness::Finalize() {
     }
     report_.selection_loss_median = MedianOf(active_loss);
     report_.candidates_loss_median = MedianOf(candidate_loss);
-    if (have_active_rtt) {
-      report_.selection_rtt_span_ms = active_rtt_max - active_rtt_min;
+    if (!active_rtt.empty()) {
+      report_.active_rtt_min_ms =
+          *std::min_element(active_rtt.begin(), active_rtt.end());
+      report_.active_rtt_max_ms =
+          *std::max_element(active_rtt.begin(), active_rtt.end());
+      report_.active_rtt_median_ms = MedianOf(active_rtt);
+      report_.selection_rtt_span_ms =
+          report_.active_rtt_max_ms - report_.active_rtt_min_ms;
     }
     if (usable_relay_rtt.size() >= 2) {
       report_.candidates_rtt_span_ms =
@@ -1540,17 +1549,24 @@ std::string HarnessReport::SummaryText() const {
   out << line;
   std::snprintf(line, sizeof(line),
                 "candidates: %d relays, rtt %d-%d ms, capacity %d-%d kbps, "
-                "usable rtt span %d ms\n",
+                "usable rtt span %d ms",
                 relay_candidates, candidate_rtt_min_ms, candidate_rtt_max_ms,
                 candidate_capacity_min_kbps, candidate_capacity_max_kbps,
                 candidates_rtt_span_ms);
   out << line;
+  if (direct_candidate_rtt_ms >= 0) {
+    std::snprintf(line, sizeof(line), ", direct rtt %d ms",
+                  direct_candidate_rtt_ms);
+    out << line;
+  }
+  out << "\n";
   std::snprintf(line, sizeof(line),
-                "selection: up to %d active (%d in the first second), rtt "
-                "span %.0f ms, loss median %.3f of %.3f candidates\n",
-                max_active_paths, active_paths_at_connect,
-                selection_rtt_span_ms, selection_loss_median,
-                candidates_loss_median);
+                "selection: up to %d active (%d in the first second), "
+                "active rtt %.0f-%.0f ms (median %.0f, span %.0f ms), "
+                "loss median %.3f of %.3f candidates\n",
+                max_active_paths, active_paths_at_connect, active_rtt_min_ms,
+                active_rtt_max_ms, active_rtt_median_ms, selection_rtt_span_ms,
+                selection_loss_median, candidates_loss_median);
   out << line;
   std::snprintf(line, sizeof(line),
                 "evictions: %d (%d for loss alone)", evictions,
@@ -1685,6 +1701,7 @@ std::string HarnessReport::ToJson() const {
                   candidate_capacity_min_kbps);
   AppendJsonField(&json, "candidate_capacity_max_kbps",
                   candidate_capacity_max_kbps);
+  AppendJsonField(&json, "direct_candidate_rtt_ms", direct_candidate_rtt_ms);
   AppendJsonField(&json, "candidates_rtt_span_ms", candidates_rtt_span_ms);
   AppendJsonField(&json, "connect_at_ms", connect_at_ms);
   AppendJsonField(&json, "first_path_ready_ms", first_path_ready_ms);
@@ -1694,6 +1711,9 @@ std::string HarnessReport::ToJson() const {
   AppendJsonField(&json, "active_paths_at_connect", active_paths_at_connect);
   AppendJsonField(&json, "max_active_paths", max_active_paths);
   AppendJsonField(&json, "selection_rtt_span_ms", selection_rtt_span_ms);
+  AppendJsonField(&json, "active_rtt_min_ms", active_rtt_min_ms);
+  AppendJsonField(&json, "active_rtt_median_ms", active_rtt_median_ms);
+  AppendJsonField(&json, "active_rtt_max_ms", active_rtt_max_ms);
   AppendJsonField(&json, "selection_loss_median", selection_loss_median);
   AppendJsonField(&json, "candidates_loss_median", candidates_loss_median);
   AppendJsonField(&json, "evictions", evictions);
@@ -2177,6 +2197,7 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     std::optional<int> min_capacity_kbps;
     std::optional<int> max_capacity_kbps;
     std::optional<int> max_rtt_ms;
+    std::optional<std::pair<int, int>> relay_rtt_band_ms;
     std::optional<uint32_t> seed;
     bool dump = false;
     int dump_fps = 2;
@@ -2297,6 +2318,23 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
         return 2;
       }
       flags.max_rtt_ms = static_cast<int>(number);
+    } else if (ConsumeValue(args, i, "--relay_rtt_ms", &value)) {
+      // MIN:MAX, both inclusive: every relay candidate RTT is drawn from
+      // this closed interval.
+      const size_t colon = value.find(':');
+      int64_t min_rtt = 0;
+      int64_t max_rtt = 0;
+      if (colon == std::string::npos ||
+          !ParseInt(value.substr(0, colon), &min_rtt) ||
+          !ParseInt(value.substr(colon + 1), &max_rtt) || min_rtt < 2 ||
+          min_rtt > max_rtt || max_rtt > 5000) {
+        std::fprintf(stderr,
+                     "--relay_rtt_ms must be MIN:MAX with 2 <= MIN <= MAX "
+                     "<= 5000\n");
+        return 2;
+      }
+      flags.relay_rtt_band_ms = {static_cast<int>(min_rtt),
+                                 static_cast<int>(max_rtt)};
     } else if (ConsumeValue(args, i, "--seed", &value)) {
       int64_t number = 0;
       if (!ParseInt(value, &number) || number < 0) {
@@ -2412,6 +2450,14 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     }
     if (flags.max_rtt_ms.has_value()) {
       options.max_rtt_ms = *flags.max_rtt_ms;
+    }
+    if (flags.relay_rtt_band_ms.has_value()) {
+      if (flags.max_rtt_ms.has_value()) {
+        std::fprintf(stderr, "--relay_rtt_ms and --max_rtt_ms cannot be "
+                             "combined\n");
+        return 2;
+      }
+      options.relay_rtt_band_ms = flags.relay_rtt_band_ms;
     }
     if (flags.min_capacity_kbps.has_value() &&
         flags.max_capacity_kbps.has_value() &&

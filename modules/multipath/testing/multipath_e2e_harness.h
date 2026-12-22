@@ -15,6 +15,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "modules/multipath/path_session.h"
@@ -69,6 +70,11 @@ struct HarnessOptions {
   // (same three tier shape, the far tier scaled so at least one candidate
   // sits at N) instead of the fixed 40-219 ms band.
   std::optional<int> max_rtt_ms;
+  // When set, every relay candidate RTT is drawn uniformly from this closed
+  // [min, max] ms interval, so the whole relay set can be pinned to one
+  // delay band. The direct candidate keeps its own delay; run without the
+  // direct path when the whole candidate set has to sit in the band.
+  std::optional<std::pair<int, int>> relay_rtt_band_ms;
   // Write the displayed frames (960x540, I420) to this Y4M file.
   std::string display_dump_path;
   int display_dump_fps = 2;
@@ -225,6 +231,8 @@ struct HarnessReport {
   int candidate_rtt_max_ms = 0;
   int candidate_capacity_min_kbps = 0;
   int candidate_capacity_max_kbps = 0;
+  // RTT the direct candidate was created with, -1 without a direct path.
+  int direct_candidate_rtt_ms = -1;
   // RTT span of the relays that were usable at the end of the session.
   int candidates_rtt_span_ms = 0;
 
@@ -236,6 +244,11 @@ struct HarnessReport {
   int active_paths_at_connect = 0;
   int max_active_paths = 0;
   double selection_rtt_span_ms = -1;
+  // Measured RTT of the paths that were active when the session ended,
+  // -1 when none was. `active_rtt_median_ms` is the median over them.
+  double active_rtt_min_ms = -1;
+  double active_rtt_median_ms = -1;
+  double active_rtt_max_ms = -1;
   double selection_loss_median = -1;
   double candidates_loss_median = -1;
   int evictions = 0;
@@ -331,6 +344,11 @@ bool BuildScenario(const std::string& name, HarnessOptions* options);
 //   --min_capacity_kbps=N / --max_capacity_kbps=N   Relay capacity band.
 //   --max_rtt_ms=N          Spread the relay candidate RTTs over 40..N ms
 //                           (default: the fixed 40-219 ms three tier band).
+//   --relay_rtt_ms=MIN:MAX  Draw every relay candidate RTT uniformly from
+//                           the closed [MIN, MAX] ms interval, so the whole
+//                           relay set sits in one delay band. Combine with
+//                           --no_direct when the direct path, whose delay
+//                           is not part of the band, must not take part.
 //   --seed=N                Random seed of the candidate set and the wire.
 //   --dump[=FPS]            Write a y4m of the displayed frames.
 //   --event=MS:KIND[:PATH[:VALUE]]   Extra scripted change, where KIND is
