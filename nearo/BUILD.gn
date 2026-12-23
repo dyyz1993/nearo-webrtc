@@ -8,8 +8,9 @@
 import("../webrtc.gni")
 
 # Production pieces of the nearo multipath stack that are not part of the
-# transport itself: the real UDP path link the sessions send and receive
-# datagrams over. Test only pieces stay in modules/multipath/testing.
+# transport itself. Test only pieces stay in modules/multipath/testing.
+
+# The real UDP path link the sessions send and receive datagrams over.
 rtc_library("nearo_udp_path_link") {
   sources = [
     "transport/udp_path_link.cc",
@@ -24,4 +25,68 @@ rtc_library("nearo_udp_path_link") {
     "../rtc_base:socket_address",
     "../rtc_base:stringutils",
   ]
+}
+
+# The lease store: the bookkeeping of the control plane without sockets.
+rtc_library("nearo_lease_store") {
+  sources = [
+    "lease/config.cc",
+    "lease/config.h",
+    "lease/lease_store.cc",
+    "lease/lease_store.h",
+    "lease/token_auth.cc",
+    "lease/token_auth.h",
+  ]
+  deps = [
+    "../rtc_base:checks",
+  ]
+}
+
+# The control plane over HTTP: routing, auth, the contract's JSON. The
+# server's main() wires it up; the unit tests drive it directly.
+rtc_library("nearo_lease_server_lib") {
+  sources = [
+    "lease/control_plane.cc",
+    "lease/control_plane.h",
+    "lease/http_server.cc",
+    "lease/http_server.h",
+    "lease/relay.cc",
+    "lease/relay.h",
+  ]
+  deps = [
+    ":nearo_lease_store",
+    "../modules/multipath",
+    "../rtc_base:logging",
+    "//third_party/jsoncpp",
+  ]
+}
+
+# The scheduling / relay server: a standalone executable. One process, one
+# thread, one poll loop over the control plane's TCP connections and the
+# media relay's UDP ports.
+rtc_executable("nearo_lease_server") {
+  sources = [ "lease/lease_main.cc" ]
+  deps = [
+    ":nearo_lease_server_lib",
+    "../rtc_base:log_sinks",
+    "../rtc_base:logging",
+  ]
+}
+
+if (rtc_include_tests) {
+  rtc_test("nearo_lease_server_unittest") {
+    sources = [ "lease/lease_server_unittest.cc" ]
+    deps = [
+      ":nearo_lease_server_lib",
+      ":nearo_lease_store",
+      "../modules/multipath",
+      "../modules/multipath:multipath_test_fakes",
+      "../rtc_base:task_queue_for_test",
+      "../test:create_test_field_trials",
+      "../test:test_main",
+      "../test:test_support",
+      "//testing/gtest",
+      "//third_party/jsoncpp",
+    ]
+  }
 }

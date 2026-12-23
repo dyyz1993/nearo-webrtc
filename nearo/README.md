@@ -1,0 +1,107 @@
+# nearo
+
+Production pieces of the nearo multipath transport that live outside the
+`modules/multipath` library: the real UDP path link, the scheduling /
+relay server, and the deployment pieces of both.
+
+```
+transport/udp_path_link.{h,cc}   one UDP socket per path; the PathLink a
+                                 deployed MultipathSession binds to
+lease/config.{h,cc}              the server's `key = value` config file
+lease/token_auth.{h,cc}          bearer token, constant time compare
+lease/lease_store.{h,cc}         lease bookkeeping: path allocation, the
+                                 pairing of the two endpoints of a
+                                 session, TTLs, usage accumulation
+lease/http_server.{h,cc}         one request per connection HTTP/1.1
+lease/control_plane.{h,cc}       routing, auth, the contract's JSON
+lease/relay.{h,cc}               the UDP media relay, one port per path,
+                                 two learned peers per port
+lease/lease_main.cc              the executable's poll loop
+deploy/                          config example, systemd unit, Dockerfile,
+                                 the link shaper for real link runs
+```
+
+Build: `autoninja -C out/Default nearo_lease_server nearo_lease_server_unittest`.
+Tests: `./out/Default/nearo_lease_server_unittest`.
+
+## The scheduling / relay server
+
+One process, one thread, one poll loop over the control plane's TCP
+connections and the media relay's UDP ports. Front end: run it behind a
+TLS terminating reverse proxy and keep the plain HTTP listener on a
+private address (the bearer token travels in the clear).
+
+```
+nearo_lease_server --config=/etc/nearo/lease-server.conf
+```
+
+The config file and every knob are documented in
+`deploy/lease-server.conf.example`. Deployment: `deploy/` has a systemd
+unit and a Dockerfile; both expect a pre-built binary, a token file
+(`head -c 32 /dev/urandom | base64 > token`, mode 600) and a config that
+names the token's path.
+
+### HTTP contract (docs/multipath-control-plane.md, section 4)
+
+Every `/v1/*` call carries `Authorization: Bearer <token>`, compared in
+constant time; a miss is `401 {"error":"unauthorized"}` and an access log
+line marked `auth=reject`. `GET /healthz` is open on purpose. The token
+is never logged.
+
+| Call | Request | Response |
+|---|---|---|
+| `POST /v1/leases` | `{"session_id", "endpoint_role": "controlled"\|"controller", "want": N, "region": ""}` | `200 {"lease_id", "ttl_ms", "total_quota_kbps", "paths":[{"path_id","kind":"relay","endpoint":"ip:port","quota_kbps","ttl_ms"}]}` |
+| `POST /v1/leases/{id}/renew` | - | `200`, same shape; `404` when gone |
+| `POST /v1/usage` | `{"lease_id", "window_ms", "paths":[{"path_id","tx_bytes","rx_bytes","lost_packets","expected_packets","quota_overage_bytes","evicted_reason"}]}` | `200 {}`; `404` when the lease is gone |
+| `DELETE /v1/leases/{id}` | - | `204`, idempotent |
+| `GET /v1/stats` | - | `200` sessions, leases, per path byte counters |
+| `GET /healthz` | - | `200 ok` |
+
+Rules the store implements:
+
+- Both endpoint roles of a session get the **same lease and the same path
+  set**, so the candidate lists of the two ends match.
+- A repeated request of either role returns the existing lease unchanged.
+- A relay path belongs to exactly one session; new sessions take free
+  ports (lowest first). Exhausted ports or a full session table are
+  `503 {"error":"at capacity"}`.
+- Expiry is relative (`ttl_ms`); the server sweeps leases past their TTL
+  once a second and frees their ports.
+- `400` on malformed input, `404` on unknown leases, `503` on capacity.
+
+The media relay learns the (at most two) source addresses that send to a
+leased port and forwards between them; a third source is dropped and
+counted. A port whose lease goes away forgets what it learned.
+
+## The link shaper (real link runs)
+
+The kernel this is developed on has no `sch_netem` (the module is not
+built and cannot be loaded), so the fixed delay and uniform loss of a
+"real link" test run come from `deploy/link_shaper.cc`: a standalone UDP
+middlebox on a second loopback address. Endpoints keep their real kernel
+UDP sockets and aim them at the shaper, which holds each datagram for
+its port's tier delay, drops it with the configured probability, or
+forwards it to the endpoint socket of the same port. The sessions
+measure exactly the RTT and loss the shaper is configured for.
+
+```
+g++ -O2 -std=c++17 -Wall -Wextra -pthread -o link_shaper deploy/link_shaper.cc
+./link_shaper --port_base=43008 --paths=20 --tiers=100,125,150 --loss=0.20
+```
+
+With `--tiers=100,125,150` (one way, ms), path `i` of a run sits in tier
+`i % 3`, so a session sees RTTs of 200/250/300 ms. The harness runs
+against it with `--wire=udp --udp_port_base=43008 --udp_remote_ip=127.0.0.2`.
+The shaper holds no kernel state; stopping it is the whole cleanup.
+
+## Data flow of a session (for operators)
+
+1. The endpoint's `LeaseClient` posts `/v1/leases` with its session uuid
+   and role; the answer's `endpoint` fields feed `UdpPathNetwork::AddPath`.
+2. Media flows through the relay ports; usage windows go to `/v1/usage`
+   every 10 s.
+3. Renewal happens inside the TTL (the client renews at 80% of it);
+   release is `DELETE /v1/leases/{id}` on normal teardown, TTL sweep on
+   abnormal.
+4. `GET /v1/stats` is the operator's view: sessions, leases, and per path
+   byte and loss counters.
