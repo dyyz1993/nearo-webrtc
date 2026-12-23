@@ -65,14 +65,23 @@ struct PortSpec {
   int fd = -1;
   int port = 0;
   int delay_ms = 0;
-  // Where the datagrams this port receives go: the endpoint socket of the
-  // same port, on the client address.
+  // Plain mode: where the datagrams this port receives go (the endpoint
+  // socket of the same port, on the client address).
   sockaddr_in peer{};
   // The datagram is sent from the shaper socket of the other half of the
   // path, so it arrives at the endpoint from the address its socket is
   // connected to: the endpoint sockets are connected UDP sockets and the
   // kernel drops everything from any other source.
   int send_fd = -1;
+  // Pair mode: the two sides this port relays between - its client
+  // (learned from the first datagram) and the relay port of the same
+  // index on the client address. Every datagram is shaped on the way
+  // through, and it leaves from this shaper socket, so both sides see
+  // the shaper as their peer.
+  sockaddr_in relay{};
+  sockaddr_in client{};
+  bool client_learned = false;
+  bool pair = false;
 };
 
 struct InFlight {
@@ -105,12 +114,15 @@ int main(int argc, char** argv) {
   std::vector<int> tiers;  // One way delays in ms.
   const char* bind_ip = "127.0.0.2";
   const char* client_ip = "127.0.0.1";
+  int client_port_base = 0;  // 0: the plain port-copy mode of the runs.
+  int relay_port_base = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     const auto value_of = [&](const char* name) -> const char* {
       const std::string flag = std::string("--") + name + "=";
       if (arg.rfind(flag, 0) == 0) {
-        return arg.c_str() + flag.size();
+        // The value must outlive this loop iteration.
+        return strdup(arg.substr(flag.size()).c_str());
       }
       std::fprintf(stderr, "flag %s needs a =value form\n", name);
       std::exit(2);
@@ -127,6 +139,10 @@ int main(int argc, char** argv) {
       bind_ip = value_of("bind_ip");
     } else if (arg.rfind("--client_ip=", 0) == 0) {
       client_ip = value_of("client_ip");
+    } else if (arg.rfind("--client_port_base=", 0) == 0) {
+      client_port_base = std::atoi(value_of("client_port_base"));
+    } else if (arg.rfind("--relay_port_base=", 0) == 0) {
+      relay_port_base = std::atoi(value_of("relay_port_base"));
     } else if (arg.rfind("--tiers=", 0) == 0) {
       std::string list = value_of("tiers");
       size_t start = 0;
@@ -162,11 +178,14 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::vector<PortSpec> ports;
-  const int port_count = 2 * paths;
+  // Pair mode: the shaper fronts the RELAY ports, one client per
+  // instance. The plain mode fronts the client ports themselves.
+  const bool pair_mode = client_port_base > 0 && relay_port_base > 0;
+  const int port_count = pair_mode ? paths : 2 * paths;
   for (int i = 0; i < port_count; ++i) {
     PortSpec spec;
-    spec.port = port_base + i;
-    spec.delay_ms = tiers[(i / 2) % tiers.size()];
+    spec.port = pair_mode ? relay_port_base + i : port_base + i;
+    spec.delay_ms = tiers[(pair_mode ? i : i / 2) % tiers.size()];
     spec.fd = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (spec.fd < 0) {
       std::fprintf(stderr, "socket: %s\n", std::strerror(errno));
@@ -186,17 +205,31 @@ int main(int argc, char** argv) {
                    std::strerror(errno));
       return 1;
     }
-    // This shaper port mirrors the endpoint port of the same number: a
-    // datagram received here was addressed to the endpoint socket of the
-    // same port on the client address, so that is where it goes.
+    spec.pair = pair_mode;
+    if (pair_mode) {
+      spec.client = client;
+      spec.client.sin_port =
+          htons(static_cast<uint16_t>(client_port_base + i));
+      spec.relay = client;
+      spec.relay.sin_port = htons(static_cast<uint16_t>(spec.port));
+    }
+    // Plain mode: the endpoint port of the same number.
     spec.peer = client;
-    spec.peer.sin_port = htons(static_cast<uint16_t>(spec.port));
+    spec.peer.sin_port =
+        htons(static_cast<uint16_t>(pair_mode ? client_port_base + i
+                                              : spec.port));
     ports.push_back(spec);
   }
-  for (int i = 0; i < port_count; ++i) {
-    // The other half of the path: base+2i pairs with base+2i+1.
-    ports[static_cast<size_t>(i)].send_fd =
-        ports[static_cast<size_t>(i ^ 1)].fd;
+  if (!pair_mode) {
+    for (int i = 0; i < port_count; ++i) {
+      // The other half of the path: base+2i pairs with base+2i+1.
+      ports[static_cast<size_t>(i)].send_fd =
+          ports[static_cast<size_t>(i ^ 1)].fd;
+    }
+  } else {
+    for (int i = 0; i < port_count; ++i) {
+      ports[static_cast<size_t>(i)].send_fd = ports[static_cast<size_t>(i)].fd;
+    }
   }
 
   std::signal(SIGINT, StopOnSignal);
@@ -265,7 +298,8 @@ int main(int argc, char** argv) {
         continue;
       }
       fds[index].revents = 0;
-      const PortSpec& spec = ports[index];
+      PortSpec& spec = ports[index];
+      sockaddr_in packet_peer{};
       for (int reads = 0; reads < 64; ++reads) {
         sockaddr_in from{};
         socklen_t from_len = sizeof(from);
@@ -274,6 +308,19 @@ int main(int argc, char** argv) {
                        reinterpret_cast<sockaddr*>(&from), &from_len);
         if (received <= 0) {
           break;
+        }
+        if (spec.pair) {
+          // From the client: shape and forward to the relay. From the
+          // relay: shape and forward to the client. The first datagram
+          // from an unknown source is the client announcing itself.
+          if (!spec.client_learned) {
+            spec.client = from;
+            spec.client_learned = true;
+          }
+          const bool from_client = from.sin_port == spec.client.sin_port;
+          packet_peer = from_client ? spec.relay : spec.client;
+        } else {
+          packet_peer = spec.peer;
         }
         (void)from;
         if (unit(rng) < loss) {
@@ -285,7 +332,7 @@ int main(int argc, char** argv) {
         packet.data.assign(buffer.begin(),
                            buffer.begin() + static_cast<std::ptrdiff_t>(
                                                received));
-        packet.peer = spec.peer;
+        packet.peer = packet_peer;
         packet.send_fd = spec.send_fd;
         in_flight.push(std::move(packet));
       }

@@ -73,6 +73,48 @@ rtc_executable("nearo_lease_server") {
   ]
 }
 
+# The two process demo: a sending and a receiving endpoint over the real
+# transport and the scheduling / relay server.
+rtc_library("nearo_demo_lib") {
+  sources = [
+    "client/http_lease_server.cc",
+    "client/http_lease_server.h",
+    "demo/demo_endpoint.cc",
+    "demo/demo_endpoint.h",
+  ]
+  deps = [
+    ":nearo_udp_path_link",
+    "../api:field_trials",
+    "../api/environment:environment",
+    "../api/environment:environment_factory",
+    "../api:rtp_parameters",
+    "../api/task_queue:default_task_queue_factory",
+    "../api/task_queue:pending_task_safety_flag",
+    "../api/video:builtin_video_bitrate_allocator_factory",
+    "../api/video:video_frame",
+    "../api/video_codecs:builtin_video_decoder_factory",
+    "../api/video_codecs:builtin_video_encoder_factory",
+    "../call",
+    "../modules/multipath",
+    "../rtc_base:checks",
+    "../rtc_base:logging",
+    "../rtc_base:stringutils",
+    "../video/config:encoder_config",
+    "//third_party/jsoncpp",
+    "//third_party/libyuv",
+  ]
+}
+
+rtc_executable("nearo_sender") {
+  sources = [ "demo/sender_main.cc" ]
+  deps = [ ":nearo_demo_lib" ]
+}
+
+rtc_executable("nearo_receiver") {
+  sources = [ "demo/receiver_main.cc" ]
+  deps = [ ":nearo_demo_lib" ]
+}
+
 if (rtc_include_tests) {
   rtc_test("nearo_lease_server_unittest") {
     sources = [ "lease/lease_server_unittest.cc" ]

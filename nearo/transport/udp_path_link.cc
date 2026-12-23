@@ -51,7 +51,7 @@ bool UdpPathNetwork::AddPath(const std::string& path_id,
                              const std::string& remote_ip,
                              uint16_t remote_port,
                              uint16_t local_port) {
-  RTC_DCHECK(!running_) << "AddPath before Start";
+  MutexLock lock(&mutex_);
   for (const PathSocket& path : paths_) {
     if (path.id == path_id) {
       RTC_LOG(LS_ERROR) << "udp path link: duplicate path id " << path_id;
@@ -118,6 +118,7 @@ bool UdpPathNetwork::AddPath(const std::string& path_id,
   path.fd = fd;
   path.remote = remote;
   paths_.push_back(std::move(path));
+  fd_by_path_[path_id] = fd;
   return true;
 }
 
@@ -134,13 +135,15 @@ void UdpPathNetwork::DropPath(const std::string& path_id) {
 void UdpPathNetwork::Start() {
   RTC_DCHECK(!running_);
   RTC_DCHECK(session_ != nullptr) << "SetSession before Start";
-  RTC_DCHECK(!paths_.empty()) << "AddPath before Start";
-  for (const PathSocket& path : paths_) {
-    const int flags = ::fcntl(path.fd, F_GETFL, 0);
-    if (flags >= 0) {
-      ::fcntl(path.fd, F_SETFL, flags | O_NONBLOCK);
+  {
+    MutexLock lock(&mutex_);
+    for (const PathSocket& path : paths_) {
+      const int flags = ::fcntl(path.fd, F_GETFL, 0);
+      if (flags >= 0) {
+        ::fcntl(path.fd, F_SETFL, flags | O_NONBLOCK);
+      }
+      fd_by_path_[path.id] = path.fd;
     }
-    fd_by_path_[path.id] = path.fd;
   }
   receive_flag_ = PendingTaskSafetyFlag::Create();
   running_ = true;
@@ -157,13 +160,16 @@ void UdpPathNetwork::Stop() {
   if (receive_thread_.joinable()) {
     receive_thread_.join();
   }
-  for (const PathSocket& path : paths_) {
-    if (path.fd >= 0) {
-      ::close(path.fd);
+  {
+    MutexLock lock(&mutex_);
+    for (const PathSocket& path : paths_) {
+      if (path.fd >= 0) {
+        ::close(path.fd);
+      }
     }
+    paths_.clear();
+    fd_by_path_.clear();
   }
-  paths_.clear();
-  fd_by_path_.clear();
   session_ = nullptr;
 }
 
@@ -174,17 +180,25 @@ bool UdpPathNetwork::EndpointLink::SendDatagram(
 }
 
 void UdpPathNetwork::ReceiveLoop() {
-  std::vector<pollfd> fds;
-  {
-    // The socket set is fixed once `running_` is true: `Stop` joins this
-    // thread before it closes anything.
-    fds.reserve(paths_.size());
-    for (const PathSocket& path : paths_) {
-      fds.push_back(pollfd{path.fd, POLLIN, 0});
-    }
-  }
   std::vector<uint8_t> buffer(kMaxDatagramBytes);
   while (running_) {
+    // Paths may be added while the loop runs (a lease can arrive after
+    // Start): rebuild the poll set from the mutex'd list every round.
+    std::vector<pollfd> fds;
+    std::vector<std::string> ids;
+    {
+      MutexLock lock(&mutex_);
+      fds.reserve(paths_.size());
+      ids.reserve(paths_.size());
+      for (const PathSocket& path : paths_) {
+        fds.push_back(pollfd{path.fd, POLLIN, 0});
+        ids.push_back(path.id);
+      }
+    }
+    if (fds.empty()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(kPollTimeoutMs));
+      continue;
+    }
     const int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()),
                              kPollTimeoutMs);
     if (ready <= 0) {
@@ -222,12 +236,12 @@ void UdpPathNetwork::ReceiveLoop() {
           continue;
         }
         // The datagram is handed to the session on its queue, in arrival
-        // order. The path id comes from the socket it arrived on, which the
-        // connected socket already pinned to one peer.
-        const std::string path_id = IdOfFd(entry.fd);
-        if (path_id.empty() || session_ == nullptr) {
+        // order. The path id comes from the poll round's snapshot.
+        if (session_ == nullptr || static_cast<size_t>(&entry - fds.data()) >=
+                                       ids.size()) {
           continue;
         }
+        const std::string path_id = ids[static_cast<size_t>(&entry - fds.data())];
         const std::vector<uint8_t> datagram(
             buffer.begin(),
             buffer.begin() + static_cast<std::ptrdiff_t>(received));
@@ -244,26 +258,22 @@ void UdpPathNetwork::ReceiveLoop() {
   }
 }
 
-std::string UdpPathNetwork::IdOfFd(int fd) const {
-  for (const PathSocket& path : paths_) {
-    if (path.fd == fd) {
-      return path.id;
-    }
-  }
-  return std::string();
-}
-
 bool UdpPathNetwork::SendOrDrop(const std::string& path_id,
                                 std::span<const uint8_t> datagram) {
   if (drop_paths_.find(path_id) != drop_paths_.end()) {
     return false;
   }
-  const auto it = fd_by_path_.find(path_id);
-  if (it == fd_by_path_.end()) {
-    return false;
+  int fd = -1;
+  {
+    MutexLock lock(&mutex_);
+    const auto it = fd_by_path_.find(path_id);
+    if (it == fd_by_path_.end()) {
+      return false;
+    }
+    fd = it->second;
   }
   const ssize_t sent =
-      ::send(it->second, datagram.data(), datagram.size(), MSG_DONTWAIT);
+      ::send(fd, datagram.data(), datagram.size(), MSG_DONTWAIT);
   if (sent < 0 || static_cast<size_t>(sent) != datagram.size()) {
     const uint64_t drops = ++send_drops_;
     if (drops == 1 || drops % 1000 == 0) {

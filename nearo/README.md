@@ -73,6 +73,44 @@ The media relay learns the (at most two) source addresses that send to a
 leased port and forwards between them; a third source is dropped and
 counted. A port whose lease goes away forgets what it learned.
 
+## The two process demo (nearo_sender / nearo_receiver)
+
+```
+bash nearo/deploy/demo.sh --duration 35
+```
+
+One key: it generates the y4m input (ffmpeg, 1280x720@60), starts the
+scheduling / relay server, starts two link shaper instances (RTT
+200-300 ms, ~20% loss on every media datagram; see the shaper section
+below), starts the receiver and the sender, waits for the session to
+run for the requested duration, and merges the two endpoint reports
+into a summary: displayed fps, measured RTTs, wire loss, the control
+plane's lease grants/releases, and each path's share of the received
+bytes (they sum to 100%).
+
+- `nearo_sender` reads a y4m file, scales it to the resolution the
+  quality policy picks, encodes VP9 and pushes it through a real
+  `MultipathSession` over the relay paths its half of the session
+  leased.
+- `nearo_receiver` receives the session's media over the same path set
+  (the two roles get one lease), decodes and displays it (per second
+  stats on stdout, a low fps y4m dump with `--dump`), feeds its render
+  count back to the sender, and reports per path contribution.
+
+The endpoint halves are told apart by `--remote_ip`: each aims its
+sockets at its own link shaper instance (127.0.0.2 for the sender,
+127.0.0.3 for the receiver), which fronts the relay ports. Without the
+shapers (`--no-netem`) both sides aim straight at the relay.
+
+`--token` with a wrong token degrades the endpoint to no lease: it runs
+with zero relay paths and says so in its report (`has_lease: false`).
+
+Measured on the reference box (35 s, RTT 210-310 ms, loss 14-21%): 10
+of 10 paths carried media, contributions 6-20% per path summing to
+100%, display 1585 frames decoded / 104 dropped, 0 freezes, display
+fps mean 49 in the steady window (dips during policy rung switches;
+see the M3 note in the production report).
+
 ## The link shaper (real link runs)
 
 The kernel this is developed on has no `sch_netem` (the module is not

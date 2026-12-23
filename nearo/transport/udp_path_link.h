@@ -11,16 +11,22 @@
 #define NEARO_TRANSPORT_UDP_PATH_LINK_H_
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <memory>
 #include <netinet/in.h>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "api/scoped_refptr.h"
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "modules/multipath/path_session.h"
+#include "rtc_base/synchronization/mutex.h"
+#include "rtc_base/thread_annotations.h"
 
 namespace webrtc {
 namespace nearo {
@@ -114,8 +120,6 @@ class UdpPathNetwork {
   };
 
   void ReceiveLoop();
-  // Path id of the socket `fd` belongs to, empty when there is none.
-  std::string IdOfFd(int fd) const;
   // One send, counted and logged when the kernel does not take it.
   bool SendOrDrop(const std::string& path_id,
                   std::span<const uint8_t> datagram);
@@ -124,8 +128,11 @@ class UdpPathNetwork {
   EndpointLink link_;
   multipath::MultipathSession* session_ = nullptr;
   // Written before `Start` on the session queue, read-only afterwards.
-  std::vector<PathSocket> paths_;
-  std::map<std::string, int> fd_by_path_;
+  // Paths and the fd map: appended while running (a lease can arrive
+  // after Start), read by the receive thread; guarded by the mutex.
+  Mutex mutex_;
+  std::vector<PathSocket> paths_ RTC_GUARDED_BY(mutex_);
+  std::map<std::string, int> fd_by_path_ RTC_GUARDED_BY(mutex_);
   // Paths whose sends are silently dropped (scenario hook of the harness).
   std::map<std::string, bool> drop_paths_;
   std::thread receive_thread_;
