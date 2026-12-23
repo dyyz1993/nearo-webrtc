@@ -95,7 +95,9 @@ void PathReassembler::OnMediaPacket(std::span<const uint8_t> rtp,
   if (sequence < next_release_) {
     if (stats_.frames_released > 0) {
       // Straggler of a frame that was already released. The RTP stack
-      // dedupes it.
+      // dedupes it, and a gap fill past the release point is how RTX
+      // completes a frame the deadline already released with a hole.
+      ++stats_.stragglers_passed;
       deliver_(rtp, arrival, false);
       return;
     }
@@ -257,7 +259,10 @@ bool PathReassembler::RepairGroup(Group& group, Timestamp now) {
   return true;
 }
 
-void PathReassembler::ReleaseRange(uint32_t begin, uint32_t end, Timestamp now) {
+void PathReassembler::ReleaseRange(uint32_t begin,
+                                   uint32_t end,
+                                   Timestamp now,
+                                   uint32_t frame_timestamp) {
   const uint32_t expected = end - begin + 1;
   uint32_t present = 0;
   bool any_recovered = false;
@@ -287,7 +292,8 @@ void PathReassembler::ReleaseRange(uint32_t begin, uint32_t end, Timestamp now) 
     }
   }
   ++stats_.frames_released;
-  if (present == expected) {
+  const bool complete = present == expected;
+  if (complete) {
     ++stats_.frames_complete;
     if (any_recovered) {
       ++stats_.frames_repaired;
@@ -295,6 +301,21 @@ void PathReassembler::ReleaseRange(uint32_t begin, uint32_t end, Timestamp now) 
   } else {
     ++stats_.frames_incomplete;
   }
+  // The health window sees the same verdict the counters do, one entry per
+  // release, pruned here so it cannot grow past the window of the newest
+  // release. The frame's transport delay rides along: release time minus
+  // the wire RTP timestamp. The stamp base is unknown (the RTP sender
+  // picks one per stream), so only differences of these delays mean
+  // anything; see `Health`.
+  const int64_t frame_delay_ms =
+      now.ms() - static_cast<int64_t>(frame_timestamp) / 90;
+  frame_outcomes_.emplace_back(now, complete, frame_delay_ms);
+  while (!frame_outcomes_.empty() &&
+         (now - frame_outcomes_.front().released_at).ms() >
+             kReceiveHealthWindowMs) {
+    frame_outcomes_.pop_front();
+  }
+  consecutive_incomplete_ = complete ? 0 : consecutive_incomplete_ + 1;
   if (have_first_arrival) {
     const int64_t hold_ms = (now - first_arrival).ms();
     stats_.total_hold_ms += hold_ms;
@@ -475,7 +496,7 @@ Timestamp PathReassembler::ReleaseReadyFrames(Timestamp now) {
     wake = Earliest(wake, deadline);
 
     if (resolved && end && range_end >= next_release_) {
-      ReleaseRange(next_release_, range_end, now);
+      ReleaseRange(next_release_, range_end, now, frame_timestamp);
       continue;
     }
     if (now >= deadline) {
@@ -502,7 +523,7 @@ Timestamp PathReassembler::ReleaseReadyFrames(Timestamp now) {
           group.complete = true;
         }
       }
-      ReleaseRange(next_release_, range_end, now);
+      ReleaseRange(next_release_, range_end, now, frame_timestamp);
       continue;
     }
     deferred_deadline = deadline;
@@ -544,6 +565,40 @@ ReassemblerStats PathReassembler::stats() const {
   ReassemblerStats result = stats_;
   result.pending_packets = pending_.size();
   return result;
+}
+
+ReceiveHealthStats PathReassembler::Health(Timestamp now) {
+  ReceiveHealthStats health;
+  health.incomplete_run = consecutive_incomplete_;
+  // Prune by `now`, not by the newest release: a stream whose frames have
+  // stopped coming out (a decoder stuck behind a picture that died) has to
+  // drain its window instead of resting on the good frames of the past.
+  while (!frame_outcomes_.empty() &&
+         (now - frame_outcomes_.front().released_at).ms() >
+             kReceiveHealthWindowMs) {
+    frame_outcomes_.pop_front();
+  }
+  health.window_frames = static_cast<uint32_t>(frame_outcomes_.size());
+  if (frame_outcomes_.empty()) {
+    health.health_share = 1.0;
+    return health;
+  }
+  uint32_t complete = 0;
+  int64_t delay_sum_ms = 0;
+  health.delay_min_ms = frame_outcomes_.front().delay_ms;
+  health.delay_max_ms = frame_outcomes_.front().delay_ms;
+  for (const FrameOutcome& outcome : frame_outcomes_) {
+    complete += outcome.complete ? 1 : 0;
+    health.window_incomplete += outcome.complete ? 0 : 1;
+    delay_sum_ms += outcome.delay_ms;
+    health.delay_min_ms = std::min(health.delay_min_ms, outcome.delay_ms);
+    health.delay_max_ms = std::max(health.delay_max_ms, outcome.delay_ms);
+  }
+  health.health_share =
+      static_cast<double>(complete) / static_cast<double>(health.window_frames);
+  health.delay_avg_ms =
+      delay_sum_ms / static_cast<int64_t>(health.window_frames);
+  return health;
 }
 
 }  // namespace multipath

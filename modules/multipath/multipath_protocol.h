@@ -46,6 +46,7 @@ enum class PathFrameType : uint8_t {
   kProbe = 8,        // Bandwidth probe (padding).
   kInput = 9,        // Control input, highest priority.
   kInputAck = 10,
+  kHealth = 11,      // Frame level receive health of the media stream.
 };
 
 constexpr uint8_t kPathFrameMagic = 0x4E;  // RTP version 0, never RTP/RTCP.
@@ -118,6 +119,54 @@ constexpr size_t kReportSize = 36;
 void WriteReport(const PathReportMessage& message, BufferT<uint8_t>* out);
 bool ParseReport(std::span<const uint8_t> payload,
                  PathReportMessage* message);
+
+// kHealth: frame level receive health of the protected media stream, sent
+// by the endpoint that receives it to the endpoint that sends it, next to
+// the per path reports and on the same interval. The counters are
+// cumulative in the receiver's frame space, with the same discipline as the
+// report's packet counters: the sender windows them across messages, and a
+// sample whose cumulative counters do not advance on the freshest one is a
+// duplicate (every active path carries the same message) or a late arrival.
+//
+// `health_per_mille` is the derived share the receiver computed for its own
+// sliding window: the fraction of the frames of the window that were
+// released complete (parity repair included). `window_frames` says how many
+// frames the share covers; a message with 0 carries no evidence and is
+// neither health nor sickness, which is how the sender's own empty
+// reassembler reads.
+struct FrameHealthMessage {
+  uint64_t frames_released = 0;
+  uint64_t frames_complete = 0;    // Every media packet (parity included).
+  uint64_t frames_repaired = 0;    // Of the complete ones, saved by parity.
+  uint64_t frames_incomplete = 0;  // Released with a gap for RTX.
+  uint32_t incomplete_run = 0;     // Consecutive incomplete at the tail.
+  uint16_t health_per_mille = 1000;
+  uint16_t window_frames = 0;
+  // Of the window's frames, how many were released with a gap. A gap
+  // release does not cost one frame of picture: the receiver drops the
+  // frame's dependents until RTX fills the gap, so the sender prices the
+  // count against `window_frames`, not against the plain share.
+  uint16_t incomplete_window = 0;
+  // Picture loss requests the receiver's decoder made inside the window
+  // (RTCP PLI/FIR): the frame health of the picture, past the wire.
+  uint16_t pli_window = 0;
+  // Share of the window's released frames the receiver's decoder rendered,
+  // in per mille. 0xFFFF when the receiver has no render feed: a stream
+  // that was released nothing, or a build without the feed, judges
+  // neither health nor sickness.
+  uint16_t decode_per_mille = 0xFFFF;
+  // Transport delay of the window's frames (release time minus wire RTP
+  // timestamp, ms), smallest and largest of the window. Only their
+  // difference is meaningful: the stamp base is unknown at the receiver.
+  int64_t delay_min_ms = 0;
+  int64_t delay_max_ms = 0;
+  int64_t report_time_us = 0;
+};
+constexpr size_t kFrameHealthSize = 70;
+void WriteFrameHealth(const FrameHealthMessage& message,
+                      BufferT<uint8_t>* out);
+bool ParseFrameHealth(std::span<const uint8_t> payload,
+                      FrameHealthMessage* message);
 
 // kParity: Reed-Solomon parity packet for the media group
 // [first_seq, first_seq + media_count).

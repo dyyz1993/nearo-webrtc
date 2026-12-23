@@ -101,7 +101,7 @@ bool ParsePathFrameHeader(std::span<const uint8_t> frame,
   if (header->payload_length != frame.size() - kPathFrameHeaderSize) {
     return false;
   }
-  if (type > static_cast<uint8_t>(PathFrameType::kInputAck)) {
+  if (type > static_cast<uint8_t>(PathFrameType::kHealth)) {
     return false;
   }
   header->type = static_cast<PathFrameType>(type);
@@ -198,6 +198,62 @@ bool ParseReport(std::span<const uint8_t> payload,
   }
   message->report_time_us = static_cast<int64_t>(report_time);
   return message->received <= message->expected;
+}
+
+void WriteFrameHealth(const FrameHealthMessage& message,
+                      BufferT<uint8_t>* out) {
+  out->Clear();
+  PutU64(out, message.frames_released);
+  PutU64(out, message.frames_complete);
+  PutU64(out, message.frames_repaired);
+  PutU64(out, message.frames_incomplete);
+  PutU32(out, message.incomplete_run);
+  PutU16(out, message.health_per_mille);
+  PutU16(out, message.window_frames);
+  PutU16(out, message.incomplete_window);
+  PutU16(out, message.pli_window);
+  PutU16(out, message.decode_per_mille);
+  PutU64(out, static_cast<uint64_t>(message.delay_min_ms));
+  PutU64(out, static_cast<uint64_t>(message.delay_max_ms));
+  PutU64(out, static_cast<uint64_t>(message.report_time_us));
+}
+
+bool ParseFrameHealth(std::span<const uint8_t> payload,
+                      FrameHealthMessage* message) {
+  if (payload.size() != kFrameHealthSize) {
+    return false;
+  }
+  Reader<uint8_t> reader(payload);
+  uint64_t report_time = 0;
+  uint64_t delay_min = 0;
+  uint64_t delay_max = 0;
+  if (!reader.U64(&message->frames_released) ||
+      !reader.U64(&message->frames_complete) ||
+      !reader.U64(&message->frames_repaired) ||
+      !reader.U64(&message->frames_incomplete) ||
+      !reader.U32(&message->incomplete_run) ||
+      !reader.U16(&message->health_per_mille) ||
+      !reader.U16(&message->window_frames) ||
+      !reader.U16(&message->incomplete_window) ||
+      !reader.U16(&message->pli_window) ||
+      !reader.U16(&message->decode_per_mille) || !reader.U64(&delay_min) ||
+      !reader.U64(&delay_max) || !reader.U64(&report_time)) {
+    return false;
+  }
+  // The delays are signed (the stamp base can sit past the clock); they
+  // rode the wire as their two's complement bit pattern.
+  message->delay_min_ms = static_cast<int64_t>(delay_min);
+  message->delay_max_ms = static_cast<int64_t>(delay_max);
+  message->report_time_us = static_cast<int64_t>(report_time);
+  // The classes of frames partition `released`, the share is a share, and
+  // the delay window is ordered.
+  return message->frames_complete <= message->frames_released &&
+         message->frames_repaired <= message->frames_complete &&
+         message->frames_incomplete <= message->frames_released &&
+         message->health_per_mille <= 1000 &&
+         message->window_frames <= message->frames_released &&
+         message->incomplete_window <= message->window_frames &&
+         message->delay_min_ms <= message->delay_max_ms;
 }
 
 void WriteParityHeader(const ParityMessage& message,

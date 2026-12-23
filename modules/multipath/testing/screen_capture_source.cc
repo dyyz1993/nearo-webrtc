@@ -240,7 +240,10 @@ scoped_refptr<I420Buffer> MakeProceduralPicture(int variant) {
 ScreenCaptureSource::ScreenCaptureSource(Clock* clock,
                                          TaskQueueBase* queue,
                                          Options options)
-    : options_(options), clock_(clock), queue_(queue) {
+    : options_(options),
+      clock_(clock),
+      queue_(queue),
+      capture_fps_(std::max(1, options_.fps)) {
   out_width_ = std::max(2, options_.native_width & ~1);
   out_height_ = std::max(2, options_.native_height & ~1);
 }
@@ -256,6 +259,13 @@ void ScreenCaptureSource::SetOutputResolution(int width, int height) {
   // on the next captured frame.
   out_width_ = std::max(2, width & ~1);
   out_height_ = std::max(2, height & ~1);
+}
+
+void ScreenCaptureSource::SetFps(int fps) {
+  RTC_DCHECK(queue_->IsCurrent());
+  // The capture task reads this every tick, so the new cadence takes effect
+  // on the next frame.
+  capture_fps_ = std::max(1, fps);
 }
 
 void ScreenCaptureSource::AddOrUpdateSink(VideoSinkInterface<VideoFrame>* sink,
@@ -331,7 +341,7 @@ void ScreenCaptureSource::Start() {
       queue_,
       [this]() {
         CaptureFrame();
-        return TimeDelta::Micros(1000000 / options_.fps);
+        return TimeDelta::Micros(1000000 / capture_fps_);
       },
       TaskQueueBase::DelayPrecision::kLow, clock_);
 }

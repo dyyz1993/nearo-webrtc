@@ -225,6 +225,9 @@ std::vector<DisplayRun> SplitIntoRuns(const std::vector<DisplayedFrame>& frames,
 }
 
 std::optional<VideoResolution> ParseResolutionName(absl::string_view name) {
+  if (name == "720p") {
+    return VideoResolution::k720p;
+  }
   if (name == "1080p") {
     return VideoResolution::k1080p;
   }
@@ -267,6 +270,9 @@ std::string ResolutionOf(int width, int height) {
   }
   if (height >= 1080) {
     return "1080p";
+  }
+  if (height >= 720) {
+    return "720p";
   }
   return "sd";
 }
@@ -462,12 +468,47 @@ Harness::Harness(const HarnessOptions& options)
   report_.codec = options_.codec;
   report_.real_time = options_.real_time;
   report_.fps = options_.fps;
+  report_.fps_adaptation = !options_.fixed_fps;
   report_.duration_ms = options_.duration_ms;
   report_.loss_ratio = options_.loss_ratio;
   report_.max_rtt_ms = options_.max_rtt_ms.value_or(0);
 }
 
 Harness::~Harness() = default;
+
+// Codec specific encoder settings, the same defaults a PeerConnection send
+// stream would use (`WebRtcVideoSendStream::ConfigureVideoEncoderSettings`).
+// Defined below; the encoder config factory above needs it for every
+// (re)configuration.
+scoped_refptr<VideoEncoderConfig::EncoderSpecificSettings>
+MakeEncoderSpecificSettings(const std::string& codec);
+
+VideoEncoderConfig Harness::MakeEncoderConfig(int max_framerate) const {
+  VideoEncoderConfig encoder_config;
+  encoder_config.codec_type = PayloadStringToCodecType(options_.codec);
+  encoder_config.video_format = SdpVideoFormat(options_.codec);
+  encoder_config.content_type = VideoEncoderConfig::ContentType::kRealtimeVideo;
+  encoder_config.frame_drop_enabled = true;
+  encoder_config.min_transmit_bitrate_bps = 0;
+  encoder_config.max_bitrate_bps = kMax4kPeakBitrateKbps * 1000;
+  encoder_config.number_of_streams = 1;
+  // Resolution and framerate follow the multipath quality policy, not
+  // encoder QP.
+  encoder_config.is_quality_scaling_allowed = false;
+  VideoStream stream;
+  stream.max_framerate = max_framerate;
+  stream.min_bitrate_bps = 30000;
+  stream.target_bitrate_bps = 2000000;
+  stream.max_bitrate_bps = kMax4kPeakBitrateKbps * 1000;
+  stream.scale_resolution_down_by = 1.0;
+  stream.num_temporal_layers = 1;
+  stream.scalability_mode = ScalabilityMode::kL1T1;
+  stream.active = true;
+  encoder_config.simulcast_layers.push_back(stream);
+  encoder_config.encoder_specific_settings =
+      MakeEncoderSpecificSettings(options_.codec);
+  return encoder_config;
+}
 
 HarnessReport Harness::Run() {
   const auto wall_start = std::chrono::steady_clock::now();
@@ -557,7 +598,15 @@ void Harness::BuildOnQueue() {
     candidate.id = RelayId(i);
     candidate.capacity_kbps =
         options_.min_capacity_kbps + static_cast<int>(rng() % capacity_span);
-    if (options_.max_rtt_ms.has_value()) {
+    if (options_.relay_rtt_band_ms.has_value()) {
+      // A uniform draw over the closed [min, max] interval: every relay
+      // sits inside the band, endpoints included as draws, no tiering.
+      const int min_rtt = options_.relay_rtt_band_ms->first;
+      const int span =
+          options_.relay_rtt_band_ms->second - min_rtt + 1;
+      candidate.rtt_ms =
+          min_rtt + static_cast<int>(rng() % static_cast<uint32_t>(span));
+    } else if (options_.max_rtt_ms.has_value()) {
       // The same three tier shape (close, middle, far) spread over the
       // whole 40..max_rtt_ms range: a quarter of the range near 40 ms, a
       // middle band, and a far tier reaching the ceiling, with the last
@@ -592,6 +641,7 @@ void Harness::BuildOnQueue() {
     direct.is_direct = true;
     direct.capacity_kbps = 3000 + static_cast<int>(rng() % 2000);
     direct.rtt_ms = 28 + static_cast<int>(rng() % 10);
+    report_.direct_candidate_rtt_ms = direct.rtt_ms;
     candidates.push_back(direct);
   }
 
@@ -659,6 +709,11 @@ void Harness::BuildOnQueue() {
   controlled_config.controller.relay_augmentation = options_.relay_augmentation;
   controlled_config.controller.quality.fixed_resolution =
       options_.fixed_resolution;
+  // `--fps` is the framerate the session starts at; the quality policy's
+  // fps ladder may walk away from it as the budget moves, and never above
+  // it. `--fixed_fps` pins it there for the control runs.
+  controlled_config.controller.quality.start_fps = options_.fps;
+  controlled_config.controller.quality.adapt_fps = !options_.fixed_fps;
   controlled_ = std::make_unique<MultipathSession>(controlled_config);
 
   MultipathSessionConfig controller_config;
@@ -717,6 +772,7 @@ void Harness::BuildOnQueue() {
       options_.fixed_resolution.value_or(VideoResolution::k1080p);
   applied_width_ = ResolutionWidth(initial);
   applied_height_ = ResolutionHeight(initial);
+  applied_fps_ = options_.fps;
   source_->SetOutputResolution(applied_width_, applied_height_);
   display_ = std::make_unique<DisplaySink>(&env_.clock(), source_.get());
   if (!options_.display_dump_path.empty()) {
@@ -750,30 +806,8 @@ void Harness::BuildOnQueue() {
   send_config.rtp.nack.rtp_history_ms = 1000;
   send_config.rtp.extensions = extensions;
 
-  VideoEncoderConfig encoder_config;
-  encoder_config.codec_type = PayloadStringToCodecType(options_.codec);
-  encoder_config.video_format = SdpVideoFormat(options_.codec);
-  encoder_config.content_type = VideoEncoderConfig::ContentType::kRealtimeVideo;
-  encoder_config.frame_drop_enabled = true;
-  encoder_config.min_transmit_bitrate_bps = 0;
-  encoder_config.max_bitrate_bps = kMax4kPeakBitrateKbps * 1000;
-  encoder_config.number_of_streams = 1;
-  // Resolution follows the multipath quality policy, not encoder QP.
-  encoder_config.is_quality_scaling_allowed = false;
-  VideoStream stream;
-  stream.max_framerate = options_.fps;
-  stream.min_bitrate_bps = 30000;
-  stream.target_bitrate_bps = 2000000;
-  stream.max_bitrate_bps = kMax4kPeakBitrateKbps * 1000;
-  stream.scale_resolution_down_by = 1.0;
-  stream.num_temporal_layers = 1;
-  stream.scalability_mode = ScalabilityMode::kL1T1;
-  stream.active = true;
-  encoder_config.simulcast_layers.push_back(stream);
-  encoder_config.encoder_specific_settings =
-      MakeEncoderSpecificSettings(options_.codec);
   send_stream_ = call_controlled_->CreateVideoSendStream(
-      std::move(send_config), std::move(encoder_config));
+      std::move(send_config), MakeEncoderConfig(options_.fps));
   send_stream_->SetSource(
       source_.get(), DegradationPreference::MAINTAIN_FRAMERATE_AND_RESOLUTION);
 
@@ -853,6 +887,10 @@ void Harness::FetchStreamStats() {
   const Timestamp now = env_.clock().CurrentTime();
   const VideoSendStream::Stats send = send_stream_->GetStats();
   const VideoReceiveStreamInterface::Stats recv = recv_stream_->GetStats();
+  // The receiving endpoint's decode side tells its session how much of
+  // what arrived it actually rendered: the frame health of the picture,
+  // which the wire counters cannot see.
+  controller_->OnRenderedFrames(recv.frames_rendered, now);
   MutexLock lock(&mutex_);
   StreamStatsSample sample;
   sample.time_ms = now.ms();
@@ -915,7 +953,7 @@ void Harness::TeardownOnQueue() {
 
 void Harness::Tick(Timestamp now) {
   const SessionStats stats = controlled_->GetStats();
-  ApplyResolution(stats);
+  ApplyQualityTarget(stats);
   if (now.ms() - last_timeline_ms_ >= kTimelineIntervalMs) {
     RecordTimeline(now, stats);
   }
@@ -924,17 +962,34 @@ void Harness::Tick(Timestamp now) {
   }
 }
 
-void Harness::ApplyResolution(const SessionStats& stats) {
+void Harness::ApplyQualityTarget(const SessionStats& stats) {
   const int width = ResolutionWidth(stats.quality.resolution);
   const int height = ResolutionHeight(stats.quality.resolution);
-  if (width == applied_width_ && height == applied_height_) {
+  const int fps = stats.quality.fps;
+  if (width == applied_width_ && height == applied_height_ &&
+      fps == applied_fps_) {
     return;
   }
+  // Only an fps move goes out as an encoder reconfigure: a resolution move
+  // alone is applied through the capture source, whose next frame makes the
+  // encoder restart once. Reconfiguring for it too would restart the
+  // encoder twice and stretch the switch gap.
+  const bool fps_changed = fps != applied_fps_;
   applied_width_ = width;
   applied_height_ = height;
-  SendTask(queue_.get(), [this, width, height]() {
+  applied_fps_ = fps;
+  // The capture source produces frames at the policy's cadence, and the
+  // encoder is told the same cap: the send pipeline drops what arrives
+  // above it, so both ends have to move together.
+  SendTask(queue_.get(), [this, width, height, fps, fps_changed]() {
     if (source_ != nullptr) {
       source_->SetOutputResolution(width, height);
+      if (fps_changed) {
+        source_->SetFps(fps);
+      }
+    }
+    if (fps_changed && send_stream_ != nullptr) {
+      send_stream_->ReconfigureVideoEncoder(MakeEncoderConfig(fps));
     }
   });
 }
@@ -944,6 +999,9 @@ void Harness::RecordTimeline(Timestamp now, const SessionStats& stats) {
   TimelineSample sample;
   sample.time_ms = now.ms();
   sample.resolution = ResolutionName(stats.quality.resolution);
+  sample.policy_fps = stats.quality.fps;
+  sample.policy_usable_kbps = stats.quality.usable_bandwidth_kbps;
+  sample.policy_bitrate_kbps = stats.quality.bitrate_kbps;
   sample.encoder_target_kbps = stats.encoder_target_kbps;
   sample.aggregate_rate_kbps = stats.aggregate_rate_kbps;
   sample.active_paths = static_cast<int>(stats.active_count);
@@ -955,6 +1013,22 @@ void Harness::RecordTimeline(Timestamp now, const SessionStats& stats) {
       display_->frame_count() > 0
           ? display_->LastFrame().capture_to_display_ms
           : -1;
+  sample.receive_health = stats.policy_receive_health;
+  sample.receive_health_run = stats.policy_receive_health_run;
+  sample.receive_delay_spread_ms = stats.policy_receive_delay_spread_ms;
+  sample.receive_plis = stats.policy_receive_plis;
+  sample.receive_window_frames = stats.policy_receive_window_frames;
+  sample.receive_incomplete = stats.policy_receive_incomplete;
+  sample.receive_decode_ratio = stats.policy_receive_decode_ratio;
+  // The receiver's own delay level: `stats` is the sender's snapshot, whose
+  // reassembler never sees the media, so read the receiving session's.
+  {
+    const ReceiveHealthStats recv_health =
+        controller_->GetStats().receive_health;
+    sample.recv_delay_min_ms = recv_health.delay_min_ms;
+    sample.recv_delay_avg_ms = recv_health.delay_avg_ms;
+    sample.recv_delay_max_ms = recv_health.delay_max_ms;
+  }
   sample.display_fps_1s =
       static_cast<double>(display_->FramesSince(now.ms() - 1000));
   {
@@ -1119,19 +1193,13 @@ HarnessReport Harness::Finalize() {
   {
     std::vector<double> candidate_loss;
     std::vector<double> active_loss;
+    std::vector<double> active_rtt;
     std::vector<int> usable_relay_rtt;
-    bool have_active_rtt = false;
-    int active_rtt_min = 0;
-    int active_rtt_max = 0;
     for (const PathSnapshot& path : controlled.paths) {
       candidate_loss.push_back(path.loss_ratio);
       if (path.active) {
         active_loss.push_back(path.loss_ratio);
-        if (!have_active_rtt || path.rtt_ms < active_rtt_min) {
-          active_rtt_min = path.rtt_ms;
-        }
-        active_rtt_max = std::max(active_rtt_max, path.rtt_ms);
-        have_active_rtt = true;
+        active_rtt.push_back(static_cast<double>(path.rtt_ms));
       }
       if (!path.is_direct && (path.phase == PathPhase::kActive ||
                               path.phase == PathPhase::kReady)) {
@@ -1140,8 +1208,14 @@ HarnessReport Harness::Finalize() {
     }
     report_.selection_loss_median = MedianOf(active_loss);
     report_.candidates_loss_median = MedianOf(candidate_loss);
-    if (have_active_rtt) {
-      report_.selection_rtt_span_ms = active_rtt_max - active_rtt_min;
+    if (!active_rtt.empty()) {
+      report_.active_rtt_min_ms =
+          *std::min_element(active_rtt.begin(), active_rtt.end());
+      report_.active_rtt_max_ms =
+          *std::max_element(active_rtt.begin(), active_rtt.end());
+      report_.active_rtt_median_ms = MedianOf(active_rtt);
+      report_.selection_rtt_span_ms =
+          report_.active_rtt_max_ms - report_.active_rtt_min_ms;
     }
     if (usable_relay_rtt.size() >= 2) {
       report_.candidates_rtt_span_ms =
@@ -1374,6 +1448,7 @@ HarnessReport Harness::Finalize() {
   report_.queue_time_ms_at_end = controlled.scheduler.queue_time_ms;
   report_.reassembler_frames_released = controller.reassembler.frames_released;
   report_.reassembler_frames_complete = controller.reassembler.frames_complete;
+  report_.reassembler_stragglers_passed = controller.reassembler.stragglers_passed;
   report_.reassembler_max_hold_ms = controller.reassembler.max_hold_ms;
   report_.parity_short_groups = controlled.scheduler.parity_short_groups;
   report_.parity_packets_sent = controlled.scheduler.parity_packets;
@@ -1474,17 +1549,24 @@ std::string HarnessReport::SummaryText() const {
   out << line;
   std::snprintf(line, sizeof(line),
                 "candidates: %d relays, rtt %d-%d ms, capacity %d-%d kbps, "
-                "usable rtt span %d ms\n",
+                "usable rtt span %d ms",
                 relay_candidates, candidate_rtt_min_ms, candidate_rtt_max_ms,
                 candidate_capacity_min_kbps, candidate_capacity_max_kbps,
                 candidates_rtt_span_ms);
   out << line;
+  if (direct_candidate_rtt_ms >= 0) {
+    std::snprintf(line, sizeof(line), ", direct rtt %d ms",
+                  direct_candidate_rtt_ms);
+    out << line;
+  }
+  out << "\n";
   std::snprintf(line, sizeof(line),
-                "selection: up to %d active (%d in the first second), rtt "
-                "span %.0f ms, loss median %.3f of %.3f candidates\n",
-                max_active_paths, active_paths_at_connect,
-                selection_rtt_span_ms, selection_loss_median,
-                candidates_loss_median);
+                "selection: up to %d active (%d in the first second), "
+                "active rtt %.0f-%.0f ms (median %.0f, span %.0f ms), "
+                "loss median %.3f of %.3f candidates\n",
+                max_active_paths, active_paths_at_connect, active_rtt_min_ms,
+                active_rtt_max_ms, active_rtt_median_ms, selection_rtt_span_ms,
+                selection_loss_median, candidates_loss_median);
   out << line;
   std::snprintf(line, sizeof(line),
                 "evictions: %d (%d for loss alone)", evictions,
@@ -1504,6 +1586,14 @@ std::string HarnessReport::SummaryText() const {
                   phase.steady_hitches, phase.steady_freezes,
                   phase.steady_max_gap_ms, phase.steady_avg_latency_ms,
                   phase.steady_p95_latency_ms, phase.send_kbps_peak_1s);
+    out << line;
+  }
+  // Where the quality policy settled: the last timeline sample shows the
+  // resolution and the fps the ladder was at when the session ended.
+  if (!timeline.empty()) {
+    std::snprintf(line, sizeof(line), "quality: settled %s @ %d fps (start fps %d)\n",
+                  timeline.back().resolution.c_str(),
+                  timeline.back().policy_fps, fps);
     out << line;
   }
   for (const SwitchCheck& check : switch_checks) {
@@ -1538,10 +1628,11 @@ std::string HarnessReport::SummaryText() const {
   std::snprintf(line, sizeof(line),
                 "queue: %" PRIu64 " packets left (%" PRId64
                 " ms), reassembler: %" PRIu64 " released, %" PRIu64
-                " complete, hold max %" PRId64 " ms\n",
+                " complete, stragglers passed %" PRIu64 ", hold max %" PRId64
+                " ms\n",
                 queued_packets_at_end, queue_time_ms_at_end,
                 reassembler_frames_released, reassembler_frames_complete,
-                reassembler_max_hold_ms);
+                reassembler_stragglers_passed, reassembler_max_hold_ms);
   out << line;
   std::snprintf(line, sizeof(line),
                 "decode: %" PRIu32 " decoded (%" PRIu32
@@ -1594,6 +1685,12 @@ std::string HarnessReport::ToJson() const {
   AppendJsonField(&json, "real_time", real_time);
   AppendJsonField(&json, "wall_clock_ms", wall_clock_ms);
   AppendJsonField(&json, "fps", fps);
+  AppendJsonField(&json, "fps_adaptation", fps_adaptation);
+  // What the quality policy settled on, from the last timeline sample.
+  AppendJsonField(&json, "policy_resolution",
+                  timeline.empty() ? std::string() : timeline.back().resolution);
+  AppendJsonField(&json, "policy_fps",
+                  timeline.empty() ? 0 : timeline.back().policy_fps);
   AppendJsonField(&json, "duration_ms", duration_ms);
   AppendJsonField(&json, "loss_ratio", loss_ratio);
   AppendJsonField(&json, "max_rtt_ms", max_rtt_ms);
@@ -1604,6 +1701,7 @@ std::string HarnessReport::ToJson() const {
                   candidate_capacity_min_kbps);
   AppendJsonField(&json, "candidate_capacity_max_kbps",
                   candidate_capacity_max_kbps);
+  AppendJsonField(&json, "direct_candidate_rtt_ms", direct_candidate_rtt_ms);
   AppendJsonField(&json, "candidates_rtt_span_ms", candidates_rtt_span_ms);
   AppendJsonField(&json, "connect_at_ms", connect_at_ms);
   AppendJsonField(&json, "first_path_ready_ms", first_path_ready_ms);
@@ -1613,6 +1711,9 @@ std::string HarnessReport::ToJson() const {
   AppendJsonField(&json, "active_paths_at_connect", active_paths_at_connect);
   AppendJsonField(&json, "max_active_paths", max_active_paths);
   AppendJsonField(&json, "selection_rtt_span_ms", selection_rtt_span_ms);
+  AppendJsonField(&json, "active_rtt_min_ms", active_rtt_min_ms);
+  AppendJsonField(&json, "active_rtt_median_ms", active_rtt_median_ms);
+  AppendJsonField(&json, "active_rtt_max_ms", active_rtt_max_ms);
   AppendJsonField(&json, "selection_loss_median", selection_loss_median);
   AppendJsonField(&json, "candidates_loss_median", candidates_loss_median);
   AppendJsonField(&json, "evictions", evictions);
@@ -1634,6 +1735,9 @@ std::string HarnessReport::ToJson() const {
     std::string item = "{";
     AppendJsonField(&item, "time_ms", sample.time_ms);
     AppendJsonField(&item, "resolution", sample.resolution);
+    AppendJsonField(&item, "policy_fps", sample.policy_fps);
+    AppendJsonField(&item, "policy_usable_kbps", sample.policy_usable_kbps);
+    AppendJsonField(&item, "policy_bitrate_kbps", sample.policy_bitrate_kbps);
     AppendJsonField(&item, "encoder_target_kbps", sample.encoder_target_kbps);
     AppendJsonField(&item, "aggregate_rate_kbps", sample.aggregate_rate_kbps);
     AppendJsonField(&item, "active_paths", sample.active_paths);
@@ -1647,6 +1751,17 @@ std::string HarnessReport::ToJson() const {
     AppendJsonField(&item, "probe_kbps_1s", sample.probe_kbps_1s);
     AppendJsonField(&item, "display_fps_1s", sample.display_fps_1s);
     AppendJsonField(&item, "frame_latency_ms", sample.frame_latency_ms);
+    AppendJsonField(&item, "receive_health", sample.receive_health);
+    AppendJsonField(&item, "receive_health_run", sample.receive_health_run);
+    AppendJsonField(&item, "receive_delay_spread_ms",
+                    sample.receive_delay_spread_ms);
+    AppendJsonField(&item, "receive_plis", sample.receive_plis);
+    AppendJsonField(&item, "receive_window_frames", sample.receive_window_frames);
+    AppendJsonField(&item, "receive_incomplete", sample.receive_incomplete);
+    AppendJsonField(&item, "receive_decode_ratio", sample.receive_decode_ratio);
+    AppendJsonField(&item, "recv_delay_min_ms", sample.recv_delay_min_ms);
+    AppendJsonField(&item, "recv_delay_avg_ms", sample.recv_delay_avg_ms);
+    AppendJsonField(&item, "recv_delay_max_ms", sample.recv_delay_max_ms);
     AppendJsonField(&item, "path_loss", sample.path_loss);
     AppendJsonField(&item, "erasure_design_loss", sample.erasure_design_loss);
     AppendJsonField(&item, "encoder_bitrate_kbps", sample.encoder_bitrate_kbps);
@@ -2069,6 +2184,7 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     std::optional<int> fps;
     std::optional<int> duration_ms;
     bool real_time = false;
+    bool fixed_fps = false;
     std::optional<double> loss;
     std::optional<int> relays;
     bool no_direct = false;
@@ -2081,6 +2197,7 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     std::optional<int> min_capacity_kbps;
     std::optional<int> max_capacity_kbps;
     std::optional<int> max_rtt_ms;
+    std::optional<std::pair<int, int>> relay_rtt_band_ms;
     std::optional<uint32_t> seed;
     bool dump = false;
     int dump_fps = 2;
@@ -2112,6 +2229,8 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
       }
       flags.codec = value;
     } else if (ConsumeValue(args, i, "--fps", &value)) {
+      // Starting capture/encode framerate: the quality policy's fps ladder
+      // adapts away from it at runtime and never above it.
       int64_t number = 0;
       if (!ParseInt(value, &number) || number < 1 || number > 120) {
         std::fprintf(stderr, "--fps must be in [1, 120]\n");
@@ -2127,6 +2246,9 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
       flags.duration_ms = static_cast<int>(number);
     } else if (arg == "--real_time") {
       flags.real_time = true;
+    } else if (arg == "--fixed_fps") {
+      // Control runs: no fps ladder, the framerate stays at --fps.
+      flags.fixed_fps = true;
     } else if (ConsumeValue(args, i, "--loss", &value)) {
       double number = 0;
       if (!ParseDouble(value, &number) || number < 0.0 || number > 0.5) {
@@ -2155,7 +2277,8 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
         const std::optional<VideoResolution> resolution =
             ParseResolutionName(value);
         if (!resolution.has_value()) {
-          std::fprintf(stderr, "--fixed must be 1080p, 1440p, 4k or none\n");
+          std::fprintf(stderr, "--fixed must be 720p, 1080p, 1440p, 4k or "
+                               "none\n");
           return 2;
         }
         flags.fixed = resolution;
@@ -2195,6 +2318,23 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
         return 2;
       }
       flags.max_rtt_ms = static_cast<int>(number);
+    } else if (ConsumeValue(args, i, "--relay_rtt_ms", &value)) {
+      // MIN:MAX, both inclusive: every relay candidate RTT is drawn from
+      // this closed interval.
+      const size_t colon = value.find(':');
+      int64_t min_rtt = 0;
+      int64_t max_rtt = 0;
+      if (colon == std::string::npos ||
+          !ParseInt(value.substr(0, colon), &min_rtt) ||
+          !ParseInt(value.substr(colon + 1), &max_rtt) || min_rtt < 2 ||
+          min_rtt > max_rtt || max_rtt > 5000) {
+        std::fprintf(stderr,
+                     "--relay_rtt_ms must be MIN:MAX with 2 <= MIN <= MAX "
+                     "<= 5000\n");
+        return 2;
+      }
+      flags.relay_rtt_band_ms = {static_cast<int>(min_rtt),
+                                 static_cast<int>(max_rtt)};
     } else if (ConsumeValue(args, i, "--seed", &value)) {
       int64_t number = 0;
       if (!ParseInt(value, &number) || number < 0) {
@@ -2273,6 +2413,9 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     if (flags.real_time) {
       options.real_time = true;
     }
+    if (flags.fixed_fps) {
+      options.fixed_fps = true;
+    }
     if (flags.loss.has_value()) {
       options.loss_ratio = *flags.loss;
     }
@@ -2307,6 +2450,14 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     }
     if (flags.max_rtt_ms.has_value()) {
       options.max_rtt_ms = *flags.max_rtt_ms;
+    }
+    if (flags.relay_rtt_band_ms.has_value()) {
+      if (flags.max_rtt_ms.has_value()) {
+        std::fprintf(stderr, "--relay_rtt_ms and --max_rtt_ms cannot be "
+                             "combined\n");
+        return 2;
+      }
+      options.relay_rtt_band_ms = flags.relay_rtt_band_ms;
     }
     if (flags.min_capacity_kbps.has_value() &&
         flags.max_capacity_kbps.has_value() &&

@@ -215,7 +215,7 @@ class Harness {
   void TeardownOnQueue();
   // Main thread.
   void Tick(Timestamp now);
-  void ApplyResolution(const SessionStats& stats);
+  void ApplyQualityTarget(const SessionStats& stats);
   void RecordTimeline(Timestamp now, const SessionStats& stats);
   void RecordPaths(Timestamp now, const SessionStats& stats);
   // Queue.
@@ -225,6 +225,11 @@ class Harness {
   void AddCheck(const std::string& name,
                 bool passed,
                 const std::string& detail);
+
+  // The encoder config of one (re)configuration: everything the send stream
+  // was built with, at `max_framerate`. A fps step of the quality policy
+  // goes out as a reconfigure with a new cap.
+  VideoEncoderConfig MakeEncoderConfig(int max_framerate) const;
 
   const HarnessOptions options_;
   std::unique_ptr<TimeController> time_controller_;
@@ -255,6 +260,7 @@ class Harness {
   RepeatingTaskHandle stream_stats_task_;
   int applied_width_ = 0;
   int applied_height_ = 0;
+  int applied_fps_ = 0;
   int64_t connect_at_ms_ = -1;
   int64_t last_timeline_ms_ = -1;
   int64_t last_paths_ms_ = -1;

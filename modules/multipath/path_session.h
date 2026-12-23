@@ -94,12 +94,36 @@ struct SessionStats {
   std::vector<PathWireStats> wire;
   SchedulerStats scheduler;
   ReassemblerStats reassembler;
+  // Derived frame health of this endpoint's own reassembler over its
+  // sliding window. Real on the endpoint that receives the media, an empty
+  // window (share 1, no frames) on the one that sends it.
+  ReceiveHealthStats receive_health;
+  // Picture loss requests this endpoint's own decoder made (RTCP PLI/FIR),
+  // cumulative and inside the health window. A stream the decoder cannot
+  // keep whole asks for keyframes continuously; a stream it can decode
+  // almost never does.
+  uint64_t picture_loss_requests = 0;
+  uint32_t picture_loss_window = 0;
+  // Share of the frames released to the RTP stack inside the window that
+  // the decoder rendered (OnRenderedFrames feed). -1 until the feed
+  // produced a window with frames in it.
+  double decode_health_ratio = -1.0;
   ControlInputStats input;
   int aggregate_rate_kbps = 0;
   int encoder_target_kbps = 0;
   int media_rate_cap_kbps = 0;
   QualityTarget quality;
   std::vector<QualityChange> quality_changes;
+  // The frame health the quality policy reads on this tick: what the peer
+  // reported, on the media sender. Share -1 until the first report that
+  // carried frames.
+  double policy_receive_health = -1.0;
+  uint32_t policy_receive_health_run = 0;
+  int64_t policy_receive_delay_spread_ms = 0;
+  uint32_t policy_receive_plis = 0;
+  uint32_t policy_receive_window_frames = 0;
+  uint32_t policy_receive_incomplete = 0;
+  double policy_receive_decode_ratio = -1.0;
   double erasure_loss = 0;
   double path_loss = 0;
   TimeDelta round_trip_time = TimeDelta::Zero();
@@ -110,6 +134,10 @@ struct SessionStats {
   Timestamp first_path_ready = Timestamp::MinusInfinity();
   uint64_t rtcp_received = 0;
   uint64_t rtcp_duplicates = 0;
+  // Repair requests received from the peer: RTCP generic NACKs and
+  // PLI/FIR key frame requests.
+  uint64_t nack_received = 0;
+  uint64_t pli_received = 0;
 };
 
 struct MultipathSessionConfig {
@@ -199,6 +227,18 @@ class MultipathSession : public Transport,
   double LossRatio() const override;
   TimeDelta RoundTripTime() const override;
 
+  // The receiving endpoint's decode side, feeding its render counter
+  // (cumulative frames the decoder rendered). The wire counters cannot see
+  // the one failure that matters - frames that arrive complete and on time
+  // and are still not shown - because that verdict happens in the frame
+  // buffer and the decoder, one layer above this session. Whoever builds
+  // the receiving Call owns that truth and reports it here; in the test
+  // harness that is the receive stream's `frames_rendered`, sampled every
+  // 250 ms. The session windows it against the frames it released to the
+  // RTP stack and reports the ratio to the peer in the health message.
+  // Safe to call from any thread.
+  void OnRenderedFrames(uint64_t cumulative_rendered, Timestamp now);
+
   // Snapshot for logging and tests, safe to call from any thread.
   SessionStats GetStats() const;
   // Latency samples of received control input (arrival minus send time),
@@ -260,6 +300,20 @@ class MultipathSession : public Transport,
                std::span<const uint8_t> payload,
                Timestamp arrival);
   void OnInputAck(std::span<const uint8_t> payload);
+  // Counts the picture loss requests (RTCP PLI/FIR) of one RTCP compound
+  // the local decoder sent, and remembers when they happened for the
+  // health window.
+  void CountPictureLoss(std::span<const uint8_t> packet, Timestamp now);
+  // Counts NACK and PLI packets of one RTCP compound we received from the
+  // peer: the repair requests the media sender's side can see.
+  void CountRtcpFeedback(std::span<const uint8_t> packet);
+  // Requests still inside the health window, pruning the ones that aged
+  // out.
+  uint64_t PictureLossWindow(Timestamp now);
+  // Share of the window's released frames the decoder rendered, from the
+  // OnRenderedFrames feed; -1 while there is no feed or no window worth
+  // judging.
+  double DecodeHealthRatio(Timestamp now);
   void DeliverRtp(std::span<const uint8_t> rtp,
                   Timestamp arrival,
                   bool recovered);
@@ -306,6 +360,29 @@ class MultipathSession : public Transport,
   std::unordered_map<uint64_t, int64_t> rtcp_seen_;
   uint64_t rtcp_received_ = 0;
   uint64_t rtcp_duplicates_ = 0;
+
+  // Picture loss requests of this endpoint's decoder: cumulative count and
+  // the arrival times inside the health window, pruned when read.
+  uint64_t pli_count_ = 0;
+  std::deque<Timestamp> pli_times_;
+
+  // Repair requests received from the peer (RTCP), cumulative: generic
+  // NACKs and PLI/FIR key frame requests.
+  uint64_t nack_received_ = 0;
+  uint64_t pli_received_ = 0;
+
+  // Decode side health (OnRenderedFrames): samples of the app's cumulative
+  // rendered counter against the reassembler's cumulative release counter,
+  // pruned to the health window when read. `rendered_since_` guards
+  // against an app that restarts its counter.
+  struct DecodeHealthSample {
+    int64_t time_ms;
+    uint64_t released;
+    uint64_t rendered;
+  };
+  std::deque<DecodeHealthSample> decode_health_;
+  bool have_render_feed_ = false;
+  uint64_t rendered_since_ = 0;
 
   // Encoder target with scheduler queue pushback.
   double queue_time_ewma_ms_ = 0;
