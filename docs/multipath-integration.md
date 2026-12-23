@@ -210,6 +210,16 @@ LeaseClient client(client_config, &server /*你的 LeaseServer*/, &pool);
 `PathController` 内部持有 `QualityController`，按可用带宽在
 720p → 1080p → 1440p → 4K 的阶梯上选择分辨率，并在预算不足时沿
 60 → 50 → 40 → 30 → 25 → 20 fps 的阶梯降帧率（20 fps 是硬底），带迟滞。
+两条对称的规则约束升档：
+
+- **升分辨率要按 `start_fps` 定价**：预算付不起下一档在起始帧率下的需求
+  （`FpsNeedKbps(下一档, start_fps)`）就不升档。否则一次升档会让帧率阶梯
+  往下走——采集帧率在没有带宽问题的网络条件下下降。4K 档另按
+  `transmitted_peak_kbps`（默认 40 Mbps 的发送峰值）定价。
+- **降帧率档带 250 ms 停留**（`fps_down_dwell_ms`）：码率立即跟随预算，
+  但换档是编码器重启（关键帧突发），探针抖动造成的瞬时低预算不该触发它。
+  当预算同时跌破分辨率档的 margin（真崩溃）时不等停留，立即降帧率。
+
 调用方唯一能给的开关都在 `PathControllerConfig::quality`
 （`QualityControllerConfig`）里：
 
@@ -223,6 +233,9 @@ LeaseClient client(client_config, &server /*你的 LeaseServer*/, &pool);
 调整采集分辨率与编码器配置；码率本身不用你管，`MultipathRateSource` 已经
 把它送进 `Call`。分辨率/高度换算用模块提供的 `ResolutionWidth` /
 `ResolutionHeight` / `ResolutionName`（`quality_policy.h`）。
+帧率档的每次变化都记录在 `SessionStats::fps_changes` 里
+（时间、from→to、当时的可用带宽与预算）：降帧率在线上不可见，报告里
+必须能查到它为什么降。
 
 ### 5.2 纠错（FEC）
 

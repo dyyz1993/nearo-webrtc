@@ -228,6 +228,13 @@ class PathScheduler {
     double bucket = 0.0;
     int64_t last_refill_ms = 0;
     int64_t down_until_ms = 0;  // Send failed: retry media after this time.
+    // When this path last carried a media or parity packet. A path that
+    // has not carried any for a while is probing an idle link, and its
+    // probe padding may drain the whole bucket: the half bucket the
+    // padding stops at otherwise reserves room for media, of which an
+    // idle path has none - and a connect probe of a fresh path would
+    // never get its step out inside the step duration.
+    int64_t last_media_ms = -1;
   };
 
   struct Group {

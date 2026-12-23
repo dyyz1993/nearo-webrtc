@@ -26,70 +26,14 @@
 #include "api/units/timestamp.h"
 #include "modules/multipath/multipath_protocol.h"
 #include "modules/multipath/path_session.h"
+#include "modules/multipath/testing/harness_network.h"
+#include "modules/multipath/testing/simulated_path_types.h"
 #include "rtc_base/buffer.h"
 #include "system_wrappers/include/clock.h"
 
 namespace webrtc {
 namespace multipath {
 namespace testing {
-
-// One direction of a simulated path.
-struct SimulatedLinkConfig {
-  // Bottleneck rate of the link.
-  int capacity_kbps = 5000;
-  // Propagation delay.
-  int base_delay_ms = 25;
-  // Extra delay drawn uniformly from [0, jitter_ms].
-  int jitter_ms = 2;
-  // Independent per packet loss.
-  double loss_ratio = 0.0;
-  // A lost packet is followed by this many more lost packets (burst loss).
-  int loss_burst_packets = 0;
-  // Queuing delay a packet may reach before it is dropped (tail drop).
-  int queue_limit_ms = 300;
-  // false turns the link into a blackhole: packets are taken and dropped.
-  bool up = true;
-};
-
-struct SimulatedPathConfig {
-  std::string id;
-  bool is_direct = false;
-  SimulatedLinkConfig a_to_b;  // Controlled side to controller side.
-  SimulatedLinkConfig b_to_a;  // Control input and feedback.
-};
-
-enum class WireDirection { kAToB, kBToA };
-enum class WireEventKind { kSent, kDelivered, kLost, kQueueDropped };
-
-struct WireEvent {
-  Timestamp time;
-  std::string path;
-  WireDirection direction;
-  WireEventKind kind;
-  PathFrameType type = PathFrameType::kProbe;
-  // RTP payload type for kRtp events, -1 otherwise.
-  int rtp_payload_type = -1;
-  size_t bytes = 0;
-  // Queuing delay the packet saw in the link (and shared) queues.
-  int64_t queue_delay_ms = 0;
-};
-
-struct SimulatedPathMetrics {
-  std::string id;
-  // Controlled side to controller side.
-  uint64_t a_to_b_sent = 0;
-  uint64_t a_to_b_delivered = 0;
-  uint64_t a_to_b_lost = 0;
-  uint64_t a_to_b_queue_dropped = 0;
-  uint64_t a_to_b_bytes = 0;
-  // Controller side to controlled side.
-  uint64_t b_to_a_sent = 0;
-  uint64_t b_to_a_delivered = 0;
-  uint64_t b_to_a_lost = 0;
-  int64_t max_queue_delay_ms = 0;
-  int64_t queue_delay_sum_ms = 0;
-  uint64_t queue_delay_samples = 0;
-};
 
 // Packet level simulation of the candidate paths between the two endpoints
 // of a multipath session.
@@ -103,7 +47,7 @@ struct SimulatedPathMetrics {
 //
 // Everything runs on `queue`. The random draws come from one seeded
 // generator, so a scenario is reproducible.
-class SimulatedPathNetwork {
+class SimulatedPathNetwork : public HarnessNetwork {
  public:
   struct Config {
     TaskQueueBase* queue = nullptr;
@@ -114,41 +58,42 @@ class SimulatedPathNetwork {
   explicit SimulatedPathNetwork(Config config);
   ~SimulatedPathNetwork();
 
-  void AddPath(const SimulatedPathConfig& path);
+  void AddPath(const SimulatedPathConfig& path) override;
   // Paths in `path_ids` share one more queue (controlled to controller
   // direction) of `capacity_kbps`.
   void AddSharedBottleneck(const std::string& name,
                            int capacity_kbps,
-                           const std::vector<std::string>& path_ids);
+                           const std::vector<std::string>& path_ids) override;
   void SetEndpoints(MultipathSession* controlled,
-                    MultipathSession* controller);
+                    MultipathSession* controller) override;
 
   // `PathLink` for each endpoint's session.
-  PathLink* controlled_link() { return &controlled_link_; }
-  PathLink* controller_link() { return &controller_link_; }
+  PathLink* controlled_link() override { return &controlled_link_; }
+  PathLink* controller_link() override { return &controller_link_; }
 
   // Called for every packet that is sent, delivered or dropped, on `queue`.
-  void set_tap(std::function<void(const WireEvent&)> tap) {
+  void set_tap(std::function<void(const WireEvent&)> tap) override {
     tap_ = std::move(tap);
   }
 
   // Scenario hooks, all on `queue`.
-  void SetCapacity(const std::string& path_id, int kbps);
-  void SetLoss(const std::string& path_id, double loss_ratio);
+  void SetCapacity(const std::string& path_id, int kbps) override;
+  void SetLoss(const std::string& path_id, double loss_ratio) override;
   void SetBurstLoss(const std::string& path_id,
                     double loss_ratio,
                     int burst_packets);
   void SetDelay(const std::string& path_id, int base_delay_ms);
   void SetJitter(const std::string& path_id, int jitter_ms);
-  void SetUp(const std::string& path_id, bool up);
-  void SetSharedBottleneckCapacity(const std::string& name, int kbps);
+  void SetUp(const std::string& path_id, bool up) override;
+  void SetSharedBottleneckCapacity(const std::string& name, int kbps) override;
   // Applies `edit` to both directions of every path.
-  void EditAllPaths(const std::function<void(SimulatedLinkConfig&)>& edit);
+  void EditAllPaths(
+      const std::function<void(SimulatedLinkConfig&)>& edit) override;
 
   // Both directions of one path, in the order (a_to_b, b_to_a).
   std::vector<SimulatedLinkConfig> GetLinkConfig(
       const std::string& path_id) const;
-  std::vector<SimulatedPathMetrics> GetMetrics() const;
+  std::vector<SimulatedPathMetrics> GetMetrics() const override;
 
  private:
   struct Packet {

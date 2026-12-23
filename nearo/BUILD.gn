@@ -1,0 +1,27 @@
+# Copyright (c) 2026 The WebRTC project authors. All Rights Reserved.
+#
+# Use of this source code is governed by a BSD-style license
+# that can be found in the LICENSE file in the root of the source
+# tree. An additional intellectual property grant can be found
+# in the file PATENTS in the same directory.
+
+import("../webrtc.gni")
+
+# Production pieces of the nearo multipath stack that are not part of the
+# transport itself: the real UDP path link the sessions send and receive
+# datagrams over. Test only pieces stay in modules/multipath/testing.
+rtc_library("nearo_udp_path_link") {
+  sources = [
+    "transport/udp_path_link.cc",
+    "transport/udp_path_link.h",
+  ]
+  deps = [
+    "../api/task_queue:pending_task_safety_flag",
+    "../api/units:timestamp",
+    "../modules/multipath",
+    "../rtc_base:checks",
+    "../rtc_base:logging",
+    "../rtc_base:socket_address",
+    "../rtc_base:stringutils",
+  ]
+}

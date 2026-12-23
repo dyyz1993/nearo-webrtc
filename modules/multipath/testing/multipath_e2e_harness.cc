@@ -8,7 +8,9 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <arpa/inet.h>
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -249,7 +251,7 @@ ScenarioEvent SharedBottleneckEvent(int64_t at_ms,
   event.at_ms = at_ms;
   event.label = label;
   event.expect_resolution = expect;
-  event.action = [kbps](SimulatedPathNetwork& network) {
+  event.action = [kbps](HarnessNetwork& network) {
     network.SetSharedBottleneckCapacity("uplink", kbps);
   };
   return event;
@@ -468,6 +470,7 @@ Harness::Harness(const HarnessOptions& options)
   }
   report_.scenario = options_.name;
   report_.codec = options_.codec;
+  report_.wire = options_.wire;
   report_.real_time = options_.real_time;
   report_.fps = options_.fps;
   report_.fps_adaptation = !options_.fixed_fps;
@@ -583,8 +586,16 @@ MakeEncoderSpecificSettings(const std::string& codec) {
 }
 
 void Harness::BuildOnQueue() {
-  network_ = std::make_unique<SimulatedPathNetwork>(
-      SimulatedPathNetwork::Config{queue_.get(), &env_.clock(), options_.seed});
+  if (options_.wire == "udp") {
+    network_ = std::make_unique<UdpHarnessNetwork>(
+        UdpHarnessNetwork::Config{queue_.get(),
+                                  static_cast<uint16_t>(options_.udp_port_base),
+                                  options_.udp_remote_ip});
+  } else {
+    network_ = std::make_unique<SimulatedPathNetwork>(
+        SimulatedPathNetwork::Config{queue_.get(), &env_.clock(),
+                                     options_.seed});
+  }
   std::mt19937 rng(options_.seed * 7919u + 13u);
 
   // The candidate relays: about twenty, every one in the 2-10 Mbps band.
@@ -595,12 +606,21 @@ void Harness::BuildOnQueue() {
   std::vector<Candidate> candidates;
   const uint32_t capacity_span = static_cast<uint32_t>(
       options_.max_capacity_kbps - options_.min_capacity_kbps + 1);
+  // On the udp wire the delay is whatever the wire gives the path's port;
+  // the run script uses three tiers keyed on the path index (netem, or the
+  // link shaper of nearo/deploy). Candidate i sits in tier i % 3.
+  constexpr std::array<int, 3> kUdpTierRttMs = {200, 250, 300};
   for (int i = 0; i < options_.relay_count; ++i) {
     Candidate candidate;
     candidate.id = RelayId(i);
     candidate.capacity_kbps =
         options_.min_capacity_kbps + static_cast<int>(rng() % capacity_span);
-    if (options_.relay_rtt_band_ms.has_value()) {
+    if (options_.wire == "udp") {
+      // A real socket has no capacity a run can report, and its delay is
+      // the tier of its port on the wire.
+      candidate.capacity_kbps = 0;
+      candidate.rtt_ms = kUdpTierRttMs[i % 3];
+    } else if (options_.relay_rtt_band_ms.has_value()) {
       // A uniform draw over the closed [min, max] interval: every relay
       // sits inside the band, endpoints included as draws, no tiering.
       const int min_rtt = options_.relay_rtt_band_ms->first;
@@ -641,8 +661,12 @@ void Harness::BuildOnQueue() {
     Candidate direct;
     direct.id = kDirectPathId;
     direct.is_direct = true;
-    direct.capacity_kbps = 3000 + static_cast<int>(rng() % 2000);
-    direct.rtt_ms = 28 + static_cast<int>(rng() % 10);
+    direct.capacity_kbps = options_.wire == "udp"
+                               ? 0
+                               : 3000 + static_cast<int>(rng() % 2000);
+    direct.rtt_ms = options_.wire == "udp"
+                        ? kUdpTierRttMs[0]
+                        : 28 + static_cast<int>(rng() % 10);
     report_.direct_candidate_rtt_ms = direct.rtt_ms;
     candidates.push_back(direct);
   }
@@ -735,6 +759,9 @@ void Harness::BuildOnQueue() {
     controller_->AddCandidatePath(candidate.id, candidate.is_direct);
   }
   network_->SetEndpoints(controlled_.get(), controller_.get());
+  // The udp wire spawns its receive threads here; the simulation is a no
+  // op.
+  network_->Start();
 
   // The Calls. The controlled side's call is told its bitrate by the
   // multipath controller instead of the single path bandwidth estimator.
@@ -943,6 +970,9 @@ void Harness::TeardownOnQueue() {
   recv_rtcp_transport_.reset();
   controlled_->Stop();
   controller_->Stop();
+  // The udp wire stops before the network object goes away, and after the
+  // sessions: nothing sends anymore, and its tasks are dropped.
+  network_->Stop();
   call_controlled_.reset();
   call_controller_.reset();
   controlled_.reset();
@@ -1150,6 +1180,15 @@ HarnessReport Harness::Finalize() {
     video_packets_lost = static_cast<int64_t>(video_packets_lost_);
     first_media_path = first_media_path_;
   }
+  if (options_.wire == "udp") {
+    // The udp wire has no per packet ledger: the loss is what the peer's
+    // reports say about this endpoint's sends, summed over the paths.
+    uint64_t reported_lost = 0;
+    for (const PathWireStats& wire : controller.wire) {
+      reported_lost += wire.lost_packets;
+    }
+    video_packets_lost = static_cast<int64_t>(reported_lost);
+  }
 
   // Shift the recorded times onto the report time base.
   report_.network_changes = network_changes_;
@@ -1277,6 +1316,18 @@ HarnessReport Harness::Finalize() {
       break;
     }
     report_.switches.push_back(sw);
+  }
+
+  // The fps rungs the policy gave up or climbed, with the budget that
+  // decided each one.
+  for (const FpsChange& change : controlled.fps_changes) {
+    FpsRungChange rung;
+    rung.at_ms = RelativeMs(change.at, epoch);
+    rung.from = change.from;
+    rung.to = change.to;
+    rung.usable_kbps = change.usable_kbps;
+    rung.budget_kbps = change.budget_kbps;
+    report_.fps_changes.push_back(rung);
   }
 
   // Phases: stretches of constant displayed resolution, with the steadiness
@@ -1538,9 +1589,10 @@ std::string HarnessReport::SummaryText() const {
           ? 0.0
           : (timeline.back().time_ms - timeline.front().time_ms) / 1000.0;
   std::snprintf(line, sizeof(line),
-                "=== %s (%s, %s, %.1f s session, %.1f s wall clock) ===\n",
+                "=== %s (%s, %s%s, %.1f s session, %.1f s wall clock) ===\n",
                 scenario.c_str(), codec.c_str(),
-                real_time ? "real time" : "simulated time", session_s,
+                real_time ? "real time" : "simulated time",
+                wire == "udp" ? ", udp wire" : "", session_s,
                 wall_clock_ms / 1000.0);
   out << line;
   std::snprintf(line, sizeof(line),
@@ -1596,6 +1648,14 @@ std::string HarnessReport::SummaryText() const {
     std::snprintf(line, sizeof(line), "quality: settled %s @ %d fps (start fps %d)\n",
                   timeline.back().resolution.c_str(),
                   timeline.back().policy_fps, fps);
+    out << line;
+  }
+  for (const FpsRungChange& rung : fps_changes) {
+    std::snprintf(line, sizeof(line),
+                  "  fps rung %8" PRId64 " ms: %3d -> %3d (usable %d kbps, "
+                  "budget %d kbps)\n",
+                  rung.at_ms, rung.from, rung.to, rung.usable_kbps,
+                  rung.budget_kbps);
     out << line;
   }
   for (const SwitchCheck& check : switch_checks) {
@@ -1684,6 +1744,7 @@ std::string HarnessReport::ToJson() const {
   std::string json = "{";
   AppendJsonField(&json, "scenario", scenario);
   AppendJsonField(&json, "codec", codec);
+  AppendJsonField(&json, "wire", wire);
   AppendJsonField(&json, "real_time", real_time);
   AppendJsonField(&json, "wall_clock_ms", wall_clock_ms);
   AppendJsonField(&json, "fps", fps);
@@ -1854,6 +1915,24 @@ std::string HarnessReport::ToJson() const {
   }
   json += "]";
 
+  AppendJsonKey(&json, "fps_changes");
+  json += "[";
+  for (size_t i = 0; i < fps_changes.size(); ++i) {
+    const FpsRungChange& rung = fps_changes[i];
+    std::string item = "{";
+    AppendJsonField(&item, "at_ms", rung.at_ms);
+    AppendJsonField(&item, "from", rung.from);
+    AppendJsonField(&item, "to", rung.to);
+    AppendJsonField(&item, "usable_kbps", rung.usable_kbps);
+    AppendJsonField(&item, "budget_kbps", rung.budget_kbps);
+    item += "}";
+    if (i > 0) {
+      json += ",";
+    }
+    json += item;
+  }
+  json += "]";
+
   AppendJsonKey(&json, "phases");
   json += "[";
   for (size_t i = 0; i < phases.size(); ++i) {
@@ -2011,12 +2090,19 @@ bool BuildScenario(const std::string& name, HarnessOptions* options) {
     options->codec = name == "vp8" ? "VP8" : "AV1";
     options->shared_bottleneck_kbps = 9000;
     options->duration_ms = 20000;
+    // The down cut leaves 12000 kbps on the shared bottleneck: the rung
+    // the display settles on after the cut is the one the honest budget
+    // sustains, and at 9000 a VP8 stream's parity overhead puts that rung
+    // at 720p, below the 1080p the switch check expects the display to
+    // hold. (Before the capacity estimates measured what the paths carry,
+    // floor clamped estimates inflated every aggregate past this cut and
+    // the display parked above 1080p.)
     options->events = {
         SharedBottleneckEvent(6000, "sweep-up-1440p", 15000,
                               VideoResolution::k1440p),
         SharedBottleneckEvent(12000, "sweep-up-4k", 30000,
                               VideoResolution::k4k),
-        SharedBottleneckEvent(16000, "sweep-down-1080p", 9000,
+        SharedBottleneckEvent(16000, "sweep-down-1080p", 12000,
                               VideoResolution::k1080p),
     };
     return true;
@@ -2112,7 +2198,7 @@ bool ParseEventFlag(const std::string& text, ScenarioEvent* event) {
   event->label = "cli-" + kind + "-" + std::to_string(at_ms);
   if (kind == "up" || kind == "down") {
     const bool up = kind == "up";
-    event->action = [path, up](SimulatedPathNetwork& network) {
+    event->action = [path, up](HarnessNetwork& network) {
       if (path == "*") {
         network.EditAllPaths(
             [up](SimulatedLinkConfig& link) { link.up = up; });
@@ -2128,7 +2214,7 @@ bool ParseEventFlag(const std::string& text, ScenarioEvent* event) {
   }
   if (kind == "capacity") {
     const int kbps = static_cast<int>(number);
-    event->action = [path, kbps](SimulatedPathNetwork& network) {
+    event->action = [path, kbps](HarnessNetwork& network) {
       if (path == "*") {
         network.EditAllPaths([kbps](SimulatedLinkConfig& link) {
           link.capacity_kbps = kbps;
@@ -2140,7 +2226,7 @@ bool ParseEventFlag(const std::string& text, ScenarioEvent* event) {
     return true;
   }
   if (kind == "loss") {
-    event->action = [path, number](SimulatedPathNetwork& network) {
+    event->action = [path, number](HarnessNetwork& network) {
       if (path == "*") {
         network.EditAllPaths([number](SimulatedLinkConfig& link) {
           link.loss_ratio = number;
@@ -2154,7 +2240,7 @@ bool ParseEventFlag(const std::string& text, ScenarioEvent* event) {
   if (kind == "shared") {
     const int kbps = static_cast<int>(number);
     const std::string name = path == "*" ? "uplink" : path;
-    event->action = [name, kbps](SimulatedPathNetwork& network) {
+    event->action = [name, kbps](HarnessNetwork& network) {
       network.SetSharedBottleneckCapacity(name, kbps);
     };
     return true;
@@ -2186,6 +2272,9 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     std::optional<int> fps;
     std::optional<int> duration_ms;
     bool real_time = false;
+    std::string wire = "sim";
+    int udp_port_base = 43008;
+    std::string udp_remote_ip = "127.0.0.1";
     bool fixed_fps = false;
     std::optional<double> loss;
     std::optional<int> relays;
@@ -2344,6 +2433,27 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
         return 2;
       }
       flags.seed = static_cast<uint32_t>(number);
+    } else if (ConsumeValue(args, i, "--wire", &value)) {
+      if (value != "sim" && value != "udp") {
+        std::fprintf(stderr, "--wire must be sim or udp, not '%s'\n",
+                     value.c_str());
+        return 2;
+      }
+      flags.wire = value;
+    } else if (ConsumeValue(args, i, "--udp_port_base", &value)) {
+      int64_t number = 0;
+      if (!ParseInt(value, &number) || number < 1024 || number > 65000) {
+        std::fprintf(stderr, "--udp_port_base must be in [1024, 65000]\n");
+        return 2;
+      }
+      flags.udp_port_base = static_cast<int>(number);
+    } else if (ConsumeValue(args, i, "--udp_remote_ip", &value)) {
+      in_addr probe{};
+      if (::inet_pton(AF_INET, value.c_str(), &probe) != 1) {
+        std::fprintf(stderr, "--udp_remote_ip must be an IPv4 address\n");
+        return 2;
+      }
+      flags.udp_remote_ip = value;
     } else if (arg == "--dump" ||
                arg.rfind("--dump=", 0) == 0) {
       if (arg.rfind("--dump=", 0) == 0) {
@@ -2414,6 +2524,47 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     }
     if (flags.real_time) {
       options.real_time = true;
+    }
+    if (flags.wire == "udp") {
+      options.wire = "udp";
+      options.udp_port_base = flags.udp_port_base;
+      options.udp_remote_ip = flags.udp_remote_ip;
+      // Real sockets run on the wall clock; the loss and delay come from
+      // the wire (netem, or the link shaper of nearo/deploy), so the
+      // shaping knobs of the simulation would be silent lies.
+      options.real_time = true;
+      if (!flags.events.empty()) {
+        std::fprintf(stderr,
+                     "--event scripts the simulated wire only; drop it (and "
+                     "use scenarios without events, e.g. loss20) with "
+                     "--wire=udp\n");
+        return 2;
+      }
+      if (flags.shared_kbps.has_value()) {
+        std::fprintf(stderr, "--shared_kbps shapes the simulated wire "
+                             "only; it is rejected with --wire=udp\n");
+        return 2;
+      }
+      if (flags.loss.has_value() && *flags.loss != 0.0) {
+        std::fprintf(stderr, "--loss shapes the simulated wire only; on "
+                             "--wire=udp the loss comes from the wire\n");
+        return 2;
+      }
+      if (flags.min_capacity_kbps.has_value() ||
+          flags.max_capacity_kbps.has_value()) {
+        std::fprintf(stderr, "--min_capacity_kbps/--max_capacity_kbps "
+                             "shape the simulated wire only\n");
+        return 2;
+      }
+      if (!options.events.empty() ||
+          options.shared_bottleneck_kbps.has_value()) {
+        std::fprintf(stderr,
+                     "scenario '%s' scripts changes of the simulated wire "
+                     "(events or a shared bottleneck); it is rejected with "
+                     "--wire=udp\n",
+                     name.c_str());
+        return 2;
+      }
     }
     if (flags.fixed_fps) {
       options.fixed_fps = true;

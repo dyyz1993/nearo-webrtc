@@ -11,7 +11,6 @@
 #include "modules/multipath/path_controller.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cmath>
 #include <limits>
 #include <set>
@@ -22,9 +21,30 @@
 #include "modules/multipath/path_selector.h"
 #include "modules/multipath/path_stability.h"
 #include "rtc_base/checks.h"
+#include "rtc_base/logging.h"
 
 namespace webrtc {
 namespace multipath {
+
+namespace {
+// Estimate writes at verbose level: why a capacity estimate moved, with the
+// queue delay and loss the decision read. Costs a level check per write
+// and nothing when verbose logging is off.
+void TraceEstimate(const std::string& id,
+                   const char* cause,
+                   int from,
+                   int to,
+                   Timestamp now,
+                   int queue_delay_ms,
+                   double loss_ratio) {
+  if (from == to) {
+    return;
+  }
+  RTC_LOG(LS_VERBOSE) << "EST t=" << now.ms() << "ms " << id << " " << cause
+                      << " " << from << "->" << to << " qdelay="
+                      << queue_delay_ms << " loss=" << loss_ratio;
+}
+}  // namespace
 namespace {
 
 constexpr TimeDelta kRttBaseWindow = TimeDelta::Seconds(5);
@@ -273,6 +293,21 @@ int PathController::RunningGrowthProbes() const {
   return count;
 }
 
+bool PathController::GrowthFlightInGroup(int root) const {
+  if (root < 0) {
+    return false;
+  }
+  for (const auto& owned : paths_) {
+    const PathRuntime& path = *owned;
+    if (path.probing && !path.connect_probe &&
+        GroupRoot(group_parent_,
+                  static_cast<int>(IndexOf(path))) == root) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void PathController::BookGrowthProbeSlot(const PathRuntime& path,
                                          Timestamp now) {
   // The step, the wait for the reports that judge it, and a cooldown: the
@@ -301,15 +336,17 @@ void PathController::StartProbeStep(PathRuntime& path, Timestamp now) {
   path.probe_step_start = now;
   path.probe_step_end = MsAfter(now, step.duration_ms);
   path.probe_sent_before = path.total_probe_bytes;
+  path.probe_first_sent = Timestamp::MinusInfinity();
   path.probe_eval_defers = 0;
   // How long the step takes to arrive at the far end: the sender emits it
   // over `duration_ms`, and a link slower than the step rate then spreads
   // the burst over its own serialization, which is the step scaled by
-  // rate / capacity. The verdict window reaches one step past its end, so
-  // the tail of an over-driving probe is measured as what it is - a link
-  // carrying less than the step asked - instead of as a lost burst. The
-  // capacity is only known up to the estimate, so the link's floor stands
-  // in for a path that has not been measured yet.
+  // rate / capacity. The verdict only waits this long before it reads the
+  // reports - the rate itself is read over the step duration (see
+  // `EvaluateProbeStep`), where a link that keeps up with the step pace
+  // delivers the whole burst. The capacity is only known up to the
+  // estimate, so the link's floor stands in for a path that has not been
+  // measured yet.
   path.probe_step_ser_ms = static_cast<int>(
       std::min<int64_t>(step.duration_ms,
                         step.duration_ms * std::max<int64_t>(1, path.probe_rate_kbps) /
@@ -343,6 +380,47 @@ void PathController::EvaluateProbeStep(PathRuntime& path, Timestamp now) {
   // one.
   const double bytes = std::max(0.0, ReceivedBytesAt(path, end_ms, true) -
                                           ReceivedBytesAt(path, begin_ms, true));
+  // What the step actually emitted. The scheduler gives media priority
+  // over probe padding, so on a path that carries media near its estimate
+  // the step may not get its burst out within its own duration: the bytes
+  // that did go out measure the media's leftover, not the link, and a
+  // verdict read from them would cut the estimate the path's own
+  // saturation had proven. A step that did not emit most of what it asked
+  // is inconclusive - the estimate stays where the wire evidence put it
+  // and the probe tries again after its cooldown.
+  const uint64_t emitted_bytes =
+      path.total_probe_bytes - path.probe_sent_before;
+  // What the step asked for over the window the scheduler actually had the
+  // step rate: the rate reaches the scheduler on the next control tick
+  // after `StartProbeStep`, so the first ~10 ms of a step emit nothing
+  // even on an idle path. Without this window the connect probes of fresh
+  // paths (which have no estimate to prime the scheduler with) read as
+  // inconclusive every time, and the path entered the selection with an
+  // estimate of 0 - which the 2-10 Mbps band then evicted in a connect,
+  // evict, re-handshake loop.
+  const int64_t asked_window_ms = path.probe_first_sent.IsMinusInfinity()
+                                      ? path.probe_steps[path.probe_step]
+                                            .duration_ms
+                                      : (path.probe_step_end -
+                                         std::max(path.probe_step_start,
+                                                  path.probe_first_sent)).ms();
+  const uint64_t asked_bytes =
+      static_cast<uint64_t>(path.probe_rate_kbps) *
+      std::max<int64_t>(0, asked_window_ms) / 8;
+  if (emitted_bytes * 5 < asked_bytes * 4) {
+    fprintf(stderr, "SKIP t=%lldms %s step=%zu emitted=%llu asked=%llu rate=%d connect=%d\n",
+            static_cast<long long>(now.ms()), path.id.c_str(), path.probe_step,
+            static_cast<unsigned long long>(emitted_bytes),
+            static_cast<unsigned long long>(asked_bytes),
+            path.probe_rate_kbps, path.connect_probe ? 1 : 0);
+    ++path.probe_step;
+    if (path.probe_step >= path.probe_steps.size()) {
+      FinishProbe(path, now);
+    } else {
+      StartProbeStep(path, now);
+    }
+    return;
+  }
   const auto [expected0, received0] = ReportCountersAt(path, begin_ms);
   const auto [expected1, received1] = ReportCountersAt(path, end_ms);
   const int duration_ms = path.probe_steps[path.probe_step].duration_ms;
@@ -351,12 +429,28 @@ void PathController::EvaluateProbeStep(PathRuntime& path, Timestamp now) {
   if (expected >= kMinLossSamples) {
     loss = std::clamp((expected - (received1 - received0)) / expected, 0.0, 0.6);
   }
-  // Delivered over the whole arrival window: on a link slower than the
-  // step rate the window is longer than the step, and the bytes it caught
-  // are the link's rate, not the step's.
+  // Delivered over the arrival window. The step is emitted at its own pace,
+  // so the burst reaches the far end inside the step duration whenever the
+  // link keeps up with it - which is exactly the case a growth step has to
+  // judge - and the bytes collected over that window divided by it are the
+  // step's rate. On a slower link the tail is still in flight when the
+  // window closes, and the bytes that did get through divided by the same
+  // window are the link's rate, not the step's.
+  //
+  // The old verdict divided by `duration_ms + probe_step_ser_ms` while it
+  // still collected the bytes over the duration alone. `ser_ms` is the
+  // serialization the step predicted from the current estimate, so it grows
+  // exactly when the step asks above the estimate - the only step that can
+  // grow the estimate - and the divisor read up to twice the arrival
+  // window: every growth probe came back at half the link, failed the
+  // success bar and left the estimate where it was. From there the set
+  // could not measure its way back up: the ambient growth only runs while
+  // the media happens to saturate the path, so after a congested phase (or
+  // after the fps ladder cut the demand) the drain stayed at the backoff
+  // floor and the quality ladder settled rungs below what the paths
+  // carried.
   const int delivered_kbps =
-      static_cast<int>(bytes * 8 / std::max(1, duration_ms +
-                                                path.probe_step_ser_ms));
+      static_cast<int>(bytes * 8 / std::max(1, duration_ms));
   // Capacity on the wire: what got through, plus what random loss took.
   const int capacity_kbps =
       static_cast<int>(delivered_kbps / (1.0 - loss));
@@ -367,6 +461,7 @@ void PathController::EvaluateProbeStep(PathRuntime& path, Timestamp now) {
         std::max(path.capacity_kbps,
                  std::min(config_.path_rate_ceiling_kbps,
                           static_cast<int>(capacity_kbps * 0.97)));
+    TraceEstimate(path.id, "probe-ok", path.capacity_kbps, grown, now, path.queue_delay_ms, path.loss_ratio);
     path.capacity_kbps = grown;
     path.known_capacity_kbps = path.capacity_kbps;
     // The probe leaves its own queue behind, and the first echoes through
@@ -377,19 +472,27 @@ void PathController::EvaluateProbeStep(PathRuntime& path, Timestamp now) {
         MsAfter(now, config_.backoff_hold_rtt_multiples * RttMs(path) + 50);
   } else {
     // The step overloaded the path: what arrived is what it carries. The
-    // estimate stays inside the usable band - a step that fails because
-    // the rest of the set was using the same link must not read as a path
-    // that left the band, and a path that really cannot carry the band is
+    // bytes the window caught did get through, so loss corrected they are
+    // a lower bound on the wire rate - a failed step that delivered more
+    // than the current estimate holds is positive evidence and raises the
+    // estimate to what it proved. Without this a growth step whose bar the
+    // link misses by a little (the step asks 2.5x the estimate) would
+    // throw the measurement away and the estimate would only ever move by
+    // the ambient creep of a saturated path. A step that fails because the
+    // rest of the set was using the same link reads what was left over,
+    // never more than the path carries, so the estimate stays inside the
+    // usable band either way; a path that really cannot carry the band is
     // written off by the sustained overload rule while it is in use.
     const int measured = std::max(config_.path_rate_floor_kbps, capacity_kbps);
-    const int previous =
-        path.capacity_kbps > 0 ? path.capacity_kbps : BackoffFloorKbps();
+    TraceEstimate(path.id, "probe-fail", path.capacity_kbps,
+                  std::clamp(measured, BackoffFloorKbps(),
+                             config_.path_rate_ceiling_kbps),
+                  now, path.queue_delay_ms, path.loss_ratio);
     path.capacity_kbps =
-        std::clamp(std::min(previous, measured), BackoffFloorKbps(),
-                   config_.path_rate_ceiling_kbps);
+        std::clamp(measured, BackoffFloorKbps(), config_.path_rate_ceiling_kbps);
+    path.known_capacity_kbps = path.capacity_kbps;
     path.hold_until =
         MsAfter(now, config_.backoff_hold_rtt_multiples * RttMs(path) + 50);
-    path.known_capacity_kbps = path.capacity_kbps;
   }
   ++path.probe_step;
   if (!delivered || path.probe_step >= path.probe_steps.size()) {
@@ -565,6 +668,9 @@ void PathController::OnProbeSent(const std::string& path_id,
   // computes stays clean of them.
   path->total_sent_bytes += wire_bytes;
   path->total_probe_bytes += wire_bytes;
+  if (path->probing && path->probe_first_sent.IsMinusInfinity()) {
+    path->probe_first_sent = now;
+  }
 }
 
 void PathController::RecordSent(PathRuntime* path,
@@ -933,12 +1039,17 @@ void PathController::RunRateControl(Timestamp now) {
   overusing_now_.clear();
   congested_now_.clear();
   const bool want_more = quality_.bandwidth_limited();
-  // A growth probe may start when no other one is running and the last one
-  // had the time to come back and be judged. Probes that never get a free
-  // run add up to a second stream of padding that the link carries instead
-  // of video - and that eats the very room the next probe is looking for.
+  // A growth probe may start while the set runs fewer than
+  // `max_growth_probes` of them, the last one had the time to come back and
+  // be judged, and no connect probe is measuring. Paths of one bottleneck
+  // group still take turns (checked per candidate below): two probes on
+  // paths that overload together would measure each other's bursts, and
+  // probes that never get a free run add up to a second stream of padding
+  // that the link carries instead of video - which eats the very room the
+  // next probe is looking for.
   bool growth_probe_free =
-      RunningGrowthProbes() == 0 && RunningConnectProbes() == 0 &&
+      RunningConnectProbes() == 0 &&
+      RunningGrowthProbes() < config_.max_growth_probes &&
       now >= next_growth_probe_not_before_;
   for (const auto& owned : paths_) {
     PathRuntime& path = *owned;
@@ -978,9 +1089,9 @@ void PathController::RunRateControl(Timestamp now) {
       // so that a spare path is measured when it is needed - but not while
       // the path is congested, where the probe would only pile onto the
       // queue that is already overflowing.
-      const bool capped =
-          group_cap_kbps_.count(GroupRoot(group_parent_,
-                                          static_cast<int>(IndexOf(path)))) > 0;
+      const int root =
+          GroupRoot(group_parent_, static_cast<int>(IndexOf(path)));
+      const bool capped = group_cap_kbps_.count(root) > 0;
       // A quota bound path is not asked for spare capacity: the step is
       // sized from the capacity estimate, so it would probe past the
       // quota the lease set.
@@ -988,10 +1099,12 @@ void PathController::RunRateControl(Timestamp now) {
           path.capacity_kbps > 0 &&
           path.capacity_kbps < config_.path_rate_ceiling_kbps &&
           now >= path.next_probe_time && !congested && growth_probe_free &&
+          !GrowthFlightInGroup(root) &&
           path.queue_delay_ms <= kGrowthProbeQueueDelayMs) {
         StartCapacityProbe(path, now);
         BookGrowthProbeSlot(path, now);
-        growth_probe_free = false;
+        growth_probe_free =
+            RunningGrowthProbes() < config_.max_growth_probes;
       }
       continue;
     }
@@ -1014,9 +1127,11 @@ void PathController::RunRateControl(Timestamp now) {
       // once, and with every estimate below the band the whole set would
       // evict itself. Their rate is capped by the shared bottleneck group
       // instead, which is what keeps the link from overloading.
+      const int before_backoff = path.capacity_kbps;
       path.capacity_kbps = std::clamp(
           std::min(path.capacity_kbps, target), BackoffFloorKbps(),
           config_.path_rate_ceiling_kbps);
+      TraceEstimate(path.id, "backoff", before_backoff, path.capacity_kbps, now, path.queue_delay_ms, path.loss_ratio);
       path.known_capacity_kbps = path.capacity_kbps;
       path.hold_until = MsAfter(now, config_.backoff_hold_rtt_multiples * rtt_ms +
                                           config_.backoff_hold_extra_ms);
@@ -1056,6 +1171,7 @@ void PathController::RunRateControl(Timestamp now) {
           config_.path_rate_ceiling_kbps,
           static_cast<int>(path.capacity_kbps * step + 0.5));
       if (grown > path.capacity_kbps) {
+        TraceEstimate(path.id, "ambient", path.capacity_kbps, grown, now, path.queue_delay_ms, path.loss_ratio);
         path.capacity_kbps = grown;
       }
     }
@@ -1064,15 +1180,17 @@ void PathController::RunRateControl(Timestamp now) {
     // the probe would land on the queue that is already overflowing - and
     // not while the quota binds, where the step would ask for capacity
     // the lease does not pay for.
-    const bool capped =
-        group_cap_kbps_.count(GroupRoot(group_parent_,
-                                        static_cast<int>(IndexOf(path)))) > 0;
+    const int root =
+        GroupRoot(group_parent_, static_cast<int>(IndexOf(path)));
+    const bool capped = group_cap_kbps_.count(root) > 0;
     if (want_more && !capped && !QuotaBound(path) &&
         now >= path.next_probe_time && !congested &&
-        growth_probe_free && path.queue_delay_ms <= kGrowthProbeQueueDelayMs) {
+        growth_probe_free && !GrowthFlightInGroup(root) &&
+        path.queue_delay_ms <= kGrowthProbeQueueDelayMs) {
       StartCapacityProbe(path, now);
       BookGrowthProbeSlot(path, now);
-      growth_probe_free = false;
+      growth_probe_free =
+          RunningGrowthProbes() < config_.max_growth_probes;
     }
   }
 }

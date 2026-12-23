@@ -116,6 +116,9 @@ struct SessionStats {
   int media_rate_cap_kbps = 0;
   QualityTarget quality;
   std::vector<QualityChange> quality_changes;
+  // Every rung the fps ladder gave up or climbed, with the budget that
+  // decided it, cumulative since connect.
+  std::vector<FpsChange> fps_changes;
   // The frame health the quality policy reads on this tick: what the peer
   // reported, on the media sender. Share -1 until the first report that
   // carried frames.
