@@ -239,16 +239,106 @@ void MultipathSession::AddCandidatePath(const std::string& path_id,
   controller_.AddCandidate(path_id, is_direct);
 }
 
+void MultipathSession::SetPathQuota(const std::string& path_id,
+                                    int quota_kbps) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  controller_.SetPathQuota(path_id, quota_kbps);
+  UpdateSnapshot();
+}
+
+void MultipathSession::SetTotalQuotaKbps(int quota_kbps) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  controller_.SetTotalQuotaKbps(quota_kbps);
+  UpdateSnapshot();
+}
+
+void MultipathSession::RetirePath(const std::string& path_id) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  controller_.RetirePath(path_id, config_.clock->CurrentTime());
+  ApplyControllerOutput();
+  UpdateSnapshot();
+}
+
+// PathPool::Sink -----------------------------------------------------------
+
+bool MultipathSession::HasPath(const std::string& path_id) const {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  return paths_.count(path_id) > 0;
+}
+
+void MultipathSession::AddLeasedCandidate(const LeasedPath& path) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  // The controller holds one direct candidate (the "direct path first"
+  // rule keys on it). A lease that carries a second direct path is added
+  // as an ordinary candidate: the path is usable either way, it only
+  // loses the direct first priority.
+  bool has_direct = false;
+  for (const PathSnapshot& snapshot : controller_.Snapshots()) {
+    if (snapshot.is_direct) {
+      has_direct = true;
+      break;
+    }
+  }
+  const bool is_direct =
+      path.kind == LeasePathKind::kDirect && !has_direct;
+  Path(path.path_id);
+  controller_.AddCandidate(path.path_id, is_direct);
+  controller_.SetPathQuota(path.path_id, path.quota_kbps);
+  controller_.StartPath(path.path_id, config_.clock->CurrentTime());
+  ApplyControllerOutput();
+  UpdateSnapshot();
+}
+
+void MultipathSession::ReviveLeasedCandidate(const LeasedPath& path) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  controller_.RevivePath(path.path_id, path.quota_kbps);
+  controller_.SetPathQuota(path.path_id, path.quota_kbps);
+  controller_.StartPath(path.path_id, config_.clock->CurrentTime());
+  ApplyControllerOutput();
+  UpdateSnapshot();
+}
+
+std::optional<UsageReport> MultipathSession::CollectUsage(
+    int64_t window_ms) {
+  RTC_DCHECK(config_.queue->IsCurrent());
+  const std::vector<PathSnapshot> snapshots = controller_.Snapshots();
+  const std::vector<SchedulerPathStats> scheduler_paths =
+      scheduler_.PathStats();
+  std::map<std::string, uint64_t> overage_by_id;
+  for (const SchedulerPathStats& stats : scheduler_paths) {
+    overage_by_id[stats.id] = stats.quota_overage_bytes;
+  }
+  std::vector<UsageCounters> current;
+  current.reserve(snapshots.size());
+  for (const PathSnapshot& snapshot : snapshots) {
+    UsageCounters counters;
+    counters.path_id = snapshot.id;
+    const auto wire = paths_.find(snapshot.id);
+    if (wire != paths_.end()) {
+      counters.tx_bytes = wire->second.tx_bytes;
+      counters.rx_bytes = wire->second.rx_bytes;
+    }
+    // Outbound loss as the peer reported it: its receive accounting of
+    // what we sent on this path. `wire.lost_packets` is the other
+    // direction - what we received - and is the peer's usage to report.
+    counters.report_expected = snapshot.report_expected;
+    counters.report_received = snapshot.report_received;
+    counters.evictions = snapshot.evictions;
+    counters.eviction_reason = snapshot.last_evict_reason;
+    const auto overage = overage_by_id.find(snapshot.id);
+    if (overage != overage_by_id.end()) {
+      counters.quota_overage_bytes = overage->second;
+    }
+    current.push_back(counters);
+  }
+  return usage_tracker_.TakeWindow(
+      window_ms, current, scheduler_.stats().quota_dropped_packets);
+}
+
 void MultipathSession::Start() {
   RTC_DCHECK(config_.queue->IsCurrent());
   RTC_DCHECK(!started_);
-  started_ = true;
-  const Timestamp now = config_.clock->CurrentTime();
-  session_epoch_us_ = now.us();
-  connect_start_ = now;
-  controller_.Start(now);
-  ApplyControllerOutput();
-  UpdateSnapshot();
+  BeginControl();
   // Path state transitions (handshake steps, probe steps) have to happen
   // on time, so they run every few milliseconds. The full control pass,
   // with selection and rate control, runs every `control_interval_ms`.
@@ -271,6 +361,28 @@ void MultipathSession::Start() {
         return kPathTick;
       },
       TaskQueueBase::DelayPrecision::kLow, config_.clock);
+}
+
+void MultipathSession::BeginControl() {
+  started_ = true;
+  const Timestamp now = config_.clock->CurrentTime();
+  session_epoch_us_ = now.us();
+  connect_start_ = now;
+  controller_.Start(now);
+  ApplyControllerOutput();
+  UpdateSnapshot();
+}
+
+void MultipathSession::TickForTest() {
+  // Test seam: runs one control pass of the session under the caller's
+  // clock, so a test can drive the periodic work of a session that was
+  // never `Start()`ed (whose repeating task would need a real queue and
+  // real time). Not used by production.
+  RTC_DCHECK(config_.queue->IsCurrent());
+  if (!started_) {
+    BeginControl();
+  }
+  ControlTick();
 }
 
 void MultipathSession::Stop() {

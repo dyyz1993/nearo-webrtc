@@ -279,14 +279,125 @@ def fps_ladder():
 """
 
 
+def rtt_band_group():
+    """200–300 ms 延时专项测试（T2）。
+
+    下面的每个数字都逐格抄自 T2 交付文件的实测结果表和协调方复跑记录
+    （seed 7、30 fps、20% 丢包、关闭直连那一组），全部是 harness 的原始
+    输出，不做估算，也不改任何验收门槛。T2 是测量任务：显示比例只记录。
+    """
+
+    def ratio_cell(ratio, counts, fps):
+        return (
+            f"<td>{ratio}<br>"
+            f'<span class="muted">{counts}（{fps}）</span></td>'
+        )
+
+    def render_rows(rows, direct_note_by_seed, star_direct_off):
+        out = []
+        for seed, loss, rtt30, rtt60, d30, d60, checks30, checks60 in rows:
+            star = "★" if (star_direct_off and seed == "7" and loss == "20%") else ""
+            out.append(
+                "<tr>"
+                f"<td>{seed}</td>"
+                f"<td>{loss}{star}</td>"
+                f"<td>{direct_note_by_seed[seed]}</td>"
+                f"<td>{rtt30}</td>"
+                f"<td>{rtt60}</td>"
+                + ratio_cell(*d30)
+                + ratio_cell(*d60)
+                + f"<td>{checks30} · {checks60}</td>"
+                "</tr>"
+            )
+        return "".join(out)
+
+    head = (
+        "<thead><tr>"
+        "<th>seed</th><th>设定丢包</th><th>直连路径</th>"
+        "<th>活跃路径 RTT（30 fps 运行）</th><th>活跃路径 RTT（60 fps 运行）</th>"
+        "<th>显示比例 30 fps</th><th>显示比例 60 fps</th>"
+        "<th>检查通过（30 · 60 fps）</th>"
+        "</tr></thead>"
+    )
+    # 活跃路径 RTT 是会话结束时实测的最小–最大（括注中位）。显示比例 =
+    # 显示帧数 ÷ 编码帧数，括注显示帧数与全程显示帧率。
+    off_rows = [
+        ("7", "0%", "255–286（中位 270）", "254–287（中位 270）",
+         ("98.0%", "679/693", "29.8 fps"), ("98.5%", "911/925", "39.9 fps"), "4/4", "4/4"),
+        ("7", "20%", "254–287（中位 270）", "255–287（中位 271）",
+         ("97.7%", "674/690", "29.7 fps"), ("98.0%", "799/815", "35.3 fps"), "5/5", "5/5"),
+        ("7", "40%", "255–286（中位 270）", "244–279（中位 266）",
+         ("79.2%", "541/683", "24.0 fps"), ("30.3%", "400/1319", "17.7 fps"), "4/5", "4/5"),
+        ("42", "0%", "204–235（中位 227）", "203–235（中位 226）",
+         ("98.1%", "679/692", "29.8 fps"), ("98.6%", "911/924", "40.0 fps"), "4/4", "4/4"),
+        ("42", "20%", "208–241（中位 230）", "204–235（中位 227）",
+         ("97.8%", "675/690", "29.6 fps"), ("98.2%", "757/771", "33.4 fps"), "5/5", "5/5"),
+        ("42", "40%", "204–235（中位 226）", "204–235（中位 227）",
+         ("80.9%", "556/687", "24.6 fps"), ("19.4%", "256/1321", "11.4 fps"), "5/5", "4/5"),
+    ]
+    # 对照组保留直连。直连候选本身只有 28 ms（seed 7）/ 32 ms（seed 42），
+    # 低于 200 ms，会话结束时活跃，所以这几组的活跃 RTT 最小值低于带内。
+    on_rows = [
+        ("7", "0%", "29–254（中位 214）", "29–255（中位 214）",
+         ("99.2%", "704/710", "29.5 fps"), ("99.0%", "937/946", "39.3 fps"), "4/4", "4/4"),
+        ("7", "20%", "30–255（中位 214）", "29–255（中位 214）",
+         ("99.0%", "700/707", "29.5 fps"), ("98.6%", "937/950", "40.2 fps"), "5/5", "5/5"),
+        ("7", "40%", "29–255（中位 214）", "29–255（中位 214）",
+         ("89.6%", "631/704", "27.3 fps"), ("66.5%", "908/1366", "40.2 fps"), "5/5", "4/5"),
+        ("42", "0%", "34–233（中位 221）", "34–234（中位 222）",
+         ("99.2%", "704/710", "29.5 fps"), ("99.2%", "937/945", "39.3 fps"), "4/4", "4/4"),
+        ("42", "20%", "33–233（中位 222）", "34–233（中位 222）",
+         ("98.7%", "695/704", "29.4 fps"), ("99.1%", "757/764", "31.6 fps"), "5/5", "5/5"),
+        ("42", "40%", "36–234（中位 222）", "34–234（中位 222）",
+         ("43.2%", "301/697", "13.3 fps"), ("42.4%", "573/1350", "24.4 fps"), "4/5", "4/5"),
+    ]
+    off_table = (
+        f"<table>{head}<tbody>"
+        + render_rows(off_rows, {"7": "关闭", "42": "关闭"}, star_direct_off=True)
+        + "</tbody></table>"
+    )
+    on_table = (
+        f"<table>{head}<tbody>"
+        + render_rows(on_rows, {"7": "保留（直连候选 28 ms）", "42": "保留（直连候选 32 ms）"},
+                      star_direct_off=False)
+        + "</tbody></table>"
+    )
+    return f"""
+<section class="scenario" id="rtt300" hidden>
+  <h2>200–300 ms 延时专项测试</h2>
+  <p>这一组回答的问题是：当实际在用的路径往返时延都在 200–300 ms 时，30 fps 和 60 fps 各能显示多少帧。做法是给测试工具加开关 <code>--relay_rtt_ms=200:300</code>，把 20 条中继候选的往返时延全部改到闭区间 [200, 300] ms 内（seed 7 实测 200–300 ms，seed 42 实测 202–296 ms），再跑关闭直连和保留直连的对照。会话 24 秒，VP9，仿真时间，丢包覆盖 0%、20%、40%，seed 7 和 seed 42 各跑一遍。丢包 0% 的组跑 4 项检查，其余组跑 5 项。</p>
+  <p class="muted">这是测量，不是新的通过门槛：显示比例只记录，画质策略、纠错参数、选择器和验收门槛都没有改。显示比例 = 显示帧数 ÷ 编码帧数。</p>
+
+  <h3>主表：关闭直连</h3>
+  <p>直连路径被明确关闭，会话结束时活跃路径全部是中继，实测往返时延都在 200–300 ms 带内（这 12 组最小 203 ms，最大 287 ms）。</p>
+  {off_table}
+  <p class="muted">★ 行的 30 fps 那一组由协调方用同一开关复跑过，结果一致（见下）；主表其余各行和对照表都来自 T2 交付的单次运行输出。结束画质：0% 和 20% 丢包各组停在 1440p（60 fps、0% 丢包落在 1440p @ 40 fps 档）；40% 丢包各组落到 720p。</p>
+
+  <h3>对照：保留直连</h3>
+  <p>直连候选本身只有 28 ms（seed 7）/ 32 ms（seed 42），低于 200 ms，而且会话结束时处于活跃状态，所以这些组的活跃路径 RTT 最小值只有 29–36 ms。其余活跃中继路径仍在带内（seed 7 实测 201–255 ms，seed 42 实测 203–234 ms）。保留直连是为了看低时延直连会不会把结果带偏。</p>
+  {on_table}
+
+  <h3>协调方复跑（seed 7，30 fps，20% 丢包，关闭直连）</h3>
+  <p>协调方用同一开关复跑了这一组，与主表 ★ 行一致：20 条中继候选 RTT 200–300 ms；会话结束时活跃路径 RTT 254–287 ms（中位 270，span 33 ms）；采集 712 帧、编码 690 帧、显示 674 帧（发送端丢弃 22 帧），显示比例 97.7%；结束画质 1440p @ 30 fps；checks: 5 of 5 passed。</p>
+
+  <h3>怎么读这组数字</h3>
+  <p>0% 和 20% 丢包：30 fps 测到 29.6–29.8 显示 fps（显示比例 97.7–98.1%），两个种子一致；60 fps 在 0% 丢包测到 39.9–40.0 显示 fps（98.5–98.6%，画质档落在 1440p @ 40），在 20% 丢包测到 33.4–35.3 显示 fps（98.0–98.2%，画质档落到 1440p @ 30）。</p>
+  <p>40% 丢包是失败区：30 fps 掉到 24.0–24.6 显示 fps（79.2% / 80.9%，seed 7 一组低于现有 80% 显示线，display_follows_encode 检查失败）；60 fps 掉到 11.4–17.7 显示 fps（19.4–30.3%），两个种子的检查都没有过。保留直连的 40% 组里有三组同样低于 80% 线（66.5%、43.2%、42.4%），但 seed 7 的 30 fps 组是 89.6%——开/关直连哪个更好在种子间不一致，这是单种子单次的测量，不据此下结论。</p>
+  <p class="muted">数字来源：T2 专项测试每次运行的 harness 原始输出（loss20.json / loss20.txt 摘要）逐格抄录，不做估算；★ 行另有协调方复跑记录。本组没有画时间曲线，因为专项测试的原始 JSON 不在报告站点的数据目录里。</p>
+</section>
+"""
+
+
 def main():
     buttons = "".join(
         f'<button type="button" data-target="{sid}">{title}</button>'
         for sid, title in SCENARIOS
     )
     buttons += '<button type="button" data-target="fps">60 帧丢包阶梯</button>'
+    buttons += '<button type="button" data-target="rtt300">200–300 ms 延时</button>'
     body = "".join(scenario_block(sid, title) for sid, title in SCENARIOS)
     body += fps_ladder()
+    body += rtt_band_group()
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -331,7 +442,9 @@ def main():
       buttons.forEach((button) => {{ button.classList.toggle("on", button.dataset.target === id); }});
     }}
     buttons.forEach((button) => button.addEventListener("click", () => show(button.dataset.target)));
-    show("loss20");
+    const hash = window.location.hash.replace("#", "");
+    const fromHash = Array.prototype.some.call(sections, (section) => section.id === hash);
+    show(fromHash ? hash : "loss20");
   </script>
 </body>
 </html>

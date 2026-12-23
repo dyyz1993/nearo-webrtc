@@ -1,6 +1,6 @@
 # Nearo multipath control plane — implementation plan
 
-Status: plan, not yet implemented
+Status: steps 1-7 implemented (2026-12-22, branch `cursor/nearo-multipath-report-5336`)
 Date: 2026-12-22
 Design reviewed: `docs/multipath-control-plane.md` (design doc, Chinese)
 Code reviewed for this plan:
@@ -20,6 +20,39 @@ The design doc is not modified; every issue below is listed here. Section 1 is
 the review, section 2 the questions that genuinely block implementation,
 section 3 the ordered work breakdown, section 4 the quota enforcement design
 (the risky part), section 5 the test plan, section 6 the risks.
+
+---
+
+## 0. What landed (2026-12-22)
+
+Steps 1-7 of section 3 are implemented; step 8's harness flags and quota-on
+scenarios are not (the harness runs unchanged, with no lease configured).
+
+- Steps 1-3 (quota plumbing, clamp, counters): `path_controller.{h,cc}`
+  (`SetPathQuota`, `SetTotalQuotaKbps`, `RetirePath`, `RevivePath`,
+  `StartPath`, clamp in `EffectiveRateKbps`, probe suppression, total quota
+  on the drain), `path_session.{h,cc}` (`SetPathQuota`, `SetTotalQuotaKbps`,
+  `RetirePath`), `path_scheduler.{h,cc}` (`quota_bound` on `SchedulerPath`,
+  `quota_overage_bytes`, `quota_dropped_packets` - stale drops counted only
+  while every rate bearing path is quota bound).
+- Steps 4-5 (contract types, `LeaseServer` seam, fake, client):
+  `lease_types.{h,cc}`, `lease_server.h`, `lease_client.{h,cc}`,
+  `testing/fake_lease_server.{h,cc}` (target `multipath_test_fakes`).
+  No JSON: the wire encoding is part of the out-of-module HTTP binding
+  (locked decision 1), so validation is tested at the struct level.
+- Step 6 (pool, retirement): `path_pool.{h,cc}` (`LeaseHandler` impl; the
+  caller-provided `EndpointBinder` is the path-to-transport seam), new
+  `PathPhase::kRetired`.
+- Step 7 (usage): `usage_tracker.{h,cc}`, `MultipathSession::CollectUsage`
+  (outbound loss from the received report counters, this-window eviction
+  deltas), `EvictionCauseFromString`.
+- The lease client is passive: the caller drives `Tick(now)` and decides
+  the threading; the pool applies through the session's `PathPool::Sink`
+  methods, which run on the session queue.
+
+Tests: `multipath_unittest.cc` grew the quota/probe/lease/pool/usage suites
+(36 new tests; the whole binary is 105 green). The 8 acceptance scenarios
+at seed 7 pass unchanged with no lease configured.
 
 ---
 

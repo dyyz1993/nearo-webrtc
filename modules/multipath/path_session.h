@@ -29,8 +29,10 @@
 #include "modules/multipath/multipath_network_controller.h"
 #include "modules/multipath/multipath_protocol.h"
 #include "modules/multipath/path_controller.h"
+#include "modules/multipath/path_pool.h"
 #include "modules/multipath/path_reassembler.h"
 #include "modules/multipath/path_scheduler.h"
+#include "modules/multipath/usage_tracker.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
 #include "rtc_base/synchronization/mutex.h"
 #include "rtc_base/task_utils/repeating_task.h"
@@ -189,6 +191,7 @@ struct MultipathSessionConfig {
 // Methods are called on `queue` unless noted.
 class MultipathSession : public Transport,
                          private PathController::Sink,
+                         public PathPool::Sink,
                          public MultipathRateSource {
  public:
   explicit MultipathSession(MultipathSessionConfig config);
@@ -213,9 +216,24 @@ class MultipathSession : public Transport,
   // Stops all periodic work. No further packets are accepted.
   void Stop();
 
+  // Send quota of a leased path, kbps; 0 = unlimited. See
+  // `PathController::SetPathQuota`: the clamp lands in the rate output, so
+  // shaping and encoder target move together.
+  void SetPathQuota(const std::string& path_id, int quota_kbps) override;
+  // Session level total quota over all leased paths, kbps; 0 = none.
+  void SetTotalQuotaKbps(int quota_kbps) override;
+  // The path's lease is gone: quota 0, retired, no handshake restarts. The
+  // path itself stays - a lease does not delete paths.
+  void RetirePath(const std::string& path_id) override;
+
   // A datagram arrived on `path_id`.
   void OnDatagram(const std::string& path_id,
                   std::span<const uint8_t> datagram);
+
+  // Test seam: runs one control pass at the clock's current time, starting
+  // the control plane if needed. Lets a test drive the periodic work of a
+  // session whose repeating task would need a real queue and real time.
+  void TickForTest();
 
   // Control input: highest priority, redundant, reliable.
   void SendControlInput(std::span<const uint8_t> body);
@@ -249,6 +267,13 @@ class MultipathSession : public Transport,
     return &network_controller_factory_;
   }
   const MultipathSessionConfig& config() const { return config_; }
+
+  // PathPool::Sink: the seam a `PathPool` applies leases through. All of
+  // this runs on `queue`.
+  bool HasPath(const std::string& path_id) const override;
+  void AddLeasedCandidate(const LeasedPath& path) override;
+  void ReviveLeasedCandidate(const LeasedPath& path) override;
+  std::optional<UsageReport> CollectUsage(int64_t window_ms) override;
 
  private:
   struct PathState {
@@ -319,6 +344,8 @@ class MultipathSession : public Transport,
                   bool recovered);
 
   void ControlTick();
+  // Everything `Start` does except the repeating task.
+  void BeginControl();
   void SendPingsAndReports(Timestamp now);
   void MaintainControlInput(Timestamp now);
   void ApplyControllerOutput();
@@ -386,6 +413,10 @@ class MultipathSession : public Transport,
 
   // Encoder target with scheduler queue pushback.
   double queue_time_ewma_ms_ = 0;
+
+  // Per window usage the control plane reports; baselines of the last
+  // reported window, only touched on the queue by `CollectUsage`.
+  UsageTracker usage_tracker_;
 
   mutable Mutex stats_mutex_;
   SessionStats stats_;

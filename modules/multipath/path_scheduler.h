@@ -41,10 +41,15 @@ enum class ScheduledClass : uint8_t {
 // Send state of one path as decided by `PathController`.
 struct SchedulerPath {
   std::string id;
-  // Rate this path is shaped to on the wire, 0 for an idle path.
+  // Rate this path is shaped to on the wire, 0 for an idle path. A send
+  // quota of a leased path is already clamped into it by the controller.
   int rate_kbps = 0;
   // Emit probe packets to fill the path up to `rate_kbps`.
   bool padding = false;
+  // The path's lease quota binds at or below its capacity estimate: the
+  // stale frame valve counts the packets it drops while every rate
+  // bearing path is in this state as quota drops.
+  bool quota_bound = false;
   // Control packets go to the lowest RTT paths first.
   int rtt_ms = 0;
   double loss_ratio = 0.0;
@@ -61,6 +66,10 @@ struct SchedulerPathStats {
   uint64_t parity_packets = 0;
   uint64_t padding_packets = 0;
   int rate_kbps = 0;
+  // Wire bytes that left while the path's token bucket was in debt: the
+  // burst a full bucket is allowed to take. Expected to be a few packets
+  // per second window; it is the number the "over-sent" acceptance reads.
+  uint64_t quota_overage_bytes = 0;
 };
 
 struct SchedulerStats {
@@ -76,6 +85,13 @@ struct SchedulerStats {
   uint64_t groups_coded = 0;
   uint64_t stale_frames_dropped = 0;
   uint64_t stale_packets_dropped = 0;
+  // Of `stale_packets_dropped`, the ones the valve dropped while every
+  // rate bearing path was quota bound: the honest "your quota starved me"
+  // signal for the control plane. A quota never drops a packet by itself -
+  // it clamps the shaping rate, and the valve sheds what can no longer be
+  // sent in time.
+  uint64_t quota_dropped_packets = 0;
+  uint64_t quota_overage_bytes = 0;
   // Groups that got fewer parity packets than the loss rate asks for.
   uint64_t parity_short_groups = 0;
   uint64_t send_failures = 0;
@@ -228,6 +244,10 @@ class PathScheduler {
   // Index of the path that should carry a `bytes` packet next, or -1 when
   // no path has credit for it.
   int PickSlot(size_t bytes, int64_t now_ms);
+  // True when every path that could carry a packet right now is quota
+  // bound: whatever the valve drops in this state is dropped because the
+  // quotas starved the drain, not because the link was slow.
+  bool QuotaStarvedNow() const;
   // Drops leading packets of frames that are too old to be useful.
   void DropStaleHead(Timestamp now);
   bool IsStale(const QueuedPacket& packet, Timestamp now) const;

@@ -12,23 +12,38 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
+#include <optional>
 #include <random>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "modules/multipath/erasure_coder.h"
+#include "modules/multipath/lease_client.h"
+#include "modules/multipath/lease_types.h"
 #include "modules/multipath/multipath_protocol.h"
+#include "modules/multipath/path_controller.h"
+#include "modules/multipath/path_pool.h"
 #include "modules/multipath/path_reassembler.h"
 #include "modules/multipath/path_scheduler.h"
 #include "modules/multipath/path_selector.h"
+#include "modules/multipath/path_session.h"
 #include "modules/multipath/path_stability.h"
 #include "modules/multipath/quality_policy.h"
 #include "modules/multipath/simulated_pipeline.h"
+#include "modules/multipath/testing/fake_lease_server.h"
 #include "rtc_base/byte_order.h"
+#include "rtc_base/task_queue_for_test.h"
+#include "system_wrappers/include/clock.h"
+#include "test/create_test_field_trials.h"
 #include "test/gtest.h"
 
 namespace webrtc {
 namespace multipath {
 namespace {
+
+using webrtc::multipath::testing::FakeLeaseServer;
 
 PathMetrics MakePath(const std::string& id,
                      int rtt_ms,
@@ -2522,7 +2537,2131 @@ TEST(PathTransportTest, MediaRateCapBoundsSentBytesAndControlBypassesIt) {
   EXPECT_LT(capped_bytes, 121200);
   EXPECT_GT(stats.queued_packets, 0u);
   EXPECT_GT(stats.queue_time_ms, 0);
+  // No quota is in play here: the counters stay at zero.
+  EXPECT_EQ(stats.quota_dropped_packets, 0u);
+  EXPECT_EQ(stats.quota_overage_bytes, 0u);
 }
+
+// ---------------------------------------------------------------------------
+// Control plane: quota clamp, probe exemption, leases, pool, usage
+// ---------------------------------------------------------------------------
+
+// Records what the controller asks the session to send.
+class RecordingSink : public PathController::Sink {
+ public:
+  void SendHandshake(const std::string& path_id,
+                     uint8_t /*step*/,
+                     uint8_t /*total_steps*/) override {
+    handshake_counts_[path_id]++;
+  }
+  int handshakes(const std::string& path_id) const {
+    const auto it = handshake_counts_.find(path_id);
+    return it == handshake_counts_.end() ? 0 : it->second;
+  }
+
+ private:
+  std::map<std::string, int> handshake_counts_;
+};
+
+// Drives a `PathController` with plain structs, no network: handshakes are
+// acknowledged at once, round trip echoes come back at a fixed 40 ms and
+// every probe step is answered with the bytes a link at least as fast as
+// the step would deliver, which lands the capacity estimate at the step
+// rate. Time only moves through `Advance`.
+class ControllerHarness {
+ public:
+  explicit ControllerHarness(PathControllerConfig config)
+      : config_(config),
+        field_trials_(CreateTestFieldTrials()),
+        controller_(config, &field_trials_, &sink_) {}
+
+  PathController& controller() { return controller_; }
+  RecordingSink& sink() { return sink_; }
+  int64_t now_ms() const { return now_ms_; }
+
+  void AddCandidate(const std::string& id,
+                    bool is_direct = false,
+                    int quota_kbps = 0) {
+    path_ids_.push_back(id);
+    controller_.AddCandidate(id, is_direct);
+    if (quota_kbps > 0) {
+      controller_.SetPathQuota(id, quota_kbps);
+    }
+  }
+
+  void Start() { controller_.Start(Timestamp::Millis(now_ms_)); }
+
+  // Completes the handshake of `id` at the current time.
+  void CompleteHandshake(const std::string& id) {
+    for (uint8_t step = 0; step < 4; ++step) {
+      HandshakeMessage ack;
+      ack.session_epoch_us = 1;
+      ack.step = step;
+      ack.total_steps = 4;
+      controller_.OnHandshakeAck(id, ack, Timestamp::Millis(now_ms_));
+    }
+  }
+
+  void Advance(int64_t until_ms) {
+    while (now_ms_ < until_ms) {
+      now_ms_ += 5;
+      const Timestamp now = Timestamp::Millis(now_ms_);
+      for (const std::string& id : path_ids_) {
+        // Round trip echoes at a fixed 40 ms.
+        PingEchoMessage echo;
+        echo.seq = ++echo_seq_;
+        echo.send_time_us = (now_ms_ - 40) * 1000;
+        echo.recv_time_us = now_ms_ * 1000;
+        controller_.OnPingEcho(id, echo, now);
+        IntegrateProbe(id, now);
+        FeedReport(id);
+      }
+      controller_.FastTick(now);
+      controller_.Tick(now);
+    }
+  }
+
+  // Brings `id` from a candidate to an active path at the capacity its
+  // connect probe measured. The activation time sits between the end of
+  // the connect probe and the first growth probe slot, so the path is
+  // active and quiet at the end of it.
+  void BringUp(const std::string& id) {
+    AddCandidate(id);
+    Start();
+    CompleteHandshake(id);
+    Advance(300);
+  }
+
+  PathSnapshot SnapshotOf(const std::string& id) {
+    for (const PathSnapshot& snapshot : controller_.Snapshots()) {
+      if (snapshot.id == id) {
+        return snapshot;
+      }
+    }
+    RTC_DCHECK_NOTREACHED();
+    return PathSnapshot();
+  }
+
+  // Media rate the reports acknowledge, kbps, and the loss they report.
+  int data_kbps_ = 2400;
+  double loss_ratio_ = 0.0;
+
+ private:
+  struct ProbeFeed {
+    uint64_t bytes = 0;      // Cumulative probe bytes "received".
+    Timestamp step_start = Timestamp::MinusInfinity();
+    uint64_t step_base = 0;
+    uint64_t step_bytes = 0;  // Bytes the current step delivers.
+    int rate_kbps = -1;
+    int step_index = -1;
+    bool was_probing = false;
+  };
+
+  // The receiver's cumulative probe byte counter, integrated for the step
+  // that is running: the step begins arriving one round trip in and is
+  // fully counted by its end. A delivered step feeds twice its own wire
+  // bytes, because the verdict window is duration plus serialization.
+  void IntegrateProbe(const std::string& id, Timestamp now) {
+    ProbeFeed& feed = feeds_[id];
+    const PathSnapshot snapshot = SnapshotOf(id);
+    const bool step_changed = snapshot.probing &&
+                              (snapshot.rate_kbps != feed.rate_kbps ||
+                               !feed.was_probing);
+    if (step_changed) {
+      feed.step_start = now;
+      feed.step_base = feed.bytes;
+      feed.step_index++;
+      int duration_ms = config_.probe_duration_ms;
+      if (feed.step_index < static_cast<int>(
+                                config_.connect_probe_steps.size())) {
+        duration_ms = config_.connect_probe_steps[feed.step_index].duration_ms;
+      }
+      feed.step_bytes = static_cast<uint64_t>(snapshot.rate_kbps) * 125 * 2 *
+                        static_cast<uint64_t>(duration_ms) / 1000;
+      feed.rate_kbps = snapshot.rate_kbps;
+    }
+    feed.was_probing = snapshot.probing;
+    if (snapshot.probing && feed.step_start.IsFinite()) {
+      const ProbeStep& step =
+          feed.step_index < static_cast<int>(
+                                config_.connect_probe_steps.size())
+              ? config_.connect_probe_steps[feed.step_index]
+              : ProbeStep{0, config_.probe_duration_ms};
+      const int64_t since = (now - feed.step_start).ms() - 40;
+      // The rise completes a little before the verdict window ends, so
+      // the few ms between the real probe start and the first feed tick
+      // cannot dilute the verdict.
+      const double t =
+          std::clamp(static_cast<double>(since) /
+                         std::max(1, step.duration_ms - 10),
+                     0.0, 1.0);
+      feed.bytes = feed.step_base + static_cast<uint64_t>(feed.step_bytes * t);
+    }
+  }
+
+  // Feeds a receive report of `id`: a steady media rate, the configured
+  // loss and the probe bytes integrated so far.
+  void FeedReport(const std::string& id) {
+    data_bytes_ += static_cast<uint64_t>(data_kbps_) * 125 * 5 / 1000;
+    expected_ += 20;
+    received_ += static_cast<uint64_t>(20 * (1.0 - loss_ratio_));
+    PathReportMessage report;
+    report.first_seq = 1;
+    report.expected = expected_;
+    report.received = received_;
+    report.received_bytes = data_bytes_;
+    report.probe_bytes = feeds_[id].bytes;
+    report.report_time_us = static_cast<uint64_t>(now_ms_) * 1000;
+    controller_.OnReport(id, report, Timestamp::Millis(now_ms_));
+  }
+
+  PathControllerConfig config_;
+  FieldTrials field_trials_;
+  RecordingSink sink_;
+  PathController controller_;
+  int64_t now_ms_ = 0;
+  int echo_seq_ = 0;
+  uint64_t data_bytes_ = 0;
+  uint64_t expected_ = 0;
+  uint64_t received_ = 0;
+  std::vector<std::string> path_ids_;
+  std::map<std::string, ProbeFeed> feeds_;
+};
+
+TEST(PathControllerQuotaTest, QuotaCapsRateAndDrain) {
+  ControllerHarness h(PathControllerConfig{});
+  h.BringUp("a");
+  const int measured = h.SnapshotOf("a").bandwidth_kbps;
+  ASSERT_GE(measured, kMinPathBandwidthKbps);
+  ASSERT_LE(measured, kMaxPathBandwidthKbps);
+  EXPECT_FALSE(h.SnapshotOf("a").probing);
+  // Without a quota the path is shaped at its estimate.
+  EXPECT_EQ(h.SnapshotOf("a").rate_kbps, measured);
+
+  // Half the measured capacity: the clamp is the single choke point that
+  // feeds the shaping rate, the drain and the encoder target.
+  const int quota = measured / 2;
+  h.controller().SetPathQuota("a", quota);
+  h.Advance(h.now_ms() + 100);
+  const PathSnapshot snapshot = h.SnapshotOf("a");
+  EXPECT_EQ(snapshot.quota_kbps, quota);
+  EXPECT_TRUE(snapshot.quota_bound());
+  EXPECT_EQ(snapshot.rate_kbps, quota)
+      << "shaping rate did not follow the clamp";
+  // The quota enters as usable bandwidth - it is not discounted again.
+  EXPECT_EQ(h.controller().quality().target().usable_bandwidth_kbps, quota);
+  // The encoder target is the ladder of the clamped drain, exactly what
+  // the stateless policy decides for it (no second 0.8).
+  EXPECT_EQ(h.controller().EncoderTargetKbps(),
+            ChooseQualityForBandwidth(quota,
+                                      PathControllerConfig{}
+                                          .control_overhead_kbps)
+                .bitrate_kbps);
+  EXPECT_LE(h.controller().MediaRateCapKbps(), quota);
+  // The scheduler sees the clamped rate, and the quota bound flag.
+  const std::vector<SchedulerPath> scheduler_paths =
+      h.controller().SchedulerPaths(Timestamp::Millis(h.now_ms()));
+  ASSERT_EQ(scheduler_paths.size(), 1u);
+  EXPECT_EQ(scheduler_paths[0].rate_kbps, quota);
+  EXPECT_TRUE(scheduler_paths[0].quota_bound);
+}
+
+TEST(PathControllerQuotaTest, ZeroQuotaMeansUnlimited) {
+  // T1-U2 / T1-U13: a path quota of 0 is the session's "unconfigured" -
+  // the path runs exactly as it would without a control plane, at the
+  // rate it measured, with the same encoder target and media cap.
+  ControllerHarness control(PathControllerConfig{});
+  control.BringUp("a");
+  control.Advance(control.now_ms() + 500);
+
+  ControllerHarness h(PathControllerConfig{});
+  h.BringUp("a");
+  h.controller().SetPathQuota("a", 0);
+  h.Advance(h.now_ms() + 500);
+  const PathSnapshot quota_zero = h.SnapshotOf("a");
+  const PathSnapshot untouched = control.SnapshotOf("a");
+  EXPECT_FALSE(quota_zero.quota_bound());
+  EXPECT_EQ(quota_zero.rate_kbps, untouched.rate_kbps);
+  EXPECT_EQ(quota_zero.bandwidth_kbps, untouched.bandwidth_kbps);
+  EXPECT_EQ(h.controller().MediaRateCapKbps(),
+            control.controller().MediaRateCapKbps());
+  EXPECT_EQ(h.controller().EncoderTargetKbps(),
+            control.controller().EncoderTargetKbps());
+  EXPECT_EQ(h.controller().quality().target().usable_bandwidth_kbps,
+            control.controller().quality().target().usable_bandwidth_kbps);
+  // The scheduler still carries the path: media flows on it.
+  const std::vector<SchedulerPath> scheduler_paths =
+      h.controller().SchedulerPaths(Timestamp::Millis(h.now_ms()));
+  ASSERT_EQ(scheduler_paths.size(), 1u);
+  EXPECT_EQ(scheduler_paths[0].rate_kbps, untouched.rate_kbps);
+  EXPECT_FALSE(scheduler_paths[0].quota_bound);
+}
+
+TEST(PathControllerQuotaTest, QuotaAboveCapacityLeavesThePathAlone) {
+  ControllerHarness h(PathControllerConfig{});
+  h.BringUp("a");
+  const int measured = h.SnapshotOf("a").bandwidth_kbps;
+  h.controller().SetPathQuota("a", 2 * kMaxPathBandwidthKbps);
+  // Between the first growth probe's verdict and the second's start.
+  h.Advance(h.now_ms() + 500);
+  EXPECT_FALSE(h.SnapshotOf("a").quota_bound());
+  EXPECT_FALSE(h.SnapshotOf("a").probing);
+  EXPECT_EQ(h.SnapshotOf("a").bandwidth_kbps, measured);
+  EXPECT_EQ(h.SnapshotOf("a").rate_kbps, measured);
+  EXPECT_EQ(h.controller().quality().target().usable_bandwidth_kbps, measured);
+}
+
+TEST(PathControllerQuotaTest, ConnectProbeIgnoresQuota) {
+  // A quota below the connect probe steps must not keep the path from
+  // measuring what it carries: the probe is exempt, otherwise a leased
+  // path could never learn its capacity.
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", /*is_direct=*/false, /*quota_kbps=*/4000);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.Advance(165);
+  EXPECT_TRUE(h.SnapshotOf("a").probing)
+      << "connect probe did not run on a quota bound path";
+  h.Advance(500);
+  const PathSnapshot snapshot = h.SnapshotOf("a");
+  EXPECT_FALSE(snapshot.probing);
+  EXPECT_EQ(snapshot.bandwidth_kbps, kMaxPathBandwidthKbps * 97 / 100)
+      << "the probe stopped at the quota instead of measuring the link";
+  EXPECT_EQ(snapshot.rate_kbps, 4000);
+  EXPECT_TRUE(snapshot.quota_bound());
+}
+
+TEST(PathControllerQuotaTest, QuotaBoundPathDoesNotGrowthProbe) {
+  // The control run: without a quota the active path looks for spare
+  // capacity, which is exactly what a quota bound path must not do - its
+  // probe steps are sized from the capacity estimate and would push
+  // several times past the quota.
+  ControllerHarness control(PathControllerConfig{});
+  control.BringUp("a");
+  bool control_probed = false;
+  const int64_t control_end = control.now_ms() + 4000;
+  while (control.now_ms() < control_end) {
+    control.Advance(std::min(control_end, control.now_ms() + 200));
+    if (control.SnapshotOf("a").probing) {
+      control_probed = true;
+    }
+  }
+  EXPECT_TRUE(control_probed) << "control run never growth probed";
+
+  ControllerHarness h(PathControllerConfig{});
+  h.BringUp("a");
+  h.controller().SetPathQuota("a", 4000);
+  const int64_t end = h.now_ms() + 4000;
+  while (h.now_ms() < end) {
+    h.Advance(std::min(end, h.now_ms() + 200));
+    const bool after = h.SnapshotOf("a").probing;
+
+    EXPECT_FALSE(after)
+        << "growth probe ran on a quota bound path at " << h.now_ms();
+  }
+}
+
+TEST(PathControllerQuotaTest, RetiredPathIsNeverSelected) {
+  ControllerHarness h(PathControllerConfig{});
+  h.BringUp("a");
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  h.controller().RetirePath("a", Timestamp::Millis(h.now_ms()));
+  h.Advance(h.now_ms() + 2000);
+  const PathSnapshot snapshot = h.SnapshotOf("a");
+  EXPECT_TRUE(snapshot.retired);
+  EXPECT_EQ(snapshot.phase, PathPhase::kRetired);
+  EXPECT_FALSE(snapshot.active);
+  EXPECT_EQ(snapshot.rate_kbps, 0);
+  EXPECT_EQ(snapshot.quota_kbps, 0);
+  // Not in the scheduler paths: no shaping slot, no control traffic.
+  bool in_scheduler_paths = false;
+  for (const SchedulerPath& path :
+       h.controller().SchedulerPaths(Timestamp::Millis(h.now_ms()))) {
+    if (path.id == "a") {
+      in_scheduler_paths = true;
+    }
+  }
+  EXPECT_FALSE(in_scheduler_paths);
+}
+
+TEST(PathControllerQuotaTest, RetiredPathStopsHandshakeChatter) {
+  // A failed path retries its handshake every `failed_retry_ms`. A
+  // retired path is silent: its lease is gone, so the retries would only
+  // be chatter on a link nobody pays for.
+  PathControllerConfig config;
+  ControllerHarness h(config);
+  h.AddCandidate("a");
+  h.Start();
+  h.Advance(600);  // No answer: the handshake keeps retrying.
+  ASSERT_GT(h.sink().handshakes("a"), 0);
+
+  h.controller().RetirePath("a", Timestamp::Millis(h.now_ms()));
+  const int handshakes_at_retire = h.sink().handshakes("a");
+  h.Advance(h.now_ms() + 3 * config.failed_retry_ms + 100);
+  EXPECT_EQ(h.sink().handshakes("a"), handshakes_at_retire)
+      << "a retired path kept handshaking";
+
+  // The control run without the retire: the retries continue.
+  ControllerHarness control(config);
+  control.AddCandidate("a");
+  control.Start();
+  control.Advance(600);
+  const int control_handshakes = control.sink().handshakes("a");
+  control.Advance(control.now_ms() + 3 * config.failed_retry_ms + 100);
+  EXPECT_GT(control.sink().handshakes("a"), control_handshakes);
+}
+
+namespace {
+
+// Brings two paths up, congests them together for one stretch (which
+// merges them into a shared bottleneck group with a cap), lets the queue
+// calm down and reports whether any probe padding went out afterwards -
+// the observable of a group probe. With `with_quota` the first path is
+// quota bound below its capacity, which must suppress the probe.
+void RunGroupProbe(bool with_quota, bool* saw_probe) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  if (with_quota) {
+    h.controller().SetPathQuota("a", 1000);
+  }
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  ASSERT_TRUE(h.SnapshotOf("b").active);
+
+  // Congest both paths together: a uniform 25% loss above the paths'
+  // random floor plus a uniform 10 ms queue delay (echoes of 50 ms against
+  // a 40 ms base) crosses the congestion line on both paths in the same
+  // ticks, without tripping the jitter or divergence rules of the
+  // stability check. One shared sighting merges them and sets the group
+  // cap.
+  h.loss_ratio_ = 0.6;
+  int64_t end = h.now_ms() + 250;
+  while (h.now_ms() < end) {
+    h.Advance(h.now_ms() + 5);
+    PingEchoMessage echo;
+    echo.seq = 1;
+    echo.send_time_us = (h.now_ms() - 60) * 1000;
+    echo.recv_time_us = h.now_ms() * 1000;
+    h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+    h.controller().OnPingEcho("b", echo, Timestamp::Millis(h.now_ms()));
+  }
+  h.loss_ratio_ = 0.0;
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the two paths never merged into a group";
+
+  // The queue calms (the harness echoes are back at 40 ms) and the group
+  // may probe its cap as a whole, which pushes padding while it runs.
+  *saw_probe = false;
+  end = h.now_ms() + 3000;
+  while (h.now_ms() < end) {
+    h.Advance(h.now_ms() + 5);
+    for (const SchedulerPath& path :
+         h.controller().SchedulerPaths(Timestamp::Millis(h.now_ms()))) {
+      if (path.padding) {
+        *saw_probe = true;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+TEST(PathControllerQuotaTest, GroupProbeSuppressedWhenAnyMemberQuotaBound) {
+  // The control run shows the group probe really fires without a quota,
+  // so the assertion below can detect it.
+  bool control_probed = false;
+  RunGroupProbe(/*with_quota=*/false, &control_probed);
+  EXPECT_TRUE(control_probed) << "control run never group probed";
+
+  bool quota_probed = false;
+  RunGroupProbe(/*with_quota=*/true, &quota_probed);
+  EXPECT_FALSE(quota_probed)
+      << "group probe ran while a member was quota bound";
+}
+
+// ---------------------------------------------------------------------------
+// Quota counters in the scheduler
+// ---------------------------------------------------------------------------
+
+TEST(PathTransportTest, QuotaOverageIsNearlyZeroUnderSteadyRate) {
+  // Media offered just under the path's shaped rate: the token bucket
+  // lets a full bucket take one larger packet into debt, and that burst is
+  // the only legitimate overage. Over the run it must stay near zero.
+  std::map<std::string, std::pair<int, int>> paths = {{"a", {5000, 20}}};
+  std::vector<SchedulerPath> scheduler_paths;
+  SchedulerPath path;
+  path.id = "a";
+  path.rate_kbps = 5000;
+  path.quota_bound = true;
+  scheduler_paths.push_back(path);
+  TransportPair pair(MakeSchedulerConfig(), paths);
+  pair.scheduler().SetPaths(scheduler_paths);
+  pair.scheduler().SetErasureLoss(0.02);
+
+  uint16_t sequence = 0;
+  // 30 fps of ~17.7 kB frames: about 4.3 Mbps of media, parity fills the
+  // rest of the 5 Mbps the path is shaped to.
+  for (int frame = 0; frame < 45; ++frame) {
+    for (int packet = 0; packet < 16; ++packet) {
+      const bool marker = packet == 15;
+      pair.scheduler().EnqueueRtp(
+          MakeRtpPacket(sequence++, frame * 3000, marker, marker ? 400 : 1150),
+          PacketOptions(), Timestamp::Millis(pair.now_ms()));
+      ++sequence;
+    }
+    pair.RunUntil(pair.now_ms() + 33);
+  }
+  pair.RunUntil(pair.now_ms() + 400);
+
+  const SchedulerStats stats = pair.scheduler().stats();
+  const uint64_t sent = stats.media_bytes + stats.parity_bytes +
+                        stats.rtx_bytes + stats.padding_bytes;
+  EXPECT_GT(sent, 0u);
+  EXPECT_LE(stats.quota_overage_bytes, sent / 100)
+      << stats.quota_overage_bytes << " overage bytes of " << sent;
+}
+
+TEST(PathTransportTest, QuotaCutHaltsWireWithinOneTickAndCountsDrops) {
+  // Rate 4000, then re-paths at 2000 with the quota bound flag: the wire
+  // rate comes down to the new cap and the stale frame valve counts the
+  // packets it had to drop while the quota starved the drain.
+  std::map<std::string, std::pair<int, int>> paths = {{"a", {4000, 20}}};
+  std::vector<SchedulerPath> scheduler_paths;
+  SchedulerPath path;
+  path.id = "a";
+  path.rate_kbps = 4000;
+  scheduler_paths.push_back(path);
+  PathScheduler::Config config = MakeSchedulerConfig();
+  config.frame_max_age_ms = 150;
+  TransportPair pair(config, paths);
+  pair.scheduler().SetPaths(scheduler_paths);
+  pair.scheduler().SetErasureLoss(0.02);
+
+  const int64_t start = pair.now_ms();
+  // A frame that stalls the path far past its age limit, small frames
+  // behind it.
+  uint16_t sequence = 0;
+  for (int packet = 0; packet < 140; ++packet) {
+    pair.scheduler().EnqueueRtp(
+        MakeRtpPacket(sequence++, 1000, packet == 139, 1200), PacketOptions(),
+        Timestamp::Millis(start));
+  }
+  for (int frame = 1; frame <= 6; ++frame) {
+    for (int packet = 0; packet < 3; ++packet) {
+      pair.scheduler().EnqueueRtp(
+          MakeRtpPacket(sequence++, 1000 + frame * 3000, packet == 2, 900),
+          PacketOptions(), Timestamp::Millis(start + frame * 33));
+    }
+  }
+  pair.RunUntil(start + 100);
+  const uint64_t sent_at_cut = pair.network().sent_bytes("a");
+  SchedulerPath cut = path;
+  cut.rate_kbps = 2000;
+  cut.quota_bound = true;
+  pair.scheduler().SetPaths({cut});
+  pair.RunUntil(start + 500);
+
+  // Wire rate at the new cap: 2000 kbps = 250 bytes per ms; over the 400
+  // ms after the cut that is 100000 bytes, plus the burst of one bucket.
+  const uint64_t sent_after_cut = pair.network().sent_bytes("a") - sent_at_cut;
+  EXPECT_LE(sent_after_cut, 2000u * 125 * 400 / 1000 + 4000u)
+      << sent_after_cut << " bytes in 400 ms at a 2000 kbps quota";
+  EXPECT_GE(sent_after_cut, 15000u);
+
+  const SchedulerStats stats = pair.scheduler().stats();
+  // Every rate bearing path is quota bound, so every stale drop of the
+  // window is a quota drop.
+  EXPECT_GT(stats.stale_packets_dropped, 0u);
+  EXPECT_GT(stats.quota_dropped_packets, 0u);
+  EXPECT_EQ(stats.quota_dropped_packets, stats.stale_packets_dropped);
+}
+
+TEST(PathTransportTest, QuotaDropsAreNotCountedWhenAPathIsUnbound) {
+  // Two paths, only one quota bound: the stale drops of the window are
+  // not attributed to the quota - the unbound path could have carried
+  // them.
+  std::map<std::string, std::pair<int, int>> paths = {{"a", {4000, 20}},
+                                                      {"b", {4000, 30}}};
+  std::vector<SchedulerPath> scheduler_paths;
+  SchedulerPath bound;
+  bound.id = "a";
+  bound.rate_kbps = 4000;
+  SchedulerPath unbound;
+  unbound.id = "b";
+  unbound.rate_kbps = 4000;
+  scheduler_paths.push_back(bound);
+  scheduler_paths.push_back(unbound);
+  PathScheduler::Config config = MakeSchedulerConfig();
+  config.frame_max_age_ms = 150;
+  TransportPair pair(config, paths);
+  pair.scheduler().SetPaths(scheduler_paths);
+  pair.scheduler().SetErasureLoss(0.02);
+
+  const int64_t start = pair.now_ms();
+  uint16_t sequence = 0;
+  for (int packet = 0; packet < 280; ++packet) {
+    pair.scheduler().EnqueueRtp(
+        MakeRtpPacket(sequence++, 1000, packet == 279, 1200), PacketOptions(),
+        Timestamp::Millis(start));
+  }
+  pair.RunUntil(start + 60);
+  SchedulerPath bound_cut = bound;
+  bound_cut.rate_kbps = 2000;
+  bound_cut.quota_bound = true;
+  pair.scheduler().SetPaths({bound_cut, unbound});
+  pair.RunUntil(start + 400);
+
+  EXPECT_GT(pair.scheduler().stats().stale_packets_dropped, 0u);
+  EXPECT_EQ(pair.scheduler().stats().quota_dropped_packets, 0u);
+}
+
+TEST(PathTransportTest, ControlBypassesQuota) {
+  // Control traffic never waits behind a quota bound path's media: the
+  // frame health feedback rides it, so it must keep flowing even when the
+  // quota starves the path.
+  std::map<std::string, std::pair<int, int>> paths = {{"a", {2000, 20}}};
+  std::vector<SchedulerPath> scheduler_paths;
+  SchedulerPath path;
+  path.id = "a";
+  path.rate_kbps = 2000;
+  path.quota_bound = true;
+  scheduler_paths.push_back(path);
+  TransportPair pair(MakeSchedulerConfig(), paths);
+  pair.scheduler().SetPaths(scheduler_paths);
+  pair.scheduler().SetErasureLoss(0.02);
+
+  const int64_t start = pair.now_ms();
+  uint16_t sequence = 0;
+  for (int packet = 0; packet < 330; ++packet) {
+    pair.scheduler().EnqueueRtp(
+        MakeRtpPacket(sequence++, 0, packet == 329, 1200), PacketOptions(),
+        Timestamp::Millis(start));
+  }
+  const uint8_t rtcp[40] = {};
+  pair.scheduler().EnqueueRtcp(rtcp, Timestamp::Millis(start));
+  EXPECT_EQ(pair.scheduler().SendRedundant(PathFrameType::kInput, rtcp), 1u);
+  EXPECT_GT(pair.scheduler().stats().control_bytes, 0u);
+  EXPECT_GT(pair.network().sent_packets("a"), 0u);
+  EXPECT_EQ(pair.rtp_sent(), 0u);
+  // Nothing left the scheduler as media: the quota bound flag changes no
+  // shaping behavior of its own - the clamp lives in the controller.
+  EXPECT_EQ(pair.scheduler().stats().media_packets, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Lease contract
+// ---------------------------------------------------------------------------
+
+LeaseResponse ValidLease() {
+  LeaseResponse lease;
+  lease.lease_id = "lease-1";
+  lease.ttl_ms = 60000;
+  LeasedPath relay;
+  relay.path_id = "relay-07";
+  relay.kind = LeasePathKind::kRelay;
+  relay.endpoint = "1.2.3.4:3478";
+  relay.quota_kbps = 4000;
+  relay.ttl_ms = 60000;
+  lease.paths.push_back(relay);
+  LeasedPath direct;
+  direct.path_id = "direct";
+  direct.kind = LeasePathKind::kDirect;
+  direct.quota_kbps = 8000;
+  direct.ttl_ms = 60000;
+  lease.paths.push_back(direct);
+  return lease;
+}
+
+TEST(LeaseTypesTest, RoundTripAndValidate) {
+  // The contract types carry a relative TTL and a per path quota; a valid
+  // lease validates, and every degenerate shape the design names is
+  // rejected (the JSON encoding lives with the HTTP binding outside the
+  // module, so validation is the module's contract surface).
+  EXPECT_EQ(ValidateLeaseResponse(ValidLease()), LeaseValidity::kValid);
+
+  LeaseResponse lease = ValidLease();
+  lease.paths.clear();
+  EXPECT_EQ(ValidateLeaseResponse(lease), LeaseValidity::kEmptyPathList);
+
+  lease = ValidLease();
+  lease.ttl_ms = 0;
+  EXPECT_EQ(ValidateLeaseResponse(lease), LeaseValidity::kBadTtl);
+  lease.ttl_ms = 60000;
+  lease.lease_id.clear();
+  EXPECT_EQ(ValidateLeaseResponse(lease), LeaseValidity::kBadTtl);
+
+  lease = ValidLease();
+  lease.paths[0].path_id.clear();
+  EXPECT_EQ(ValidateLeaseResponse(lease), LeaseValidity::kEmptyPathId);
+
+  lease = ValidLease();
+  lease.paths[0].kind = static_cast<LeasePathKind>(99);
+  EXPECT_EQ(ValidateLeaseResponse(lease), LeaseValidity::kUnknownKind);
+
+  lease = ValidLease();
+  lease.paths[0].quota_kbps = -1;
+  EXPECT_EQ(ValidateLeaseResponse(lease), LeaseValidity::kNegativeQuota);
+
+  lease = ValidLease();
+  lease.paths[1].path_id = lease.paths[0].path_id;
+  EXPECT_EQ(ValidateLeaseResponse(lease), LeaseValidity::kDuplicatePathId);
+
+  // Every quota zero: honored strictly the lease would stand between the
+  // caller's candidates and their media.
+  lease = ValidLease();
+  for (LeasedPath& path : lease.paths) {
+    path.quota_kbps = 0;
+  }
+  EXPECT_EQ(ValidateLeaseResponse(lease), LeaseValidity::kAllZeroQuota);
+
+  // A zero quota on one path is the same rejection (T1-U3): a lease never
+  // carries a zero quota - 0 is the session's "unconfigured" meaning, and
+  // a lease that wants a path silenced retires it instead. Honoring the
+  // zero would uncap the path the lease meant to bound.
+  lease = ValidLease();
+  lease.paths[0].quota_kbps = 0;
+  EXPECT_EQ(ValidateLeaseResponse(lease), LeaseValidity::kAllZeroQuota);
+}
+
+TEST(LeaseTypesTest, EvictionReasonMapping) {
+  // Every reason string the controller writes maps onto the contract.
+  EXPECT_EQ(EvictionCauseFromString("rtt diverged from stable set"),
+            EvictionCause::kRttDiverged);
+  EXPECT_EQ(EvictionCauseFromString("jitter above limit"),
+            EvictionCause::kRttDiverged);
+  EXPECT_EQ(EvictionCauseFromString("loss diverged from stable set"),
+            EvictionCause::kLossDiverged);
+  EXPECT_EQ(EvictionCauseFromString("sustained overload below 2 Mbps"),
+            EvictionCause::kOveruse);
+  EXPECT_EQ(EvictionCauseFromString("bandwidth left 2-10 Mbps"),
+            EvictionCause::kDegraded);
+  EXPECT_EQ(EvictionCauseFromString("feedback lost"),
+            EvictionCause::kUnreachable);
+  EXPECT_EQ(EvictionCauseFromString("something new"), EvictionCause::kNone);
+
+  EXPECT_STREQ(EvictionCauseToString(EvictionCause::kRttDiverged),
+               "rtt_diverged");
+  EXPECT_STREQ(EvictionCauseToString(EvictionCause::kLossDiverged),
+               "loss_diverged");
+  EXPECT_STREQ(EvictionCauseToString(EvictionCause::kOveruse), "overuse");
+  EXPECT_STREQ(EvictionCauseToString(EvictionCause::kDegraded), "degraded");
+  EXPECT_STREQ(EvictionCauseToString(EvictionCause::kUnreachable),
+               "unreachable");
+  EXPECT_STREQ(EvictionCauseToString(EvictionCause::kNone), "");
+}
+
+// ---------------------------------------------------------------------------
+// Fake lease server
+// ---------------------------------------------------------------------------
+
+TEST(FakeLeaseServerTest, ScriptedFailures) {
+  FakeLeaseServer server;
+  LeaseCallResult unavailable;
+  unavailable.code = LeaseCallResult::Code::kUnavailable;
+  LeaseCallResult server_error;
+  server_error.code = LeaseCallResult::Code::kServerError;
+  LeaseCallResult timeout;
+  timeout.code = LeaseCallResult::Code::kTimeout;
+  LeaseCallResult malformed;
+  malformed.code = LeaseCallResult::Code::kMalformed;
+  server.EnqueueResult(unavailable);
+  server.EnqueueResult(server_error);
+  server.EnqueueResult(timeout);
+  server.EnqueueResult(malformed);
+  server.SetLease(ValidLease());
+
+  EXPECT_EQ(server.RequestLease(LeaseRequest{}).code,
+            LeaseCallResult::Code::kUnavailable);
+  EXPECT_EQ(server.RenewLease("lease-1").code,
+            LeaseCallResult::Code::kServerError);
+  UsageReport report;
+  report.lease_id = "lease-1";
+  EXPECT_EQ(server.ReportUsage(report).code,
+            LeaseCallResult::Code::kTimeout);
+  EXPECT_EQ(server.ReportUsage(report).code,
+            LeaseCallResult::Code::kMalformed);
+  // The script ran out: the default answers kOk with the set lease.
+  const LeaseCallResult ok = server.RequestLease(LeaseRequest{});
+  EXPECT_EQ(ok.code, LeaseCallResult::Code::kOk);
+  EXPECT_EQ(ok.lease.lease_id, "lease-1");
+  EXPECT_EQ(ok.lease.paths.size(), 2u);
+
+  server.ReleaseLease("lease-1");
+  EXPECT_EQ(server.releases().size(), 1u);
+  EXPECT_EQ(server.releases()[0], "lease-1");
+  EXPECT_EQ(server.requests().size(), 2u);
+  EXPECT_EQ(server.renewals().size(), 1u);
+  EXPECT_EQ(server.usage_reports().size(), 2u);
+}
+
+TEST(FakeLeaseServerTest, ScriptedOkOverridesTheDefaultLease) {
+  FakeLeaseServer server;
+  LeaseResponse scripted;
+  scripted.lease_id = "scripted";
+  scripted.ttl_ms = 1000;
+  LeasedPath path;
+  path.path_id = "p";
+  path.quota_kbps = 100;
+  scripted.paths.push_back(path);
+  LeaseCallResult ok;
+  ok.code = LeaseCallResult::Code::kOk;
+  ok.lease = scripted;
+  server.EnqueueResult(ok);
+  server.SetLease(ValidLease());
+  const LeaseCallResult result = server.RequestLease(LeaseRequest{});
+  ASSERT_EQ(result.code, LeaseCallResult::Code::kOk);
+  EXPECT_EQ(result.lease.lease_id, "scripted");
+  EXPECT_EQ(result.lease.paths.size(), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// Lease client state machine
+// ---------------------------------------------------------------------------
+
+class RecordingHandler : public LeaseHandler {
+ public:
+  bool OnLease(const LeaseResponse& lease, Timestamp now) override {
+    leases.emplace_back(lease.lease_id, now.ms());
+    // The pool validates before it applies; the client degrades when the
+    // handler says no.
+    return accept_leases && ValidateLeaseResponse(lease) == LeaseValidity::kValid;
+  }
+  void OnLeaseExpired(Timestamp now) override {
+    expirations.push_back(now.ms());
+  }
+  std::optional<UsageReport> OnUsageDue(int64_t window_ms,
+                                        Timestamp now) override {
+    usage_due.push_back({window_ms, now.ms()});
+    UsageReport report;
+    report.window_ms = window_ms;
+    report.quota_dropped_packets = ++built;
+    return report;
+  }
+
+  std::vector<std::pair<std::string, int64_t>> leases;
+  std::vector<int64_t> expirations;
+  std::vector<std::pair<int64_t, int64_t>> usage_due;
+  uint64_t built = 0;
+  bool accept_leases = true;
+};
+
+class LeaseClientTest : public ::testing::Test {
+ protected:
+  LeaseClientTest() {
+    config_.client_session_uuid = "uuid-1";
+    config_.jitter_seed = 7;
+    Rebuild();
+  }
+
+  // Scripts the next request to succeed with the given lease, then hands
+  // everything that follows to `fallback`.
+  void GrantLeaseThen(const LeaseResponse& lease, LeaseCallResult fallback) {
+    server.SetLease(lease);
+    LeaseCallResult ok;
+    ok.code = LeaseCallResult::Code::kOk;
+    server.EnqueueResult(ok);
+    server.SetDefaultResult(fallback);
+  }
+
+  void Rebuild() {
+    handler = std::make_unique<RecordingHandler>();
+    client = std::make_unique<LeaseClient>(config_, &server, handler.get());
+  }
+
+  LeaseClientConfig config_;
+  FakeLeaseServer server;
+  std::unique_ptr<RecordingHandler> handler;
+  std::unique_ptr<LeaseClient> client;
+};
+
+TEST_F(LeaseClientTest, RenewsAtEightyPercent) {
+  // Default kOk with the lease body: the request and both renewals
+  // succeed (renewals may return adjusted quotas; here they renew it).
+  server.SetLease(ValidLease());
+  LeaseCallResult ok;
+  ok.code = LeaseCallResult::Code::kOk;
+  server.EnqueueResult(ok);
+  client->Start(Timestamp::Millis(0));
+  client->Tick(Timestamp::Millis(0));
+  ASSERT_TRUE(client->has_lease());
+  ASSERT_EQ(server.requests().size(), 1u);
+  EXPECT_EQ(handler->leases.size(), 1u);
+  EXPECT_EQ(handler->usage_due.size(), 0u);
+
+  // Renewal fires inside the TTL at 80% of it - on the caller's clock,
+  // never on the server's absolute stamp.
+  client->Tick(Timestamp::Millis(47999));
+  EXPECT_EQ(server.renewals().size(), 0u);
+  client->Tick(Timestamp::Millis(48000));
+  ASSERT_EQ(server.renewals().size(), 1u);
+  EXPECT_EQ(server.renewals()[0], "lease-1");
+  EXPECT_EQ(handler->leases.size(), 2u);
+  // The renewed lease restarts the cycle from the renewal.
+  client->Tick(Timestamp::Millis(48000 + 47999));
+  EXPECT_EQ(server.renewals().size(), 1u);
+  client->Tick(Timestamp::Millis(48000 + 48000));
+  EXPECT_EQ(server.renewals().size(), 2u);
+}
+
+TEST_F(LeaseClientTest, BacksOffOnUnreachable) {
+  LeaseCallResult down;
+  down.code = LeaseCallResult::Code::kUnavailable;
+  server.SetDefaultResult(down);
+  client->Start(Timestamp::Millis(0));
+  client->Tick(Timestamp::Millis(0));
+  EXPECT_FALSE(client->has_lease());
+  EXPECT_EQ(server.requests().size(), 1u);
+  ASSERT_TRUE(client->next_attempt_at().has_value());
+  const Timestamp first_retry = *client->next_attempt_at();
+  // Exponential in the failures with +-25% jitter: the first retry sits
+  // in [750, 1250) ms, the second in [1500, 2500) after it - always
+  // further out.
+  EXPECT_GE(first_retry.ms(), 750);
+  EXPECT_LE(first_retry.ms(), 1250);
+  client->Tick(Timestamp::Millis(700));
+  EXPECT_EQ(server.requests().size(), 1u) << "tick before the backoff ran";
+  client->Tick(first_retry);
+  EXPECT_EQ(server.requests().size(), 2u);
+  const Timestamp second_retry = *client->next_attempt_at();
+  EXPECT_GE(second_retry.ms(), first_retry.ms() + 1500);
+  EXPECT_LT(second_retry.ms(), first_retry.ms() + 2500);
+  // No lease means no quota and no change to the session: nothing was
+  // applied.
+  EXPECT_TRUE(handler->leases.empty());
+  EXPECT_TRUE(handler->expirations.empty());
+}
+
+TEST_F(LeaseClientTest, CachesUsageOn500AndRetries) {
+  LeaseCallResult server_error;
+  server_error.code = LeaseCallResult::Code::kServerError;
+  GrantLeaseThen(ValidLease(), server_error);
+  client->Start(Timestamp::Millis(0));
+  client->Tick(Timestamp::Millis(0));
+  ASSERT_TRUE(client->has_lease());
+
+  // Three windows fail: the samples are cached, media keeps flowing, the
+  // lease stays.
+  client->Tick(Timestamp::Millis(10000));
+  client->Tick(Timestamp::Millis(20000));
+  client->Tick(Timestamp::Millis(30000));
+  EXPECT_TRUE(client->has_lease());
+  EXPECT_EQ(handler->usage_due.size(), 3u);
+  EXPECT_EQ(server.usage_reports().size(), 3u);
+  EXPECT_EQ(client->usage_cache_size(), 3u);
+
+  // The server answers again: the backlog is flushed, oldest first, and
+  // every report goes out under the lease it was built for.
+  LeaseCallResult ok;
+  ok.code = LeaseCallResult::Code::kOk;
+  server.SetDefaultResult(ok);
+  client->Tick(Timestamp::Millis(40000));
+  EXPECT_TRUE(client->has_lease());
+  EXPECT_EQ(client->usage_cache_size(), 0u);
+  EXPECT_EQ(server.usage_reports().size(), 7u);
+  EXPECT_EQ(server.usage_reports()[3].quota_dropped_packets, 1u);
+  EXPECT_EQ(server.usage_reports()[6].quota_dropped_packets, 4u);
+  for (const UsageReport& sent : server.usage_reports()) {
+    EXPECT_EQ(sent.lease_id, "lease-1");
+  }
+}
+
+TEST_F(LeaseClientTest, UsageCacheIsBounded) {
+  config_.usage_cache_limit = 3;
+  Rebuild();
+  LeaseCallResult server_error;
+  server_error.code = LeaseCallResult::Code::kServerError;
+  GrantLeaseThen(ValidLease(), server_error);
+  client->Start(Timestamp::Millis(0));
+  client->Tick(Timestamp::Millis(0));
+  // Five windows before the lease's TTL ends (an expiry would clear the
+  // cache by design); the oldest samples fall off at the limit.
+  for (int i = 1; i <= 5; ++i) {
+    client->Tick(Timestamp::Millis(i * 10000));
+  }
+  EXPECT_EQ(client->usage_cache_size(), 3u);
+  EXPECT_TRUE(client->has_lease());
+}
+
+TEST_F(LeaseClientTest, ReRequestsAfter404) {
+  LeaseCallResult not_found;
+  not_found.code = LeaseCallResult::Code::kNotFound;
+  GrantLeaseThen(ValidLease(), not_found);
+  client->Start(Timestamp::Millis(0));
+  client->Tick(Timestamp::Millis(0));
+  ASSERT_TRUE(client->has_lease());
+
+  client->Tick(Timestamp::Millis(10000));
+  // The lease is gone: its paths are retired, the cache is dropped, and a
+  // new lease is requested - never a retry into the dead one.
+  EXPECT_FALSE(client->has_lease());
+  EXPECT_EQ(handler->expirations.size(), 1u);
+  EXPECT_EQ(client->usage_cache_size(), 0u);
+  client->Tick(Timestamp::Millis(10001));
+  EXPECT_EQ(server.requests().size(), 2u);
+  EXPECT_EQ(server.renewals().size(), 0u);
+}
+
+TEST_F(LeaseClientTest, ExpiresAndRetiresAfterUnrenewedTtl) {
+  LeaseCallResult down;
+  down.code = LeaseCallResult::Code::kUnavailable;
+  GrantLeaseThen(ValidLease(), down);
+  client->Start(Timestamp::Millis(0));
+  client->Tick(Timestamp::Millis(0));
+  ASSERT_TRUE(client->has_lease());
+
+  // Renewals fail from 80% of the TTL on; the paths are kept until the
+  // TTL ends, then retired once and the client goes back to requesting.
+  client->Tick(Timestamp::Millis(48000));
+  EXPECT_TRUE(client->has_lease());
+  client->Tick(Timestamp::Millis(55000));
+  EXPECT_TRUE(handler->expirations.empty())
+      << "paths retired before the TTL ended";
+  client->Tick(Timestamp::Millis(60000));
+  EXPECT_FALSE(client->has_lease());
+  ASSERT_EQ(handler->expirations.size(), 1u);
+  EXPECT_EQ(handler->expirations[0], 60000);
+  client->Tick(Timestamp::Millis(60000));
+  EXPECT_EQ(server.requests().size(), 2u);
+}
+
+TEST_F(LeaseClientTest, ReleasesOnStopWithoutBlocking) {
+  GrantLeaseThen(ValidLease(), LeaseCallResult{});
+  client->Start(Timestamp::Millis(0));
+  client->Tick(Timestamp::Millis(0));
+  ASSERT_TRUE(client->has_lease());
+
+  // Stop returns at once - the release is fire and forget, the server
+  // recovers an unreleased lease by its TTL.
+  client->Stop(Timestamp::Millis(1000));
+  EXPECT_FALSE(client->has_lease());
+  ASSERT_EQ(server.releases().size(), 1u);
+  EXPECT_EQ(server.releases()[0], "lease-1");
+  // A second stop does not release again.
+  client->Stop(Timestamp::Millis(1001));
+  EXPECT_EQ(server.releases().size(), 1u);
+  // And nothing is pending afterwards.
+  client->Tick(Timestamp::Millis(60000));
+  EXPECT_EQ(server.requests().size(), 1u);
+  EXPECT_TRUE(handler->expirations.empty());
+}
+
+TEST_F(LeaseClientTest, DegenerateLeaseDegradesWithoutQuota) {
+  // The server answers kOk with an unusable lease: the handler rejects
+  // it, the client does not hold a lease and backs off - the caller's
+  // candidates carry the media.
+  LeaseResponse empty = ValidLease();
+  empty.paths.clear();
+  server.SetLease(empty);
+  client->Start(Timestamp::Millis(0));
+  client->Tick(Timestamp::Millis(0));
+  EXPECT_FALSE(client->has_lease());
+  EXPECT_EQ(handler->leases.size(), 1u);
+  EXPECT_EQ(handler->expirations.size(), 0u);
+  ASSERT_TRUE(client->next_attempt_at().has_value());
+  EXPECT_GT(client->next_attempt_at()->ms(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Path pool
+// ---------------------------------------------------------------------------
+
+class RecordingPoolSink : public PathPool::Sink {
+ public:
+  bool HasPath(const std::string& path_id) const override {
+    return caller_paths.count(path_id) > 0;
+  }
+  void AddLeasedCandidate(const LeasedPath& path) override {
+    added.push_back({path.path_id, path.quota_kbps});
+  }
+  void ReviveLeasedCandidate(const LeasedPath& path) override {
+    revived.push_back({path.path_id, path.quota_kbps});
+  }
+  void SetPathQuota(const std::string& path_id, int quota_kbps) override {
+    quotas[path_id] = quota_kbps;
+  }
+  void SetTotalQuotaKbps(int quota_kbps) override { total_quota = quota_kbps; }
+  void RetirePath(const std::string& path_id) override {
+    retired.push_back(path_id);
+  }
+  std::optional<UsageReport> CollectUsage(int64_t window_ms) override {
+    collected_usage.push_back(window_ms);
+    UsageReport report;
+    report.window_ms = window_ms;
+    return report;
+  }
+
+  std::set<std::string> caller_paths;
+  std::vector<std::pair<std::string, int>> added;
+  std::vector<std::pair<std::string, int>> revived;
+  std::map<std::string, int> quotas;
+  int total_quota = 0;
+  std::vector<std::string> retired;
+  std::vector<int64_t> collected_usage;
+};
+
+class PathPoolTest : public ::testing::Test {
+ protected:
+  void Rebuild() {
+    sink = std::make_unique<RecordingPoolSink>();
+    pool = std::make_unique<PathPool>(PathPool::Config{.bind = bind},
+                                      sink.get());
+  }
+
+  std::function<bool(const LeasedPath&)> bind;
+  std::unique_ptr<RecordingPoolSink> sink;
+  std::unique_ptr<PathPool> pool;
+};
+
+TEST_F(PathPoolTest, AppliesLeaseAndInjectsCandidates) {
+  Rebuild();
+  const Timestamp t0 = Timestamp::Millis(1000);
+  EXPECT_TRUE(pool->OnLease(ValidLease(), t0));
+  ASSERT_EQ(sink->added.size(), 2u);
+  EXPECT_EQ(sink->added[0].first, "relay-07");
+  EXPECT_EQ(sink->added[0].second, 4000);
+  EXPECT_EQ(sink->added[1].first, "direct");
+  EXPECT_EQ(sink->added[1].second, 8000);
+  EXPECT_TRUE(pool->has_lease());
+
+  // The same lease renewed: nothing is re-added (the controller asserts
+  // candidate uniqueness), only the quotas are restated.
+  EXPECT_TRUE(pool->OnLease(ValidLease(), t0 + TimeDelta::Millis(48000)));
+  EXPECT_EQ(sink->added.size(), 2u);
+  EXPECT_TRUE(sink->retired.empty());
+}
+
+TEST_F(PathPoolTest, RenewalAdjustsQuotasAndTotal) {
+  Rebuild();
+  LeaseResponse lease = ValidLease();
+  lease.total_quota_kbps = 9000;
+  const Timestamp t0 = Timestamp::Millis(0);
+  ASSERT_TRUE(pool->OnLease(lease, t0));
+  EXPECT_EQ(sink->total_quota, 9000);
+
+  // The renewal moves a quota and drops the total: the session follows.
+  LeaseResponse renewed = ValidLease();
+  renewed.paths[0].quota_kbps = 2000;
+  ASSERT_TRUE(pool->OnLease(renewed, t0 + TimeDelta::Millis(48000)));
+  EXPECT_EQ(sink->quotas.at("relay-07"), 2000);
+  EXPECT_EQ(sink->quotas.count("direct"), 0u) << "unchanged quota restated";
+  EXPECT_EQ(sink->total_quota, 0);
+}
+
+TEST_F(PathPoolTest, RejectsDegenerateAndCollidingLeases) {
+  Rebuild();
+  const Timestamp t0 = Timestamp::Millis(0);
+  LeaseResponse empty = ValidLease();
+  empty.paths.clear();
+  EXPECT_FALSE(pool->OnLease(empty, t0));
+  EXPECT_TRUE(sink->added.empty());
+
+  LeaseResponse zero = ValidLease();
+  for (LeasedPath& path : zero.paths) {
+    path.quota_kbps = 0;
+  }
+  EXPECT_FALSE(pool->OnLease(zero, t0));
+
+  LeaseResponse duplicate = ValidLease();
+  duplicate.paths[1].path_id = duplicate.paths[0].path_id;
+  EXPECT_FALSE(pool->OnLease(duplicate, t0));
+
+  // A leased id that collides with a candidate the caller added would
+  // route media into the wrong transport: the lease is rejected whole.
+  sink->caller_paths.insert("relay-07");
+  EXPECT_FALSE(pool->OnLease(ValidLease(), t0));
+  EXPECT_TRUE(sink->added.empty());
+  EXPECT_TRUE(sink->retired.empty());
+}
+
+TEST_F(PathPoolTest, UnbindableEndpointIsSkippedNotFatal) {
+  bind = [](const LeasedPath& path) { return path.path_id != "direct"; };
+  Rebuild();
+  const Timestamp t0 = Timestamp::Millis(0);
+  EXPECT_TRUE(pool->OnLease(ValidLease(), t0));
+  ASSERT_EQ(sink->added.size(), 1u);
+  EXPECT_EQ(sink->added[0].first, "relay-07");
+}
+
+TEST_F(PathPoolTest, LeaseShrinkMigratesWithinTtl) {
+  Rebuild();
+  LeaseResponse first = ValidLease();  // relay-07, direct; ttl 60000.
+  const Timestamp t0 = Timestamp::Millis(0);
+  ASSERT_TRUE(pool->OnLease(first, t0));
+
+  // At the renewal point the lease shrinks to relay-07 plus a new path:
+  // direct keeps carrying media for the rest of the TTL it belonged to
+  // (its grace), then is retired - quota 0 and retired, not deleted.
+  LeaseResponse renewed;
+  renewed.lease_id = "lease-2";
+  renewed.ttl_ms = 60000;
+  renewed.paths.push_back(first.paths[0]);
+  LeasedPath extra;
+  extra.path_id = "relay-09";
+  extra.quota_kbps = 6000;
+  extra.ttl_ms = 60000;
+  renewed.paths.push_back(extra);
+  const int64_t renew_at = 48000;
+  ASSERT_TRUE(pool->OnLease(renewed, Timestamp::Millis(renew_at)));
+  ASSERT_EQ(sink->added.size(), 3u);
+  EXPECT_EQ(sink->added[2].first, "relay-09");
+  EXPECT_TRUE(sink->retired.empty());
+  EXPECT_FALSE(pool->leased_paths().at("direct").retired);
+
+  pool->Tick(Timestamp::Millis(renew_at + 10000));
+  EXPECT_TRUE(sink->retired.empty())
+      << "retired before the grace (= remaining TTL) ended";
+  pool->Tick(Timestamp::Millis(60000));
+  ASSERT_EQ(sink->retired.size(), 1u);
+  EXPECT_EQ(sink->retired[0], "direct");
+  EXPECT_TRUE(pool->leased_paths().at("direct").retired);
+  EXPECT_EQ(pool->leased_paths().at("direct").quota_kbps, 0);
+}
+
+TEST_F(PathPoolTest, LeaseExpiryRetiresEverythingItBrought) {
+  Rebuild();
+  const Timestamp t0 = Timestamp::Millis(0);
+  ASSERT_TRUE(pool->OnLease(ValidLease(), t0));
+  pool->OnLeaseExpired(Timestamp::Millis(60000));
+  ASSERT_EQ(sink->retired.size(), 2u);
+  EXPECT_NE(std::find(sink->retired.begin(), sink->retired.end(), "relay-07"),
+            sink->retired.end());
+  EXPECT_NE(std::find(sink->retired.begin(), sink->retired.end(), "direct"),
+            sink->retired.end());
+  EXPECT_FALSE(pool->has_lease());
+}
+
+TEST_F(PathPoolTest, RetiredPathComesBackInANewLease) {
+  Rebuild();
+  const Timestamp t0 = Timestamp::Millis(0);
+  ASSERT_TRUE(pool->OnLease(ValidLease(), t0));
+  pool->OnLeaseExpired(Timestamp::Millis(60000));
+  ASSERT_EQ(sink->retired.size(), 2u);
+
+  // The server hands the same pipes out again: they are revived (clear
+  // the retired flag, restate the quota, start over), not re-added.
+  ASSERT_TRUE(pool->OnLease(ValidLease(), Timestamp::Millis(70000)));
+  EXPECT_EQ(sink->added.size(), 2u) << "the same ids were re-added";
+  ASSERT_EQ(sink->revived.size(), 2u);
+  EXPECT_EQ(sink->revived[0].first, "relay-07");
+  EXPECT_EQ(sink->revived[0].second, 4000);
+  EXPECT_EQ(sink->revived[1].first, "direct");
+}
+
+TEST_F(PathPoolTest, UsageIsBuiltByTheSessionSink) {
+  Rebuild();
+  pool->OnUsageDue(10000, Timestamp::Millis(10000));
+  ASSERT_EQ(sink->collected_usage.size(), 1u);
+  EXPECT_EQ(sink->collected_usage[0], 10000);
+}
+
+// ---------------------------------------------------------------------------
+// Usage windows
+// ---------------------------------------------------------------------------
+
+TEST(UsageReportTest, WindowsDiffCumulativeCounters) {
+  UsageTracker tracker;
+  std::vector<UsageCounters> current;
+
+  UsageCounters a;
+  a.path_id = "a";
+  a.tx_bytes = 1000;
+  a.rx_bytes = 2000;
+  a.report_expected = 100;
+  a.report_received = 90;  // 10 lost outbound.
+  current.push_back(a);
+
+  UsageReport window = tracker.TakeWindow(10000, current, 0);
+  EXPECT_EQ(window.window_ms, 10000);
+  ASSERT_EQ(window.paths.size(), 1u);
+  EXPECT_EQ(window.paths[0].path_id, "a");
+  EXPECT_EQ(window.paths[0].tx_bytes, 1000u);
+  EXPECT_EQ(window.paths[0].rx_bytes, 2000u);
+  EXPECT_EQ(window.paths[0].expected_packets, 100u);
+  EXPECT_EQ(window.paths[0].lost_packets, 10u);
+  EXPECT_EQ(window.paths[0].evicted_reason, EvictionCause::kNone);
+
+  // A second window reports only the delta. Evictions are cumulative
+  // counters too: an advance of one is the window's eviction.
+  a.tx_bytes = 3000;
+  a.rx_bytes = 4500;
+  a.report_expected = 250;
+  a.report_received = 225;  // 15 lost in the window (135 received of 150).
+  a.evictions = 1;
+  a.eviction_reason = "loss diverged from stable set";
+  current[0] = a;
+  window = tracker.TakeWindow(10000, current, 4);
+  ASSERT_EQ(window.paths.size(), 1u);
+  EXPECT_EQ(window.paths[0].tx_bytes, 2000u);
+  EXPECT_EQ(window.paths[0].rx_bytes, 2500u);
+  EXPECT_EQ(window.paths[0].expected_packets, 150u);
+  EXPECT_EQ(window.paths[0].lost_packets, 15u);
+  EXPECT_EQ(window.paths[0].evicted_reason, EvictionCause::kLossDiverged);
+  EXPECT_EQ(window.quota_dropped_packets, 4u);
+
+  // A third window without a new eviction reports none.
+  current[0] = a;
+  window = tracker.TakeWindow(10000, current, 6);
+  EXPECT_EQ(window.paths[0].evicted_reason, EvictionCause::kNone);
+  EXPECT_EQ(window.quota_dropped_packets, 2u);
+}
+
+TEST(UsageReportTest, PeerRestartRebaselinesTheWindow) {
+  UsageTracker tracker;
+  std::vector<UsageCounters> current;
+  UsageCounters a;
+  a.path_id = "a";
+  a.report_expected = 100;
+  a.report_received = 90;
+  current.push_back(a);
+  tracker.TakeWindow(10000, current, 0);
+
+  // The peer restarted its accounting: the cumulative counters went
+  // backwards. The window reports nothing instead of a wrong spike.
+  a.report_expected = 30;
+  a.report_received = 28;
+  current[0] = a;
+  UsageReport window = tracker.TakeWindow(10000, current, 0);
+  EXPECT_EQ(window.paths[0].expected_packets, 0u);
+  EXPECT_EQ(window.paths[0].lost_packets, 0u);
+
+  // And the next window diffs from the re-baselined counters: 50 expected,
+  // 45 received, 5 lost.
+  a.report_expected = 80;
+  a.report_received = 73;
+  current[0] = a;
+  window = tracker.TakeWindow(10000, current, 0);
+  EXPECT_EQ(window.paths[0].expected_packets, 50u);
+  EXPECT_EQ(window.paths[0].lost_packets, 5u);
+}
+
+TEST(UsageReportTest, WindowsAreWellFormedWhileTheServerIsDown) {
+  // The session keeps building windows whatever the server does with
+  // them (the client caches them); the deltas stay exact across an
+  // outage of any length.
+  UsageTracker tracker;
+  std::vector<UsageCounters> current;
+  UsageCounters a;
+  a.path_id = "a";
+  current.push_back(a);
+  for (int i = 0; i < 10; ++i) {
+    a.tx_bytes += 100;
+    current[0] = a;
+    UsageReport window = tracker.TakeWindow(10000, current, 0);
+    ASSERT_EQ(window.paths.size(), 1u);
+    EXPECT_EQ(window.paths[0].tx_bytes, 100u);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Session seams
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kPeerSessionId = 2;
+
+// Builds one wire frame of the multipath protocol for `OnDatagram`.
+Buffer MakeWireFrame(PathFrameType type,
+                     uint16_t path_seq,
+                     const Buffer& payload) {
+  PathFrameHeader header;
+  header.type = type;
+  header.path_seq = path_seq;
+  header.session_id = kPeerSessionId;
+  Buffer frame;
+  WritePathFrameHeader(header, payload, &frame);
+  return frame;
+}
+
+class MultipathSessionTest : public ::testing::Test {
+ protected:
+  MultipathSessionTest() : queue_("multipath_session_test") {}
+
+  // `link` defaults to the accepting link; the usage and control plane
+  // tests pass a link that stands in for the network instead.
+  void CreateSession(PathLink* link = nullptr) {
+    queue_.SendTask([this, link] {
+      MultipathSessionConfig config;
+      config.name = "test";
+      config.session_id = 1;
+      config.clock = &clock_;
+      config.queue = queue_.Get();
+      config.field_trials = &field_trials_;
+      config.link = link != nullptr ? link : &link_;
+      // Media the tests push through `SendRtp` (the transport the Call
+      // uses) has to match what the scheduler strips and protects.
+      config.send_media_payload_type = kTestMediaPayloadType;
+      config.send_rtx_payload_type = kTestRtxPayloadType;
+      config.send_media_ssrc = kTestSsrc;
+      session = std::make_unique<MultipathSession>(std::move(config));
+    });
+  }
+
+  void DestroySession() {
+    if (session) {
+      queue_.SendTask([this] { session.reset(); });
+    }
+  }
+
+  // Tells the session that a peer exists on `path_id` (it learns the
+  // peer's session id from a handshake frame).
+  void SeedPeer(const std::string& path_id) {
+    HandshakeMessage handshake;
+    handshake.session_epoch_us = 99;
+    handshake.step = 0;
+    handshake.total_steps = 4;
+    Buffer payload;
+    WriteHandshake(handshake, &payload);
+    queue_.SendTask([this, path_id, frame = MakeWireFrame(
+                                           PathFrameType::kHandshake, 1,
+                                           payload)]() mutable {
+      session->OnDatagram(path_id, frame);
+    });
+  }
+
+  // Feeds the peer's receive report for `path_id` over the wire.
+  void FeedPeerReport(const std::string& path_id,
+                      uint32_t expected,
+                      uint32_t received,
+                      uint64_t received_bytes,
+                      uint64_t probe_bytes) {
+    PathReportMessage report;
+    report.first_seq = 1;
+    report.expected = expected;
+    report.received = received;
+    report.received_bytes = received_bytes;
+    report.probe_bytes = probe_bytes;
+    report.report_time_us = static_cast<uint64_t>(
+                                clock_.CurrentTime().ms()) * 1000;
+    Buffer payload;
+    WriteReport(report, &payload);
+    const uint16_t seq = next_seq_++;
+    queue_.SendTask([this, path_id,
+                     frame = MakeWireFrame(PathFrameType::kReport, seq,
+                                           payload)]() mutable {
+      session->OnDatagram(path_id, frame);
+    });
+  }
+
+  uint16_t next_seq_ = 2;  // 1 is the seed handshake's sequence.
+  FieldTrials field_trials_ = CreateTestFieldTrials();
+  SimulatedClock clock_{Timestamp::Millis(0)};
+  webrtc::TaskQueueForTest queue_;
+
+  class AcceptingLink : public PathLink {
+   public:
+    bool SendDatagram(const std::string& path_id,
+                      std::span<const uint8_t> datagram) override {
+      ++sent_packets_[path_id];
+      sent_bytes_[path_id] += datagram.size();
+      return true;
+    }
+    uint64_t packets(const std::string& id) const {
+      const auto it = sent_packets_.find(id);
+      return it == sent_packets_.end() ? 0 : it->second;
+    }
+
+   private:
+    std::map<std::string, uint64_t> sent_packets_;
+    std::map<std::string, uint64_t> sent_bytes_;
+  };
+
+  // Stands in for the network at the link boundary: it counts every
+  // datagram that enters it - a packet the network drops in flight has
+  // still entered it - header included, and remembers the session epoch of
+  // the handshakes it saw, so the test can answer them like a peer.
+  class CountingNetworkLink : public PathLink {
+   public:
+    bool SendDatagram(const std::string& path_id,
+                      std::span<const uint8_t> datagram) override {
+      ++sent_packets_[path_id];
+      sent_bytes_[path_id] += datagram.size();
+      if (!session_epoch_us_.has_value()) {
+        PathFrameHeader header;
+        std::span<const uint8_t> payload;
+        if (ParsePathFrameHeader(datagram, &header, &payload) &&
+            header.type == PathFrameType::kHandshake) {
+          HandshakeMessage message;
+          if (ParseHandshake(payload, &message)) {
+            session_epoch_us_ = message.session_epoch_us;
+          }
+        }
+      }
+      return true;
+    }
+    uint64_t packets(const std::string& id) const {
+      return Count(sent_packets_, id);
+    }
+    uint64_t bytes(const std::string& id) const {
+      return Count(sent_bytes_, id);
+    }
+    uint64_t session_epoch_us() const { return session_epoch_us_.value_or(0); }
+
+   private:
+    static uint64_t Count(const std::map<std::string, uint64_t>& counts,
+                          const std::string& id) {
+      const auto it = counts.find(id);
+      return it == counts.end() ? 0 : it->second;
+    }
+    std::map<std::string, uint64_t> sent_packets_;
+    std::map<std::string, uint64_t> sent_bytes_;
+    std::optional<uint64_t> session_epoch_us_;
+  };
+
+  // ---- Driving a session over the wire ------------------------------------
+  //
+  // These helpers run inside a `queue_.SendTask` block, on the session
+  // queue, at the simulated clock: they feed what a real peer and a real
+  // Call would, so a test can walk a session through handshake, connect
+  // probe, media and reports without a network.
+
+  Buffer HandshakeAckFrame(uint8_t step, uint64_t session_epoch_us) {
+    HandshakeMessage ack;
+    ack.session_epoch_us = session_epoch_us;
+    ack.step = step;
+    ack.total_steps = 4;
+    Buffer payload;
+    WriteHandshake(ack, &payload);
+    return MakeWireFrame(PathFrameType::kHandshakeAck, next_seq_++, payload);
+  }
+
+  Buffer PeerReportFrame(uint32_t expected,
+                         uint32_t received,
+                         uint64_t received_bytes,
+                         uint64_t probe_bytes) {
+    PathReportMessage report;
+    report.first_seq = 1;
+    report.expected = expected;
+    report.received = received;
+    report.received_bytes = received_bytes;
+    report.probe_bytes = probe_bytes;
+    report.report_time_us = clock_.CurrentTime().us();
+    Buffer payload;
+    WriteReport(report, &payload);
+    return MakeWireFrame(PathFrameType::kReport, next_seq_++, payload);
+  }
+
+  // Hands one video frame of `packets` RTP packets to the session, the way
+  // the Call hands encoder output to its transport.
+  void SendMediaFrame(uint16_t first_sequence,
+                      uint32_t timestamp,
+                      int packets,
+                      size_t last_packet_payload) {
+    // Contiguous sequence numbers: a gap would close the erasure group
+    // early and price parity as if every packet rode alone.
+    for (int packet = 0; packet < packets; ++packet) {
+      const bool marker = packet == packets - 1;
+      session->SendRtp(MakeRtpPacket(first_sequence + packet, timestamp,
+                                     marker,
+                                     marker ? last_packet_payload : 1150),
+                       PacketOptions());
+    }
+  }
+
+  PathSnapshot SnapshotOf(const std::string& id) {
+    for (const PathSnapshot& snapshot : session->GetStats().paths) {
+      if (snapshot.id == id) {
+        return snapshot;
+      }
+    }
+    RTC_CHECK(false) << "no snapshot for path " << id;
+    return PathSnapshot();
+  }
+
+  // The peer's cumulative probe byte counter, integrated for the connect
+  // probe step that is running: the same arithmetic the controller tests
+  // use, fed to the session through its wire reports.
+  void IntegrateProbe(const std::string& id, int64_t now_ms) {
+    ProbeFeed& feed = probe_feeds_[id];
+    const PathSnapshot snapshot = SnapshotOf(id);
+    const bool step_changed = snapshot.probing &&
+                              (snapshot.rate_kbps != feed.rate_kbps ||
+                               !feed.was_probing);
+    if (step_changed) {
+      feed.step_start_ms = now_ms;
+      feed.step_base = feed.bytes;
+      ++feed.step_index;
+      const PathControllerConfig controller_config;
+      int duration_ms = controller_config.probe_duration_ms;
+      if (feed.step_index <
+          static_cast<int>(controller_config.connect_probe_steps.size())) {
+        duration_ms =
+            controller_config.connect_probe_steps[feed.step_index].duration_ms;
+      }
+      feed.step_bytes = static_cast<uint64_t>(snapshot.rate_kbps) * 125 * 2 *
+                        static_cast<uint64_t>(duration_ms) / 1000;
+      feed.rate_kbps = snapshot.rate_kbps;
+    }
+    feed.was_probing = snapshot.probing;
+    if (snapshot.probing && feed.step_start_ms >= 0) {
+      const PathControllerConfig controller_config;
+      const ProbeStep& step =
+          feed.step_index <
+                  static_cast<int>(controller_config.connect_probe_steps.size())
+              ? controller_config.connect_probe_steps[feed.step_index]
+              : ProbeStep{0, controller_config.probe_duration_ms};
+      const int64_t since = now_ms - feed.step_start_ms - 40;
+      const double t =
+          std::clamp(static_cast<double>(since) /
+                         std::max(1, step.duration_ms - 10),
+                     0.0, 1.0);
+      feed.bytes = feed.step_base +
+                   static_cast<uint64_t>(feed.step_bytes * t);
+    }
+  }
+
+  // What one `DriveSession` step does beyond the periodic work.
+  struct DriveProfile {
+    // Path the peer reports on; empty = the peer reports nothing.
+    std::string report_path;
+    // Loss the peer reports about what this endpoint sent on that path.
+    double reported_loss = 0.0;
+    // Packets per 33 ms media frame the caller pushes (0 = no media).
+    int media_packets_per_frame = 0;
+    // Extra work per tick: lease client, pool, control input.
+    std::function<void(int64_t)> on_tick;
+  };
+
+  // Runs the session control plane to `until_ms` in 5 ms ticks, feeding
+  // media every 33 ms and a peer report every 5 ms (the cadence the
+  // controller tests use: a sparse report feed would read the probe ramp
+  // as a slower link). `stop_when` ends the drive early.
+  void DriveSession(int64_t until_ms,
+                    const DriveProfile& profile,
+                    const std::function<bool()>& stop_when = nullptr) {
+    int64_t next_media_ms = clock_.CurrentTime().ms() + 33;
+    int64_t next_report_ms = clock_.CurrentTime().ms() + 20;
+    while (clock_.CurrentTime().ms() < until_ms &&
+           !(stop_when && stop_when())) {
+      clock_.AdvanceTimeMilliseconds(5);
+      const int64_t now_ms = clock_.CurrentTime().ms();
+      if (profile.media_packets_per_frame > 0 && now_ms >= next_media_ms) {
+        SendMediaFrame(next_media_sequence_, next_media_timestamp_,
+                       profile.media_packets_per_frame, 400);
+        next_media_sequence_ += profile.media_packets_per_frame;
+        ++next_media_timestamp_;
+        next_media_ms += 33;
+      }
+      // The peer's probe counter moves on every tick, not only when a
+      // report is due: the probe verdicts read it between report times.
+      if (!profile.report_path.empty()) {
+        IntegrateProbe(profile.report_path, now_ms);
+      }
+      if (!profile.report_path.empty() && now_ms >= next_report_ms) {
+        report_expected_ += 20;
+        report_received_ +=
+            static_cast<uint64_t>(20 * (1.0 - profile.reported_loss));
+        report_bytes_ += static_cast<uint64_t>(2400 * 125 * 5 / 1000);
+        session->OnDatagram(
+            profile.report_path,
+            PeerReportFrame(report_expected_, report_received_, report_bytes_,
+                            probe_feeds_[profile.report_path].bytes));
+        next_report_ms += 5;
+      }
+      if (profile.on_tick) {
+        profile.on_tick(now_ms);
+      }
+      session->TickForTest();
+    }
+  }
+
+  // Brings `path_id` up over the wire: completes its handshake with the
+  // acks a peer sends (carrying the session epoch the session put on its
+  // own handshake) and lands the connect probe steps through the reports.
+  void BringUpOnWire(const std::string& path_id) {
+    // The session learns the peer's session id from its handshake; until
+    // then it drops everything the peer sends.
+    HandshakeMessage peer_handshake;
+    peer_handshake.session_epoch_us = 99;
+    peer_handshake.step = 0;
+    peer_handshake.total_steps = 4;
+    Buffer peer_payload;
+    WriteHandshake(peer_handshake, &peer_payload);
+    session->OnDatagram(path_id, MakeWireFrame(PathFrameType::kHandshake,
+                                               next_seq_++, peer_payload));
+    for (uint8_t step = 0; step < 4; ++step) {
+      session->OnDatagram(
+          path_id, HandshakeAckFrame(step, network_link_.session_epoch_us()));
+    }
+    session->TickForTest();
+    const int64_t deadline_ms = clock_.CurrentTime().ms() + 2000;
+    DriveSession(deadline_ms, DriveProfile{.report_path = path_id},
+                 [this, path_id] { return SnapshotOf(path_id).active; });
+    ASSERT_TRUE(SnapshotOf(path_id).active)
+        << "the path never came up over the wire";
+  }
+
+  struct ProbeFeed {
+    uint64_t bytes = 0;
+    int64_t step_start_ms = -1;
+    uint64_t step_base = 0;
+    uint64_t step_bytes = 0;
+    int rate_kbps = -1;
+    int step_index = -1;
+    bool was_probing = false;
+  };
+
+  uint16_t next_media_sequence_ = 1;
+  uint32_t next_media_timestamp_ = 1000;
+  uint64_t report_expected_ = 0;
+  uint64_t report_received_ = 0;
+  uint64_t report_bytes_ = 0;
+  std::map<std::string, ProbeFeed> probe_feeds_;
+
+  AcceptingLink link_;
+  CountingNetworkLink network_link_;
+  std::unique_ptr<MultipathSession> session;
+};
+
+TEST_F(MultipathSessionTest, SetPathQuotaForwardsToController) {
+  CreateSession();
+  queue_.SendTask([this] {
+    session->AddCandidatePath("a", false);
+    session->SetPathQuota("a", 4000);
+    session->SetTotalQuotaKbps(9000);
+    const SessionStats stats = session->GetStats();
+    ASSERT_EQ(stats.paths.size(), 1u);
+    EXPECT_EQ(stats.paths[0].quota_kbps, 4000);
+    EXPECT_FALSE(stats.paths[0].quota_bound());
+    EXPECT_EQ(stats.media_rate_cap_kbps, 0) << "nothing active, no drain";
+  });
+  DestroySession();
+}
+
+TEST_F(MultipathSessionTest, RetirePathMarksTheSnapshot) {
+  CreateSession();
+  queue_.SendTask([this] {
+    session->AddCandidatePath("a", false);
+    session->RetirePath("a");
+    const SessionStats stats = session->GetStats();
+    ASSERT_EQ(stats.paths.size(), 1u);
+    EXPECT_TRUE(stats.paths[0].retired);
+    EXPECT_EQ(stats.paths[0].phase, PathPhase::kRetired);
+    EXPECT_EQ(stats.paths[0].quota_kbps, 0);
+    // No handshake went out for the retired path.
+    EXPECT_EQ(link_.packets("a"), 0u);
+  });
+  DestroySession();
+}
+
+TEST_F(MultipathSessionTest, AddLeasedCandidateStartsItsHandshake) {
+  CreateSession();
+  queue_.SendTask([this] {
+    session->AddCandidatePath("a", false);
+    session->TickForTest();
+    const uint64_t chatter_a = link_.packets("a");
+    EXPECT_GT(chatter_a, 0u) << "the handshake of a should be running";
+    LeasedPath leased;
+    leased.path_id = "relay-07";
+    leased.kind = LeasePathKind::kRelay;
+    leased.quota_kbps = 4000;
+    session->AddLeasedCandidate(leased);
+    const SessionStats stats = session->GetStats();
+    ASSERT_EQ(stats.paths.size(), 2u);
+    for (const PathSnapshot& snapshot : stats.paths) {
+      if (snapshot.id == "relay-07") {
+        EXPECT_EQ(snapshot.quota_kbps, 4000);
+        EXPECT_NE(snapshot.phase, PathPhase::kIdle)
+            << "a leased path must join a running session";
+      }
+    }
+    EXPECT_GT(link_.packets("relay-07"), 0u);
+    // It is in the scheduler paths: control traffic may flow on it.
+    bool in_scheduler = false;
+    for (const PathWireStats& wire : stats.wire) {
+      if (wire.id == "relay-07") {
+        in_scheduler = true;
+      }
+    }
+    EXPECT_TRUE(in_scheduler);
+  });
+  DestroySession();
+}
+
+TEST_F(MultipathSessionTest, RetiredPathStopsControlChatter) {
+  CreateSession();
+  queue_.SendTask([this] {
+    session->AddCandidatePath("a", false);
+    session->TickForTest();
+    const uint64_t chatter_before = link_.packets("a");
+    EXPECT_GT(chatter_before, 0u);
+    session->RetirePath("a");
+    clock_.AdvanceTimeMilliseconds(500);
+    session->TickForTest();
+    clock_.AdvanceTimeMilliseconds(500);
+    session->TickForTest();
+    EXPECT_EQ(link_.packets("a"), chatter_before)
+        << "a retired path kept sending";
+  });
+  DestroySession();
+}
+
+TEST_F(MultipathSessionTest, CollectUsageWindowsMatchTheWire) {
+  // No `Start` here on purpose: it would run the session's repeating task
+  // in real time on the test queue and race the windows. CollectUsage
+  // reads live state, so the datagram feed alone drives it.
+  CreateSession();
+  queue_.SendTask([this] {
+    session->AddCandidatePath("a", false);
+    SeedPeer("a");
+    // Two windows of peer reports: 10 of each 100 packets lost, so the
+    // outbound loss the report carries is 10 per window, exactly. The
+    // report counters are cumulative - they carry everything the peer has
+    // seen on this path so far - and the usage window diffs them, so each
+    // window needs 100 more expected and 100 * (window) + 10 lost more.
+    for (int window = 0; window < 2; ++window) {
+      clock_.AdvanceTimeMilliseconds(10000);
+      FeedPeerReport("a", 100 * (window + 1),
+                     100 * (window + 1) - 10 * (window + 1),
+                     50000u * (window + 1), 0);
+      const std::optional<UsageReport> usage = session->CollectUsage(10000);
+      ASSERT_TRUE(usage.has_value());
+      ASSERT_EQ(usage->paths.size(), 1u);
+      EXPECT_EQ(usage->paths[0].path_id, "a");
+      EXPECT_EQ(usage->paths[0].expected_packets, 100u);
+      EXPECT_EQ(usage->paths[0].lost_packets, 10u);
+      EXPECT_EQ(usage->window_ms, 10000);
+    }
+  });
+  DestroySession();
+}
+
+// A lease with `paths` relays at their quotas, ttl `ttl_ms`.
+LeaseResponse RelayLease(const std::string& lease_id,
+                         const std::vector<std::pair<std::string, int>>& paths,
+                         int64_t ttl_ms = 60000) {
+  LeaseResponse lease;
+  lease.lease_id = lease_id;
+  lease.ttl_ms = ttl_ms;
+  for (const auto& [id, quota_kbps] : paths) {
+    LeasedPath path;
+    path.path_id = id;
+    path.kind = LeasePathKind::kRelay;
+    path.endpoint = "10.0.0.1:3478";
+    path.quota_kbps = quota_kbps;
+    path.ttl_ms = ttl_ms;
+    lease.paths.push_back(path);
+  }
+  return lease;
+}
+
+TEST_F(MultipathSessionTest, CollectUsageTxBytesMatchTheNetworkCount) {
+  // T1-U9: the sent bytes a usage window reports are the wire bytes that
+  // entered the network - frame header included, and packets the network
+  // then lost included, since they were sent all the same. The two
+  // counters watch the same datagrams at the same boundary, so they match
+  // exactly - well inside the 1% the contract asks for.
+  CreateSession(&network_link_);
+  queue_.SendTask([this] {
+    session->AddCandidatePath("a", false);
+    session->TickForTest();  // Begins control; the handshake goes out.
+    BringUpOnWire("a");
+    // Close the bring-up window so the compared windows are deltas of the
+    // same stretch of traffic on both sides.
+    const std::optional<UsageReport> bring_up_window =
+        session->CollectUsage(10000);
+    ASSERT_TRUE(bring_up_window.has_value());
+    // The peer loses a fifth of what this endpoint sends; the network
+    // counted every datagram that entered it, lost or not.
+    DriveProfile profile;
+    profile.report_path = "a";
+    profile.reported_loss = 0.2;
+    profile.media_packets_per_frame = 7;
+    const std::string path = "a";
+    uint64_t entered_before = network_link_.bytes(path);
+    for (int window = 0; window < 2; ++window) {
+      DriveSession(clock_.CurrentTime().ms() + 10000, profile);
+      const std::optional<UsageReport> usage = session->CollectUsage(10000);
+      ASSERT_TRUE(usage.has_value());
+      ASSERT_EQ(usage->paths.size(), 1u);
+      EXPECT_EQ(usage->paths[0].path_id, path);
+      const uint64_t entered = network_link_.bytes(path) - entered_before;
+      entered_before = network_link_.bytes(path);
+      EXPECT_GT(entered, 0u);
+      // Outbound loss as the peer reported it, and the bytes it cost:
+      // lost packets are in `tx_bytes` because they left.
+      EXPECT_GT(usage->paths[0].expected_packets, 0u);
+      EXPECT_GT(usage->paths[0].lost_packets, 0u);
+      EXPECT_EQ(usage->paths[0].tx_bytes, entered)
+          << "usage reported " << usage->paths[0].tx_bytes
+          << " wire bytes, the network counted " << entered;
+    }
+  });
+  DestroySession();
+}
+
+TEST_F(MultipathSessionTest, TotalQuotaSettlesQualityAt720pAndHolds30Fps) {
+  // T1-U14: a session level total quota of 5000 kbps clamps the drain the
+  // policy sees, so the quality settles at 720p, keeps the 30 fps floor,
+  // and the session runs on under the clamp without falling over.
+  CreateSession(&network_link_);
+  queue_.SendTask([this] {
+    session->AddCandidatePath("a", false);
+    session->TickForTest();
+    BringUpOnWire("a");
+    session->SetTotalQuotaKbps(5000);
+    DriveProfile profile;
+    profile.report_path = "a";
+    profile.media_packets_per_frame = 7;
+    DriveSession(clock_.CurrentTime().ms() + 10000, profile);
+    const SessionStats settled = session->GetStats();
+    EXPECT_EQ(settled.quality.resolution, VideoResolution::k720p)
+        << "5000 kbps of usable bandwidth is a 720p rung";
+    EXPECT_EQ(settled.quality.fps, 30)
+        << "the framerate keeps its floor under the total quota";
+    EXPECT_EQ(settled.quality.usable_bandwidth_kbps, 5000)
+        << "the quota is the usable bandwidth, not discounted again";
+    EXPECT_LE(settled.media_rate_cap_kbps, 5000);
+    // And it holds: 20 more seconds of traffic neither climb back above
+    // 720p nor drop the framerate below its floor.
+    DriveSession(clock_.CurrentTime().ms() + 20000, profile);
+    const SessionStats held = session->GetStats();
+    EXPECT_EQ(held.quality.resolution, VideoResolution::k720p);
+    EXPECT_EQ(held.quality.fps, 30);
+    EXPECT_EQ(held.quality.usable_bandwidth_kbps, 5000);
+    EXPECT_LE(held.media_rate_cap_kbps, 5000);
+  });
+  DestroySession();
+}
+
+TEST_F(MultipathSessionTest, LeaseLoopRequestInjectTransportReportRelease) {
+  // T1-I1: one pass over the fake server: the lease is requested, its
+  // paths are injected as candidates, they carry traffic, a usage window
+  // goes out under the lease, and stopping releases it. No errors on the
+  // way, and the report the server received carries every leased path's
+  // sent bytes.
+  CreateSession(&network_link_);
+  queue_.SendTask([this] {
+    FakeLeaseServer server;
+    server.SetLease(RelayLease("lease-i1", {{"relay-01", 4000},
+                                            {"relay-02", 3000}}));
+    PathPool pool(
+        PathPool::Config{.bind = [](const LeasedPath&) { return true; }},
+        session.get());
+    LeaseClientConfig client_config;
+    client_config.client_session_uuid = "uuid-i1";
+    client_config.jitter_seed = 7;
+    client_config.usage_interval_ms = 2000;
+    LeaseClient client(client_config, &server, &pool);
+
+    const int64_t t0 = clock_.CurrentTime().ms();
+    client.Start(Timestamp::Millis(t0));
+    client.Tick(Timestamp::Millis(t0));
+    session->TickForTest();  // The session begins: handshakes go out.
+    ASSERT_TRUE(client.has_lease());
+    ASSERT_EQ(server.requests().size(), 1u);
+    // The lease injected both paths and both are on the wire.
+    const SessionStats granted = session->GetStats();
+    ASSERT_EQ(granted.paths.size(), 2u);
+    for (const PathSnapshot& snapshot : granted.paths) {
+      EXPECT_EQ(snapshot.quota_kbps,
+                snapshot.id == "relay-01" ? 4000 : 3000);
+    }
+    EXPECT_GT(network_link_.packets("relay-01"), 0u);
+    EXPECT_GT(network_link_.packets("relay-02"), 0u);
+
+    // Transport: relay-01 comes up and carries media; the control plane
+    // of both paths keeps running.
+    BringUpOnWire("relay-01");
+    DriveProfile profile;
+    profile.report_path = "relay-01";
+    profile.media_packets_per_frame = 7;
+    profile.on_tick = [&](int64_t now_ms) {
+      client.Tick(Timestamp::Millis(now_ms));
+      pool.Tick(Timestamp::Millis(now_ms));
+    };
+    DriveSession(clock_.CurrentTime().ms() + 2500, profile);
+
+    // Every window the server received carries both paths' sent bytes
+    // under the lease the traffic ran on.
+    ASSERT_FALSE(server.usage_reports().empty());
+    bool saw_relay01 = false;
+    bool saw_relay02 = false;
+    for (const UsageReport& report : server.usage_reports()) {
+      ASSERT_EQ(report.lease_id, "lease-i1");
+      for (const UsagePathReport& path : report.paths) {
+        saw_relay01 |= path.path_id == "relay-01" && path.tx_bytes > 0;
+        saw_relay02 |= path.path_id == "relay-02" && path.tx_bytes > 0;
+      }
+    }
+    EXPECT_TRUE(saw_relay01);
+    EXPECT_TRUE(saw_relay02);
+    // Nothing failed to leave: the loop ran without errors.
+    EXPECT_EQ(session->GetStats().scheduler.send_failures, 0u);
+
+    // Teardown: the release is fire and forget, and names the lease.
+    client.Stop(Timestamp::Millis(clock_.CurrentTime().ms()));
+    ASSERT_EQ(server.releases().size(), 1u);
+    EXPECT_EQ(server.releases()[0], "lease-i1");
+  });
+  DestroySession();
+}
+
+TEST_F(MultipathSessionTest, LeaseServerOutageKeepsMediaAndRecoversTheLease) {
+  // T1-I2: the lease server restarts mid call and comes back. The caller's
+  // own candidate carries the traffic the whole time - the outage applies
+  // no quota and retires nothing of the caller's - the leased path keeps
+  // working through its grace and is retired only when the TTL is really
+  // over, and once the server answers again the client holds a new lease.
+  CreateSession(&network_link_);
+  queue_.SendTask([this] {
+    FakeLeaseServer server;
+    server.SetLease(RelayLease("lease-i2", {{"relay-01", 4000}}));
+    PathPool pool(
+        PathPool::Config{.bind = [](const LeasedPath&) { return true; }},
+        session.get());
+    LeaseClient client(LeaseClientConfig{.client_session_uuid = "uuid-i2",
+                                         .jitter_seed = 7},
+                       &server, &pool);
+
+    const int64_t t0 = clock_.CurrentTime().ms();
+    client.Start(Timestamp::Millis(t0));
+    client.Tick(Timestamp::Millis(t0));
+    ASSERT_TRUE(client.has_lease());
+    // The caller's own candidate - what the media rides on without a
+    // control plane - joins the session.
+    session->AddCandidatePath("own", false);
+    session->TickForTest();
+    ASSERT_GT(network_link_.packets("own"), 0u);
+
+    DriveProfile profile;
+    int64_t next_input_ms = t0;
+    profile.on_tick = [&](int64_t now_ms) {
+      // The control input channel is the traffic that must not stop: it
+      // retries until the lease plane comes back, whatever the server does.
+      if (now_ms >= next_input_ms) {
+        session->SendControlInput(std::vector<uint8_t>{1, 2, 3, 4});
+        next_input_ms += 100;
+      }
+      client.Tick(Timestamp::Millis(now_ms));
+      pool.Tick(Timestamp::Millis(now_ms));
+    };
+    // Up to just before the renewal point the server is up: the lease
+    // stands, the leased path works, the own candidate works.
+    DriveSession(t0 + 47000, profile);
+    EXPECT_TRUE(client.has_lease());
+    const uint64_t own_before_renewal = network_link_.packets("own");
+
+    // The server goes down. The renewal at 80% of the TTL fails on the
+    // backoff; the lease keeps standing until its TTL is really over.
+    LeaseCallResult down;
+    down.code = LeaseCallResult::Code::kUnavailable;
+    server.SetDefaultResult(down);
+    DriveSession(t0 + 55000, profile);
+    EXPECT_TRUE(client.has_lease()) << "the lease outlives its renewal";
+    const PathSnapshot relay_mid_outage = SnapshotOf("relay-01");
+    EXPECT_FALSE(relay_mid_outage.retired)
+        << "the leased path was retired inside its TTL";
+    // And the own candidate never stopped carrying traffic.
+    const uint64_t own_mid_outage = network_link_.packets("own");
+    EXPECT_GT(own_mid_outage, own_before_renewal);
+    // The outage applied no quota to it.
+    EXPECT_EQ(SnapshotOf("own").quota_kbps, 0);
+    EXPECT_FALSE(SnapshotOf("own").retired);
+
+    // The TTL ends unrenewed: the paths the lease brought are retired;
+    // the caller's own candidate is not.
+    DriveSession(t0 + 60000, profile);
+    EXPECT_FALSE(client.has_lease());
+    EXPECT_TRUE(SnapshotOf("relay-01").retired);
+    EXPECT_EQ(SnapshotOf("relay-01").quota_kbps, 0);
+    EXPECT_EQ(SnapshotOf("own").quota_kbps, 0);
+    EXPECT_FALSE(SnapshotOf("own").retired);
+    const uint64_t own_at_expiry = network_link_.packets("own");
+    EXPECT_GT(own_at_expiry, own_mid_outage)
+        << "media stopped while the lease was out";
+
+    // The server comes back: the client asks again and holds a new lease.
+    server.SetLease(RelayLease("lease-i2-2", {{"relay-01", 4000}}));
+    DriveSession(t0 + 62000, profile);
+    ASSERT_TRUE(client.has_lease());
+    EXPECT_EQ(client.lease_id(), "lease-i2-2");
+    EXPECT_EQ(server.requests().size(), 2u);
+    // The leased path came back with it.
+    const PathSnapshot relay_recovered = SnapshotOf("relay-01");
+    EXPECT_FALSE(relay_recovered.retired);
+    EXPECT_EQ(relay_recovered.quota_kbps, 4000);
+    EXPECT_GT(network_link_.packets("relay-01"), 0u);
+    // And the own candidate carried traffic the whole time.
+    EXPECT_GT(network_link_.packets("own"), own_at_expiry);
+  });
+  DestroySession();
+}
+
+TEST_F(MultipathSessionTest, EvictedLeasedPathReportsTheWindowEvictionReason) {
+  // T1-I3: a leased path breaks - its feedback dies - so the controller
+  // evicts it, and the usage window that saw the eviction carries the
+  // reason to the server.
+  CreateSession(&network_link_);
+  queue_.SendTask([this] {
+    FakeLeaseServer server;
+    server.SetLease(RelayLease("lease-i3", {{"relay-01", 4000}}));
+    PathPool pool(
+        PathPool::Config{.bind = [](const LeasedPath&) { return true; }},
+        session.get());
+    LeaseClientConfig client_config;
+    client_config.client_session_uuid = "uuid-i3";
+    client_config.jitter_seed = 7;
+    client_config.usage_interval_ms = 2000;
+    LeaseClient client(client_config, &server, &pool);
+
+    const int64_t t0 = clock_.CurrentTime().ms();
+    client.Start(Timestamp::Millis(t0));
+    client.Tick(Timestamp::Millis(t0));
+    ASSERT_TRUE(client.has_lease());
+    session->TickForTest();
+    BringUpOnWire("relay-01");
+
+    DriveProfile alive;
+    alive.report_path = "relay-01";
+    alive.media_packets_per_frame = 7;
+    alive.on_tick = [&](int64_t now_ms) {
+      client.Tick(Timestamp::Millis(now_ms));
+      pool.Tick(Timestamp::Millis(now_ms));
+    };
+    // One window while the path is alive: it closes the baseline the
+    // eviction is counted against.
+    DriveSession(t0 + 2200, alive);
+    ASSERT_FALSE(server.usage_reports().empty());
+    for (const UsagePathReport& path : server.usage_reports().back().paths) {
+      if (path.path_id == "relay-01") {
+        EXPECT_EQ(path.evicted_reason, EvictionCause::kNone);
+      }
+    }
+    ASSERT_TRUE(SnapshotOf("relay-01").active);
+
+    // The path breaks: no reports and no echoes come back. The controller
+    // waits out the feedback timeout and declares it dead.
+    DriveProfile dead;
+    dead.on_tick = alive.on_tick;
+    DriveSession(t0 + 3200, dead);
+    const PathSnapshot evicted = SnapshotOf("relay-01");
+    EXPECT_EQ(evicted.phase, PathPhase::kFailed);
+    EXPECT_EQ(evicted.evictions, 1);
+    EXPECT_EQ(evicted.last_evict_reason, "feedback lost");
+
+    // The window that saw it reports the eviction to the server.
+    DriveSession(t0 + 4400, dead);
+    ASSERT_GE(server.usage_reports().size(), 2u);
+    bool reported = false;
+    for (const UsageReport& report : server.usage_reports()) {
+      for (const UsagePathReport& path : report.paths) {
+        if (path.path_id == "relay-01" &&
+            path.evicted_reason != EvictionCause::kNone) {
+          reported = true;
+          EXPECT_EQ(path.evicted_reason, EvictionCause::kUnreachable);
+        }
+      }
+    }
+    EXPECT_TRUE(reported) << "no window reported the eviction reason";
+  });
+  DestroySession();
+}
+
+
 
 }  // namespace
 }  // namespace multipath

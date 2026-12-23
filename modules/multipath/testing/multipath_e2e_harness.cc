@@ -293,6 +293,8 @@ std::string PhaseName(PathPhase phase) {
       return "evicted";
     case PathPhase::kFailed:
       return "failed";
+    case PathPhase::kRetired:
+      return "retired";
   }
   return "unknown";
 }
