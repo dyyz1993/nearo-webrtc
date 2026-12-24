@@ -149,6 +149,29 @@ struct PathControllerConfig {
   // A group probe raises the group's rates by this percent for one step.
   int group_probe_step_percent = 130;
   int bottleneck_group_decay_ms = 10000;
+  // The burst a group probe pushes flags its own members for a round
+  // trip after the step: the echoes come back through the probe's own
+  // queue. Delay evidence inside that window is about the probe, not
+  // the link, and does not back off; loss evidence still does. The
+  // window is the step plus the group's RTT plus this tail.
+  int probe_burst_tail_ms = 150;
+  // A group whose members lose this share of what they push (weighted
+  // by rate) is cutting delivery, whatever its cap says: the sighting
+  // writes the cap from the delivery even when the group was not
+  // pushing at its cap.
+  double group_delivery_loss = 0.15;
+  // A group probe that could not emit this share of the padding it
+  // asked for never reached the link: the step is inconclusive, the cap
+  // is restored and the probe retries after its cooldown. This is the
+  // demand limited case - the media fills the paths, the scheduler
+  // gives media priority, and the step's padding simply does not go
+  // out; judging it as a failure cut the cap of every 1440p session to
+  // 1.1x its own demand, over and over.
+  double probe_conclusive_share = 0.50;
+  // A group whose cap sits at its ceiling is not probed again for this
+  // long: the quota (or the wire) is the limit, not the link, and
+  // re-asking every cooldown only pushed padding nobody could carry.
+  int ceiling_recheck_ms = 2000;
 
   // Erasure code sizing. The margin prices the gap between the smoothed
   // measured loss and the loss of the window a group actually rides
@@ -223,6 +246,9 @@ struct EstimateCounters {
   // Congestion flags inside a group probe's burst window that the
   // exemption silenced (`probe-burst` in the evidence log).
   uint64_t probe_burst_exemptions = 0;
+  // Control passes that found a group at its ceiling and waited instead
+  // of probing past the lease (`demand-cap` in the evidence log).
+  uint64_t demand_cap_waits = 0;
   // Per path backoffs, by the strength of their evidence: a path that
   // used its credit or lost above its floor cuts to what it delivered
   // (hard); every other backoff only multiplies the estimate (soft).
@@ -516,6 +542,13 @@ class PathController {
     // sized from it, so the probe padding never outruns the link by more
     // than a fraction of what the group is already carrying.
     int64_t delivered_kbps_before = 0;
+    // Padding the step asked for: the room between the raised cap and
+    // what the members were delivering, over the step duration. A step
+    // that could not emit its share of it never tested the link.
+    int64_t padding_asked_bytes = 0;
+    // Probe bytes each member had sent when the step started; the
+    // padding that actually went out is the rise of these.
+    std::map<size_t, uint64_t> probe_before;
     // Bytes each member had sent when the step started. Membership can
     // change while the step runs, so the verdict only reads the members
     // that were in the group at both ends.
@@ -523,6 +556,17 @@ class PathController {
   };
   std::optional<GroupProbe> group_probe_;
   Timestamp next_group_probe_not_before_ = Timestamp::MinusInfinity();
+  // When each group's cap was last written (sighting, quiet merge, probe
+  // verdict). An inconclusive probe restores the cap it started with -
+  // unless the cap was written after it started: a newer sighting's
+  // evidence outranks the probe's non-verdict.
+  std::map<int, Timestamp> group_cap_written_at_;
+  // The burst window of the group probe that is running or just ran
+  // (step + group RTT + tail): the delay evidence of its own members
+  // inside the window is about the probe, and the rate control is
+  // exempt from it. Loss evidence is not.
+  int group_burst_root_ = -1;
+  Timestamp group_burst_until_ = Timestamp::MinusInfinity();
   // Consecutive failed group probes per root: a group whose steps never
   // come back is not protecting anything - usually its members share the
   // link with another group whose probes do the work - and is taken
@@ -556,6 +600,15 @@ class PathController {
   void MaintainGroupProbe(Timestamp now);
   void StartGroupProbe(Timestamp now);
   void EvaluateGroupProbe(Timestamp now);
+  // A group probe is asking: its raised cap is hypothetical until the
+  // verdict, so sightings of the same root read the cap it started from.
+  bool GroupProbeInFlight() const { return group_probe_.has_value(); }
+  int GroupProbeRoot() const { return group_probe_.has_value()
+                                          ? group_probe_->root
+                                          : -1; }
+  int GroupProbeCapBeforeKbps() const {
+    return group_probe_.has_value() ? group_probe_->cap_before_kbps : 0;
+  }
   // True when a growth probe is already running on a path of this
   // bottleneck group: a second one would measure the first one's burst.
   bool GrowthFlightInGroup(int root) const;

@@ -1051,6 +1051,8 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
     Json::Value counters(Json::objectValue);
     counters["probe_burst_exemptions"] = Json::UInt64(
         stats.estimate_counters.probe_burst_exemptions);
+    counters["demand_cap_waits"] =
+        Json::UInt64(stats.estimate_counters.demand_cap_waits);
     counters["backoffs_hard"] =
         Json::UInt64(stats.estimate_counters.backoffs_hard);
     counters["backoffs_soft"] =

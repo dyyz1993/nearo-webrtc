@@ -3877,10 +3877,13 @@ TEST(PathControllerQuotaTest, GroupProbeRunsWhenMembersSitAtTheirQuotaCeiling) {
 namespace {
 
 // One shared-overload sighting: 250 ms of a 60 ms echo delay on both
-// paths at 20% extra loss - the recipe that flags congestion on both
-// members of a group in the same ticks (the RunGroupProbe fixture's).
-void CongestBoth(ControllerHarness& h) {
-  h.loss_ratio_ = 0.6;
+// paths - the recipe that flags congestion on both members of a group
+// in the same ticks (the RunGroupProbe fixture's) without tripping the
+// jitter rules of the stability check. With `loss` (the default) the
+// reports also carry 60% loss, which is what turns the per member
+// backoffs hard and the delivery-loss sighting on.
+void CongestBoth(ControllerHarness& h, bool loss = true) {
+  h.loss_ratio_ = loss ? 0.6 : 0.0;
   const int64_t end = h.now_ms() + 250;
   while (h.now_ms() < end) {
     h.Advance(h.now_ms() + 5);
@@ -3904,20 +3907,98 @@ int64_t GroupRateSum(ControllerHarness& h) {
   return sum;
 }
 
+// Delay-only congestion stimulus on the paths in `ids`: short pulses of
+// echoes at `delay_ms` (150 against the harness's 40 ms base), no loss.
+// The pulse form is forced by the two lines the stimulus has to walk
+// between: the queue delay must settle over the 30 ms congestion line,
+// which a held mix only does at echoes past ~118 ms, while the jitter
+// the same mix feeds the stability check converges to the echo jump
+// itself - 110 ms at 150 - and the limit is 60. A held stimulus cannot
+// satisfy both; a 25 ms pulse crosses the congestion line on its third
+// tick with the jitter only a third of the way there, and the calm
+// after lets both decay back. One pulse is one backoff: the hold the
+// backoff sets (2 rtt + 60) outlives the pulse it fired in.
+void DelayEcho(ControllerHarness& h, std::initializer_list<const char*> ids,
+               int64_t ms, int delay_ms = 150) {
+  const int64_t end = h.now_ms() + ms;
+  while (h.now_ms() < end) {
+    const int64_t pulse_end = h.now_ms() + 25;
+    while (h.now_ms() < pulse_end) {
+      h.Advance(h.now_ms() + 5);
+      PingEchoMessage echo;
+      echo.seq = 1;
+      echo.send_time_us = (h.now_ms() - delay_ms) * 1000;
+      echo.recv_time_us = h.now_ms() * 1000;
+      for (const char* id : ids) {
+        h.controller().OnPingEcho(id, echo, Timestamp::Millis(h.now_ms()));
+      }
+    }
+    h.Advance(h.now_ms() + 300);
+  }
+}
+
+// True while a group probe step has its padding on the wire (the
+// members' scheduler entries carry `padding`).
+bool SawGroupPadding(ControllerHarness& h) {
+  for (const SchedulerPath& path :
+       h.controller().SchedulerPaths(Timestamp::Millis(h.now_ms()))) {
+    if (path.padding) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A demand limited first sighting: both members shaped to their
+// estimates (9700 each), the group pushes 6000 - under 90% of what the
+// members were shaped to, and its loss folds into the 1500 ms window
+// far under the delivery loss line. The quiet merge keeps what the
+// members were shaped to; it does not write 1.1x of a demand the link
+// never saw.
+TEST(PathControllerSharedOverloadTest, QuietMergeKeepsWhatMembersWereShapedTo) {
+  ControllerHarness h(PathControllerConfig{});
+  // Quotas at the members' measured capacity: the shaping rates are
+  // pinned at 9700 each, so growth probes (which a loopback calm walks
+  // to the ceiling) cannot move the fixture's shape under the test.
+  h.AddCandidate("a", false, 9700);
+  h.AddCandidate("b", false, 9700);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  const int64_t shaped_before = GroupRateSum(h);
+  ASSERT_EQ(shaped_before, 19400) << "the fixture's shape moved";
+  // Delay only, no loss: both members cross the 30 ms queue delay line
+  // on the same tick, before any backoff has touched their rates.
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 600);
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the sighting never merged the paths";
+  EXPECT_EQ(h.controller().estimate_counters().cap_keeps_quiet_merge, 1u);
+  EXPECT_EQ(h.controller().estimate_counters().cap_writes_saturated, 0u);
+  // The merge keeps what the members were shaped to (within the noise
+  // of the stimulus' own tick); it does not write 1.1x of the pushed
+  // demand, which is 6600 here.
+  EXPECT_NEAR(GroupRateSum(h), shaped_before, 250)
+      << "the quiet merge did not keep the shaped rates";
+}
+
 TEST(PathControllerSharedOverloadTest,
      SharedOverloadKeepsTheCapOfADemandLimitedGroup) {
   ControllerHarness h(PathControllerConfig{});
-  // The same quiet window the group probe fixture congests in: both
-  // paths active, no probe in flight.
-  h.AddCandidate("a");
-  h.AddCandidate("b");
+  h.AddCandidate("a", false, 9700);
+  h.AddCandidate("b", false, 9700);
   h.Start();
   h.CompleteHandshake("a");
   h.CompleteHandshake("b");
   h.Advance(600);
 
-  // Saturated sighting: the group pushes 6000 kbps and both members
-  // flag congestion - the cap is written from the delivery (1.1x).
+  // First sighting, demand limited: the merge keeps the shaped rates
+  // (see QuietMergeKeepsWhatMembersWereShapedTo) - the cap is 19400, not
+  // 1.1x of the pushed 6000.
   h.sent_kbps_ = 3000;
   h.data_kbps_ = 3000;
   CongestBoth(h);
@@ -3926,19 +4007,26 @@ TEST(PathControllerSharedOverloadTest,
             h.SnapshotOf("b").bottleneck_group)
       << "the sighting never merged the paths";
   const int64_t cap_after_sighting = GroupRateSum(h);
-  ASSERT_GT(cap_after_sighting, 2 * kMinPathBandwidthKbps)
-      << "the sighting never wrote a cap";
+  ASSERT_GT(cap_after_sighting, 15000)
+      << "the quiet merge did not keep the shaped rates (1.1x of the "
+         "pushed 6000 would be 6600)";
 
-  // Demand limited sighting: the group now pushes 1000 kbps against a
-  // cap of ~6600. The congestion is the probes' padding queueing, not
-  // the link shrinking - the cap keeps.
-  h.sent_kbps_ = 500;
-  h.data_kbps_ = 500;
-  h.Advance(h.now_ms() + 600);
+  // Demand limited sighting: the group now pushes 500 kbps against a
+  // cap of ~19400. The congestion is the probes' padding queueing, not
+  // the link shrinking - the cap keeps. (The gap first lets the first
+  // stimulus' loss leave the 1500 ms measurement window, so the second
+  // sighting reads as demand limited and not as delivery loss.)
+  h.sent_kbps_ = 250;
+  h.data_kbps_ = 250;
+  h.Advance(h.now_ms() + 1700);
   CongestBoth(h);
+  h.Advance(h.now_ms() + 5);
+  EXPECT_GT(GroupRateSum(h), cap_after_sighting * 2 / 3)
+      << "a demand limited sighting cut the cap (a cut would land at "
+         "1.1x the pushed ~1000, not within a third of the cap)";
   h.Advance(h.now_ms() + 600);
-  EXPECT_EQ(GroupRateSum(h), cap_after_sighting)
-      << "a demand limited sighting cut the cap";
+  EXPECT_GT(GroupRateSum(h), cap_after_sighting * 2 / 3)
+      << "the calm after the sighting rewrote the cap";
 }
 
 TEST(PathControllerSharedOverloadTest,
@@ -3946,35 +4034,478 @@ TEST(PathControllerSharedOverloadTest,
   ControllerHarness h(PathControllerConfig{});
   h.AddCandidate("a");
   h.AddCandidate("b");
+  // Quotas of 2500 make both members saturate at 5000 of push: the
+  // first sighting is a saturated one at small numbers.
+  h.controller().SetPathQuota("a", 2500);
+  h.controller().SetPathQuota("b", 2500);
   h.Start();
   h.CompleteHandshake("a");
   h.CompleteHandshake("b");
   h.Advance(600);
-  // Small numbers on purpose: the shares the cap hands out clamp at the
-  // per path rate ceiling (10 Mbps), and a cap past 20000 would be
-  // invisible in the sum.
-  h.sent_kbps_ = 1500;
-  h.data_kbps_ = 1500;
+  h.sent_kbps_ = 2500;
+  h.data_kbps_ = 2500;
   CongestBoth(h);
-  // A short calm: on loopback every group probe succeeds, and a long
-  // calm walks the cap up to the per path ceilings the sum cannot see
-  // past.
   h.Advance(h.now_ms() + 200);
-  const int64_t cap_before = GroupRateSum(h);
-  ASSERT_GT(cap_before, 2 * kMinPathBandwidthKbps);
-  ASSERT_LT(cap_before, 2 * kMaxPathBandwidthKbps)
-      << "the cap is already past the observable ceiling";
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the sighting never merged the paths";
+  // The quota view of the cap: the shares are 2750 each, clamped to the
+  // 2500 the members are paid for.
+  ASSERT_EQ(GroupRateSum(h), 5000);
 
-  // Saturated sighting at a higher push: the group pushes 10000 - well
-  // past 90% of the cap it stands at - so the link really is the limit
-  // now and the cap is rewritten from the delivery.
+  // The quota is gone and the members push 10000 - well past 90% of the
+  // 5500 the first sighting wrote. The link really is the limit now and
+  // the cap is rewritten from the delivery: 1.1x 10000 = 11000. The
+  // second sighting runs back to back with the first - no calm in
+  // between for a probe to walk the cap past the push.
+  h.controller().SetPathQuota("a", 0);
+  h.controller().SetPathQuota("b", 0);
   h.sent_kbps_ = 5000;
-  h.data_kbps_ = 5000;
+  h.data_kbps_ = 2500;
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 5);
+  EXPECT_NEAR(GroupRateSum(h), 11000, 50)
+      << "a saturated sighting did not rewrite the cap";
+}
+
+// The rate-weighted delivery loss of a sighting cuts a quiet group's
+// cap even though the group was nowhere near it: the wire really did
+// shrink under them.
+TEST(PathControllerSharedOverloadTest, DeliveryLossCutsAQuietGroupsCap) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 9700);
+  h.AddCandidate("b", false, 9700);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 600);
+  ASSERT_GT(GroupRateSum(h), 15000)
+      << "the quiet merge did not keep the shaped rates";
+
+  // Real, sustained delivery loss: 60% above the paths' floor for a
+  // window and a half, with the shared echo delay that keeps the
+  // sighting alive. The weighted excess is 0.6 of the push - far over
+  // the 15% line - so the cap is cut to 1.1x what the members delivered.
+  h.loss_ratio_ = 0.6;
+  const int64_t end = h.now_ms() + 1600;
+  while (h.now_ms() < end) {
+    h.Advance(h.now_ms() + 5);
+    PingEchoMessage echo;
+    echo.seq = 1;
+    echo.send_time_us = (h.now_ms() - 60) * 1000;
+    echo.recv_time_us = h.now_ms() * 1000;
+    h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+    h.controller().OnPingEcho("b", echo, Timestamp::Millis(h.now_ms()));
+  }
+  h.loss_ratio_ = 0.0;
   h.Advance(h.now_ms() + 200);
+  EXPECT_GE(h.controller().estimate_counters().cap_writes_delivery, 1u);
+  const int64_t after = GroupRateSum(h);
+  EXPECT_GT(after, 2 * kMinPathBandwidthKbps);
+  EXPECT_LT(after, 19400) << "the delivery loss never cut the cap";
+}
+
+// A group probe whose padding never goes out has no verdict: the cap is
+// restored, the group stays, and nothing counts as a failure.
+TEST(PathControllerSharedOverloadTest, UnissuedStepIsInconclusive) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 600);
+  const int64_t cap_written = GroupRateSum(h);
+  ASSERT_GT(cap_written, 2 * kMinPathBandwidthKbps);
+
+  // Four seconds of calm with media flowing: the group probes over and
+  // over, the scheduler gives the media priority, and none of the asked
+  // padding goes out (the fixture feeds no probe bytes). Every verdict
+  // is inconclusive: the cap is where the sighting put it, the group is
+  // still a group, and nothing was counted as failed.
+  h.Advance(h.now_ms() + 4000);
+  // Settle one probe cycle: a cap write that landed inside a running
+  // step keeps the raised cap until that step's restore.
+  h.Advance(h.now_ms() + 500);
+  EXPECT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group);
+  EXPECT_NEAR(GroupRateSum(h), cap_written, 200);
+  EXPECT_EQ(h.controller().estimate_counters().group_probes_failed, 0u);
+  EXPECT_GE(h.controller().estimate_counters().group_probes_unissued, 1u);
+  EXPECT_EQ(h.controller().estimate_counters().dissolves, 0u);
+}
+
+// A group that decays - long without a shared sighting - carries its cap
+// into its members: each keeps at least its share instead of falling
+// back to whatever its individual estimate had been eroded to.
+TEST(PathControllerSharedOverloadTest, DisbandCarriesTheCapIntoThePaths) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 600);
+  const int64_t cap_written = GroupRateSum(h);
+  ASSERT_GT(cap_written, 2 * kMinPathBandwidthKbps);
+
+  // Erode both members with a hard sighting: their estimates come down
+  // to what they delivered, well under their share of the cap. (One
+  // member alone would be read as divergence and evicted - the
+  // stability check hunts exactly that.)
   CongestBoth(h);
   h.Advance(h.now_ms() + 200);
-  EXPECT_GT(GroupRateSum(h), cap_before)
-      << "a saturated sighting did not rewrite the cap";
+  ASSERT_LT(h.SnapshotOf("a").bandwidth_kbps, cap_written / 2);
+  ASSERT_LT(h.SnapshotOf("b").bandwidth_kbps, cap_written / 2);
+  const int64_t a_eroded = h.SnapshotOf("a").bandwidth_kbps;
+  const int64_t b_eroded = h.SnapshotOf("b").bandwidth_kbps;
+
+  // Eleven seconds without a sighting: the group decays. The members
+  // come out with their share of the cap, not their eroded estimates.
+  h.Advance(h.now_ms() + 11000);
+  EXPECT_NE(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the group never decayed";
+  EXPECT_GT(h.SnapshotOf("a").bandwidth_kbps, a_eroded);
+  EXPECT_GT(h.SnapshotOf("b").bandwidth_kbps, b_eroded);
+}
+
+// A group probe's burst flags its own members: the echoes come back
+// through the step's own queue for a round trip and a tail. Inside the
+// window the delay evidence is exempt - the estimates and the group
+// hold; the same stimulus after the window backs them off again.
+TEST(PathControllerProbeBurstTest, GroupProbeBurstDoesNotFlagItsMembers) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  // The merge rides a delay-only sighting: loss would leave its 1500 ms
+  // window congested for over a second after the merge, and loss
+  // evidence is exactly what the exemption must not silence. A pulse
+  // whose tick lands on an in-flight growth probe carries no congestion
+  // at all (a probing path flags nothing), so the pulses retry until the
+  // sighting has landed.
+  const int64_t merge_deadline = h.now_ms() + 6000;
+  while (h.SnapshotOf("a").bottleneck_group !=
+             h.SnapshotOf("b").bottleneck_group &&
+         h.now_ms() < merge_deadline) {
+    DelayEcho(h, {"a", "b"}, 60);
+  }
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the sighting never merged the paths";
+  h.Advance(h.now_ms() + 600);
+  const int before = static_cast<int>(GroupRateSum(h));
+  ASSERT_GT(before, 2 * kMinPathBandwidthKbps);
+  const int group = h.SnapshotOf("a").bottleneck_group;
+
+  // A probe starts on the next tick; wait until its padding is on the
+  // wire, then feed the members their own burst's echo delay. The
+  // estimates must not move.
+  const int64_t deadline = h.now_ms() + 2000;
+  while (!SawGroupPadding(h) && h.now_ms() < deadline) {
+    h.Advance(h.now_ms() + 5);
+  }
+  ASSERT_TRUE(SawGroupPadding(h)) << "no group probe started";
+  const int64_t capacity_before =
+      h.SnapshotOf("a").bandwidth_kbps + h.SnapshotOf("b").bandwidth_kbps;
+  DelayEcho(h, {"a", "b"}, 100);
+  h.Advance(h.now_ms() + 100);
+  EXPECT_EQ(h.SnapshotOf("a").bandwidth_kbps + h.SnapshotOf("b").bandwidth_kbps,
+            capacity_before)
+      << "the burst backed its members off";
+  EXPECT_EQ(h.SnapshotOf("a").bottleneck_group, group);
+  EXPECT_GE(h.controller().estimate_counters().probe_burst_exemptions, 1u);
+
+  // The same stimulus well after the window: the delay and the loss
+  // are real evidence now, and the estimates come down.
+  h.Advance(h.now_ms() + 600);
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 100);
+  EXPECT_LT(h.SnapshotOf("a").bandwidth_kbps + h.SnapshotOf("b").bandwidth_kbps,
+            capacity_before);
+  EXPECT_GE(h.controller().estimate_counters().backoffs_hard +
+                h.controller().estimate_counters().backoffs_soft,
+            1u);
+}
+
+// The boundary of the burst window: inside it the evidence is still
+// exempt; held past it, the same delay bites.
+TEST(PathControllerProbeBurstTest, DelayAfterTheBurstWindowStillFlags) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  // Delay-only merge, as in the burst test above: no loss residue, and
+  // the pulses retry past any growth probe in flight.
+  const int64_t merge_deadline = h.now_ms() + 6000;
+  while (h.SnapshotOf("a").bottleneck_group !=
+             h.SnapshotOf("b").bottleneck_group &&
+         h.now_ms() < merge_deadline) {
+    DelayEcho(h, {"a", "b"}, 60);
+  }
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the sighting never merged the paths";
+  h.Advance(h.now_ms() + 600);
+  const int before = static_cast<int>(GroupRateSum(h));
+  ASSERT_GT(before, 2 * kMinPathBandwidthKbps);
+
+  const int64_t deadline = h.now_ms() + 2000;
+  while (!SawGroupPadding(h) && h.now_ms() < deadline) {
+    h.Advance(h.now_ms() + 5);
+  }
+  ASSERT_TRUE(SawGroupPadding(h));
+  // The window is step (40) + RTT (40) + tail (150) = 230 ms after the
+  // step began. A stimulus inside it does not bite; the same delay
+  // held past the window does.
+  const int64_t capacity_before =
+      h.SnapshotOf("a").bandwidth_kbps + h.SnapshotOf("b").bandwidth_kbps;
+  DelayEcho(h, {"a", "b"}, 100);
+  h.Advance(h.now_ms() + 100);
+  EXPECT_EQ(h.SnapshotOf("a").bandwidth_kbps + h.SnapshotOf("b").bandwidth_kbps,
+            capacity_before);
+  h.Advance(h.now_ms() + 600);
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 100);
+  EXPECT_LT(h.SnapshotOf("a").bandwidth_kbps + h.SnapshotOf("b").bandwidth_kbps,
+            capacity_before);
+}
+
+// A cap at the group's quota sum is the lease's word, not the link's:
+// the probe stops asking (no padding for the recheck period) and the
+// members' rates stay at what the lease pays for.
+TEST(PathControllerGroupProbeTest, NoProbeAtTheGroupsCeiling) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  // No quota yet: the quiet merge writes the shaped sum and the group
+  // probes run - the fixture sees their padding. The merge rides
+  // delay-only pulses (no loss: its 1500 ms window would outlive the
+  // setup), retried past any growth probe a pulse's tick lands on.
+  h.sent_kbps_ = 1000;
+  h.data_kbps_ = 1000;
+  const int64_t merge_deadline = h.now_ms() + 6000;
+  while (h.SnapshotOf("a").bottleneck_group !=
+             h.SnapshotOf("b").bottleneck_group &&
+         h.now_ms() < merge_deadline) {
+    DelayEcho(h, {"a", "b"}, 60);
+  }
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the sighting never merged the paths";
+  const int64_t deadline = h.now_ms() + 2000;
+  bool saw_padding = false;
+  while (h.now_ms() < deadline) {
+    h.Advance(h.now_ms() + 5);
+    saw_padding = saw_padding || SawGroupPadding(h);
+  }
+  ASSERT_TRUE(saw_padding) << "the group never probed below the ceiling";
+
+  // The lease caps the group at 6000. The cap (19400) is past it: the
+  // probes go quiet - no padding for a second and a half - and the
+  // members' rates are the quota sum. A step that began before the quota
+  // landed still has its padding on the wire for one step; let it
+  // finish, and its inconclusive verdict restore the cap, first.
+  h.controller().SetPathQuota("a", 3000);
+  h.controller().SetPathQuota("b", 3000);
+  h.Advance(h.now_ms() + 300);
+  const int64_t quiet_from = h.now_ms();
+  bool padding_in_quiet = false;
+  while (h.now_ms() < quiet_from + 1500) {
+    h.Advance(h.now_ms() + 5);
+    padding_in_quiet = padding_in_quiet || SawGroupPadding(h);
+  }
+  EXPECT_FALSE(padding_in_quiet) << "the group probed past its lease";
+  EXPECT_EQ(GroupRateSum(h), 6000);
+}
+
+// The four backoff tests below run a single leased path whose quota
+// (1900) sits under the backoff floor: the quota binds at every estimate
+// the tests can reach, so neither a growth probe nor a group probe can
+// ever run and the only thing that can move the estimate is the
+// stimulus. The connect probe is exempt from the quota, so the estimate
+// starts at the measured 9700.
+
+// A path that is not using its rate and is not losing takes the soft
+// step: the estimate multiplies by the backoff factor once, holds, and
+// earns no eviction credit.
+TEST(PathControllerBackoffTest, QuietPathKeepsItsEstimateThroughAFlag) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 1900);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.Advance(600);
+  ASSERT_EQ(h.SnapshotOf("a").bandwidth_kbps, 9700)
+      << "the connect probe did not measure 9700";
+
+  DelayEcho(h, {"a"}, 120);
+  h.Advance(h.now_ms() + 5);
+  const PathSnapshot after = h.SnapshotOf("a");
+  EXPECT_EQ(after.bandwidth_kbps, 8245)
+      << "the quiet path did not take the soft step (0.85 x 9700)";
+  EXPECT_EQ(h.controller().estimate_counters().backoffs_soft, 1u);
+  EXPECT_EQ(h.controller().estimate_counters().backoffs_hard, 0u);
+  EXPECT_EQ(after.overuse_events, 0)
+      << "a soft backoff earned an eviction credit";
+  EXPECT_TRUE(after.active);
+  EXPECT_EQ(after.evictions, 0);
+}
+
+// A path that used its credit is pushing a real queue: the backoff cuts
+// to what it delivered, not to its own estimate.
+TEST(PathControllerBackoffTest, SaturatedPathBacksOffToWhatItDelivers) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 1900);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.Advance(600);
+  ASSERT_EQ(h.SnapshotOf("a").bandwidth_kbps, 9700);
+  // The offer starts here: with the 1900 quota pinning the shaping rate,
+  // an earlier offer would read as saturation and walk the estimate to
+  // the ceiling before the stimulus. The quarter second fills the 100 ms
+  // sent window the credit check reads, so the path is using its rate
+  // when the pulse arrives. (The estimate climbs to the ceiling meanwhile
+  // - the backoff cuts to the delivery, so where it started from does
+  // not matter.)
+  h.data_kbps_ = 3000;
+  h.sent_kbps_ = 3000;
+  h.Advance(h.now_ms() + 250);
+
+  // One pulse, read at its last tick. The estimator's ambient growth
+  // reopens the estimate for a path that keeps pushing - the offer stays
+  // past 85% of the quota-clamped rate after any cut - so the exact
+  // target is readable only while the pulse lasts; a held stimulus would
+  // read the recovery, not the cut.
+  const int64_t pulse_end = h.now_ms() + 25;
+  while (h.now_ms() < pulse_end) {
+    h.Advance(h.now_ms() + 5);
+    PingEchoMessage echo;
+    echo.seq = 1;
+    echo.send_time_us = (h.now_ms() - 150) * 1000;
+    echo.recv_time_us = h.now_ms() * 1000;
+    h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+  }
+  const PathSnapshot after = h.SnapshotOf("a");
+  EXPECT_GE(after.bandwidth_kbps, 2550)
+      << "the cut went under what the path delivered";
+  EXPECT_LE(after.bandwidth_kbps, 2950)
+      << "the saturated path did not cut to 0.85 x the 3000 it delivered "
+         "(a soft backoff from the ceiling would land near 8500)";
+  EXPECT_EQ(h.controller().estimate_counters().backoffs_hard, 1u);
+  EXPECT_EQ(h.controller().estimate_counters().backoffs_soft, 0u);
+  EXPECT_EQ(after.overuse_events, 1)
+      << "a hard backoff did not earn its eviction credit";
+}
+
+// Loss above the floor with a queue is hard evidence even on a path that
+// uses none of its rate: the backoff cuts to what it delivered, to the
+// floor here, and a single one does not evict.
+TEST(PathControllerBackoffTest, LossMakesTheBackoffHard) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 1900);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.data_kbps_ = 1000;
+  h.Advance(600);
+  ASSERT_EQ(h.SnapshotOf("a").bandwidth_kbps, 9700);
+
+  // The loss feeds continuously: the 1500 ms window reads it long before
+  // it decays, and the pulses keep the queue deep enough (the > 5 ms the
+  // loss evidence asks for) for the evidence to count. The first pulse's
+  // window is still too thin to clear the 5% line; the second's is not.
+  h.loss_ratio_ = 0.6;
+  DelayEcho(h, {"a"}, 700);
+  h.loss_ratio_ = 0.0;
+  h.Advance(h.now_ms() + 5);
+  const PathSnapshot after = h.SnapshotOf("a");
+  EXPECT_EQ(after.bandwidth_kbps, 2000)
+      << "the loss evidence did not cut the estimate to the floor";
+  EXPECT_GE(h.controller().estimate_counters().backoffs_hard, 1u);
+  // The first pulse flags by delay alone - the loss window is still too
+  // thin to clear the 5% line - so one soft step precedes the hard ones.
+  EXPECT_LE(h.controller().estimate_counters().backoffs_soft, 1u);
+  EXPECT_TRUE(after.active) << "one hard backoff evicted the path";
+  EXPECT_EQ(after.evictions, 0);
+}
+
+// Soft backoffs never enter the eviction ledger: as many of them as the
+// sustained-overuse rule wants, and the path is still there. The same
+// ledger fed by hard backoffs evicts - the contrast pins both halves of
+// the rule.
+TEST(PathControllerBackoffTest, SoftBackoffNeverCountsTowardEviction) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 1900);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.Advance(600);
+  ASSERT_EQ(h.SnapshotOf("a").bandwidth_kbps, 9700);
+
+  // Eight soft pulses: the estimate steps down by the backoff factor
+  // each time (the backoff hold outlives its pulse, and the next pulse
+  // comes after it), never leaving the usable band, never counting
+  // toward an eviction.
+  DelayEcho(h, {"a"}, 8 * 325);
+  EXPECT_GE(h.controller().estimate_counters().backoffs_soft, 4u);
+  EXPECT_EQ(h.controller().estimate_counters().backoffs_hard, 0u);
+  const PathSnapshot soft = h.SnapshotOf("a");
+  EXPECT_EQ(soft.overuse_events, 0);
+  EXPECT_EQ(soft.evictions, 0);
+  EXPECT_TRUE(soft.active);
+  EXPECT_GE(soft.bandwidth_kbps, 2000);
+
+  // The contrast: the same ledger fed by hard backoffs evicts on the
+  // fourth one inside the sustained window. The pulses come every 200 ms
+  // (a cadence `DelayEcho`'s calm cannot make), and the hold a backoff
+  // sets (2 x 66 + 60) just fits under it, so the ledger accumulates
+  // faster than its 600 ms window forgets.
+  h.data_kbps_ = 1000;
+  h.loss_ratio_ = 0.6;
+  const int64_t deadline = h.now_ms() + 4000;
+  while (h.now_ms() < deadline && h.SnapshotOf("a").active) {
+    const int64_t pulse_end = h.now_ms() + 25;
+    while (h.now_ms() < pulse_end) {
+      h.Advance(h.now_ms() + 5);
+      PingEchoMessage echo;
+      echo.seq = 1;
+      echo.send_time_us = (h.now_ms() - 100) * 1000;
+      echo.recv_time_us = h.now_ms() * 1000;
+      h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+    }
+    h.Advance(h.now_ms() + 175);
+  }
+  EXPECT_FALSE(h.SnapshotOf("a").active)
+      << "four hard backoffs at the floor did not evict";
+  EXPECT_EQ(h.SnapshotOf("a").last_evict_reason,
+            "sustained overload below 2 Mbps");
+  EXPECT_GE(h.controller().estimate_counters().backoffs_hard, 4u)
+      << "the eviction did not run through the hard backoffs";
 }
 
 }  // namespace
