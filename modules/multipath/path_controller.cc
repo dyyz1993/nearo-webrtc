@@ -58,6 +58,10 @@ constexpr TimeDelta kCoOveruseMemory = TimeDelta::Seconds(2);
 constexpr double kRttEwmaGain = 0.2;
 constexpr double kJitterGain = 1.0 / 16.0;
 constexpr int kAckedShortMs = 60;
+// The queue growth a group probe step may leave behind and still count
+// as a capacity measurement: past this the step measured the buffer
+// behind the link, and its verdict is a non-answer.
+constexpr int kGroupProbeQueueGrowthMs = 15;
 constexpr int kAckedMidMs = 150;
 constexpr int kSentWindowMs = 100;
 constexpr int kMinLossSamples = 10;
@@ -873,10 +877,36 @@ void PathController::UpdateLoss(PathRuntime& path, Timestamp now) {
   }
 }
 
+bool PathController::IsLoadVerdict(const std::string& reason) {
+  return reason == "sustained overload below 2 Mbps" ||
+         reason == "bandwidth left 2-10 Mbps";
+}
+
 void PathController::Evict(PathRuntime& path,
                            const std::string& reason,
                            Timestamp now) {
   if (!path.active && path.phase != PathPhase::kActive) {
+    return;
+  }
+  // A load verdict on the last live path says "this path cannot carry
+  // what was asked", not "the path is gone": throwing it out would take
+  // the whole set dark with nothing to fall back on, and the paths that
+  // might return (see the fast readmission below) are all evicted too.
+  // It is demoted instead: the estimate goes to the floor, the hold
+  // keeps the growth probes quiet, and the eviction ledger is cleared so
+  // the same verdict cannot accumulate into a real eviction.
+  if (IsLoadVerdict(reason) && path.feedback_alive && active_count_ <= 1) {
+    path.capacity_kbps = BackoffFloorKbps();
+    path.known_capacity_kbps = path.capacity_kbps;
+    path.hold_until =
+        MsAfter(now, config_.backoff_hold_rtt_multiples * RttMs(path) +
+                         config_.backoff_hold_extra_ms);
+    path.overuse_times.clear();
+    path.below_band_ticks = 0;
+    path.unstable_ticks = 0;
+    ++estimate_counters_.demotions;
+    RTC_LOG(LS_VERBOSE) << "EST " << path.id << " demoted (" << reason
+                        << ") cap->" << path.capacity_kbps;
     return;
   }
   path.active = false;
@@ -884,6 +914,8 @@ void PathController::Evict(PathRuntime& path,
   path.cooldown_until = MsAfter(now, config_.evicted_cooldown_ms);
   path.active_since = Timestamp::MinusInfinity();
   path.last_evict_reason = reason;
+  path.soft_eviction = IsLoadVerdict(reason);
+  path.evicted_at = now;
   ++path.evictions;
   if (reason.rfind("loss diverged") == 0) {
     ++path.evictions_for_loss;
@@ -938,6 +970,36 @@ void PathController::MaintainHandshakes(Timestamp now) {
       path.reports.clear();
       StartHandshakeStep(path, now);
     } else if (path.phase == PathPhase::kEvicted && started_ &&
+               path.soft_eviction && path.feedback_alive &&
+               now - path.evicted_at >= Ms(config_.starved_cooldown_ms) &&
+               static_cast<int>(active_count_) <
+                   std::max(1, wanted_path_count_ / 2)) {
+      // A soft-evicted path comes back without a handshake or a connect
+      // probe once the set has run thin for the starved cooldown: its
+      // lease and its last measured capacity are still the best knowledge
+      // there is, and a cascade of load verdicts must not black the
+      // session out for the full cooldown plus a handshake plus a probe.
+      // It returns at that capacity, held for one backoff so the verdict
+      // that threw it out gets the time to clear.
+      path.phase = PathPhase::kReady;
+      path.cooldown_until = Timestamp::MinusInfinity();
+      path.capacity_kbps = std::clamp(
+          path.known_capacity_kbps, BackoffFloorKbps(),
+          config_.path_rate_ceiling_kbps);
+      path.known_capacity_kbps = path.capacity_kbps;
+      path.hold_until =
+          MsAfter(now, config_.backoff_hold_rtt_multiples *
+                           std::max(1, RttMs(path)) +
+                       config_.backoff_hold_extra_ms);
+      path.below_band_ticks = 0;
+      path.unstable_ticks = 0;
+      path.overuse_times.clear();
+      path.evicted_at = Timestamp::MinusInfinity();
+      path.soft_eviction = false;
+      ++estimate_counters_.readmissions;
+      RTC_LOG(LS_VERBOSE) << "EST " << path.id << " readmitted cap->"
+                          << path.capacity_kbps;
+    } else if (path.phase == PathPhase::kEvicted && started_ &&
                now >= path.cooldown_until) {
       // An eviction was a verdict about the load the path carried, not
       // about the path itself, and its cause can be gone. Without a way
@@ -953,6 +1015,8 @@ void PathController::MaintainHandshakes(Timestamp now) {
       path.below_band_ticks = 0;
       path.unstable_ticks = 0;
       path.overuse_times.clear();
+      path.soft_eviction = false;
+      path.evicted_at = Timestamp::MinusInfinity();
       path.hold_until = Timestamp::MinusInfinity();
       StartHandshakeStep(path, now);
     }
@@ -1416,6 +1480,24 @@ void PathController::StartGroupProbe(Timestamp now) {
                         << " ceiling=" << ceiling;
     return;
   }
+  // A cap the members do not push against is re-asked slowly: the room
+  // is real but unused, and a step per cooldown is a burst at the raised
+  // rate sixteen times a second on the link the steps ride on.
+  {
+    int64_t pushed_now = 0;
+    for (const auto& owned : paths_) {
+      if (owned->phase == PathPhase::kActive &&
+          GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned))) ==
+              root) {
+        pushed_now += owned->sent_kbps;
+      }
+    }
+    if (pushed_now < static_cast<int64_t>(0.90 * static_cast<double>(cap->second))) {
+      next_group_probe_not_before_ =
+          MsAfter(now, config_.demand_cap_recheck_ms);
+      ++estimate_counters_.demand_cap_waits;
+    }
+  }
   GroupProbe probe;
   probe.root = root;
   probe.start = now;
@@ -1450,6 +1532,7 @@ void PathController::StartGroupProbe(Timestamp now) {
           LatestAckedKbps(*owned, kAckedMidMs) * loss_compensation);
     }
   }
+  probe.queue_delay_before_ms = static_cast<int>(max_queue_delay);
 
   probe.eval_at =
       MsAfter(now, duration_ms + eval_extra + max_queue_delay);
@@ -1543,11 +1626,37 @@ void PathController::EvaluateGroupProbe(Timestamp now) {
                                            probe_at_start);
     }
   }
+  // What the step did to the members' queue. The bytes a deep queue
+  // holds come back, so a carried verdict on them reads the buffer, not
+  // the link: a step that parked the members' queue well past where it
+  // started asked for more than the link can carry in real time, and
+  // whatever it "delivered" is standing room, not capacity. The media
+  // that shared the queue with the step paid for it in stale frames -
+  // the walk stops where the queue starts.
+  int64_t queue_delay_now = 0;
+  for (const auto& [index, probe_at_start] : probe.probe_before) {
+    PathRuntime* member = paths_[index].get();
+    if (member->phase == PathPhase::kActive &&
+        GroupRoot(group_parent_, static_cast<int>(index)) == probe.root) {
+      queue_delay_now =
+          std::max<int64_t>(queue_delay_now, member->queue_delay_ms);
+    }
+  }
   const bool conclusive =
       padding_sent >= static_cast<int64_t>(
           config_.probe_conclusive_share *
           static_cast<double>(probe.padding_asked_bytes));
-  if (!conclusive) {
+  const bool queued = queue_delay_now - probe.queue_delay_before_ms >
+                      kGroupProbeQueueGrowthMs;
+  if (queued) {
+    ++estimate_counters_.group_probes_unissued;
+    RTC_LOG(LS_VERBOSE) << "GPROBE root " << probe.root
+                        << " unissued queued qd " << probe.queue_delay_before_ms
+                        << "->" << queue_delay_now
+                        << " padding=" << padding_sent
+                        << " asked=" << probe.padding_asked_bytes;
+  }
+  if (!conclusive || queued) {
     ++estimate_counters_.group_probes_unissued;
     RTC_LOG(LS_VERBOSE) << "GPROBE root " << probe.root
                         << " unissued sent=" << sent_rise
@@ -1746,6 +1855,7 @@ void PathController::UpdateBottlenecks(Timestamp now) {
       int64_t pushed_kbps = 0;
       int64_t shaped_kbps = 0;
       int64_t excess_loss_kbps = 0;
+      bool members_losing = false;
       for (PathRuntime* member : members) {
         pushed_kbps += member->sent_kbps;
         // The shaping rate of the previous pass: UpdateAggregate runs
@@ -1755,6 +1865,17 @@ void PathController::UpdateBottlenecks(Timestamp now) {
         excess_loss_kbps += static_cast<int64_t>(
             std::max(0.0, member->loss_ratio - member->random_loss_floor) *
             member->sent_kbps);
+        // A quiet merge keeps what the members were shaped to only when
+        // the wire is clean: congestion flags with no loss above the
+        // floors are the probes' own noise, and the shaped sum is the
+        // best bound there is. Flags with real loss behind them mean the
+        // shared link is shedding NOW - the members' shaped sum has
+        // never been tested against it (ten honest per-path estimates
+        // summing to many times one shared uplink, for one) - and the
+        // delivery is the only bound that has.
+        if (member->loss_ratio - member->random_loss_floor > 0.03) {
+          members_losing = true;
+        }
       }
       const bool loses_delivery =
           pushed_kbps > 0 && excess_loss_kbps >
@@ -1775,7 +1896,7 @@ void PathController::UpdateBottlenecks(Timestamp now) {
           pushed_kbps <= 0 ||
           pushed_kbps >= static_cast<int64_t>(
               0.90 * static_cast<double>(standing_kbps));
-      if (loses_delivery || pushes_cap) {
+      if (loses_delivery || pushes_cap || (first && members_losing)) {
         const int before = first ? 0 : existing->second;
         group_cap_kbps_[root] = std::max(
             BackoffFloorKbps(),
@@ -1906,6 +2027,7 @@ void PathController::RunSelection(Timestamp now) {
       (direct_in_use && !config_.relay_augmentation)
           ? 1
           : config_.selected_path_count;
+  wanted_path_count_ = limit;
 
   // Which paths may be selected right now.
   std::vector<PathRuntime*> eligible;
@@ -2031,6 +2153,9 @@ void PathController::RunSelection(Timestamp now) {
       path.capacity_kbps = std::max(path.capacity_kbps, config_.path_rate_floor_kbps);
     }
   }
+  if (active_count_ > 0) {
+    last_active_at_ = now;
+  }
   if (!media_ready_ && active_count_ > 0) {
     media_ready_ = true;
     first_path_ready_at_ = now;
@@ -2052,9 +2177,23 @@ void PathController::UpdateAggregate(Timestamp now) {
     const bool probing_now = path.probing && now < path.probe_step_end;
     const int rate = probing_now ? path.probe_rate_kbps
                                  : EffectiveRateKbps(path);
-    path.rate_kbps = rate;
-    aggregate_rate_kbps_ += rate;
-    drain_kbps_ += EffectiveRateKbps(path);
+    // While a group probe has the cap raised, the raised cap is a
+    // question, not an answer - the same rule the shared sighting reads.
+    // The media keeps the rate it was shaped to before the step and the
+    // step's padding does the asking: a media burst at the asked-for
+    // rate would overflow the very link the step is testing, cost the
+    // receiver frames on every probe, and read as evidence against the
+    // step. The scheduler still sees the raised cap (that is what fills
+    // the step's padding), so the test itself is unchanged.
+    const bool probe_holds_cap =
+        GroupProbeInFlight() &&
+        GroupRoot(group_parent_, static_cast<int>(IndexOf(path))) ==
+            GroupProbeRoot();
+    const int media_rate =
+        probe_holds_cap ? std::min(rate, path.rate_kbps) : rate;
+    path.rate_kbps = media_rate;
+    aggregate_rate_kbps_ += media_rate;
+    drain_kbps_ += media_rate;
     if (rate > 0) {
       loss_weighted += path.loss_ratio * rate;
       loss_weight += rate;
@@ -2082,8 +2221,19 @@ void PathController::UpdateAggregate(Timestamp now) {
   const int overhead_kbps =
       parity_kbps_ + rtx_kbps_ + config_.control_overhead_kbps;
   priced_overhead_kbps_ = overhead_kbps;
+  // A blackout that started after media had been flowing is not a famine:
+  // for `blackout_hold_ms` the ladders hold instead of reading the zero
+  // usable as evidence, and the bitrate follows the raw budget to the
+  // floor. A real dead session outlives the hold and is treated as one.
+  const bool blackout = media_ready_ && active_count_ == 0 &&
+                        last_active_at_.IsFinite() &&
+                        now - last_active_at_ <= Ms(config_.blackout_hold_ms);
+  if (blackout) {
+    ++estimate_counters_.blackout_holds;
+  }
   quality_.Update(drain_kbps_, overhead_kbps, now, ReceiveHealth(now),
-                  media_ready_, DeliveredFps(now));
+                  media_ready_, DeliveredFps(now),
+                  /*budget_known=*/!blackout);
 }
 
 // The frame rate the wire actually delivered to the receiver's decoder:

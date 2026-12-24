@@ -130,6 +130,17 @@ struct PathControllerConfig {
   // evidence, for a downgrade or for a recovery hold.
   int receive_health_stale_ms = 1000;
   int evicted_cooldown_ms = 2000;
+  // A load verdict on the last live path is demoted, not evicted, and a
+  // path a load verdict soft-evicted comes back without a handshake once
+  // the set has run this thin for this long: a cascade of load verdicts
+  // must not black the session out for the full cooldown plus a
+  // handshake plus a connect probe.
+  int starved_cooldown_ms = 300;
+  // How long a total blackout of the path set (usable == 0 after media
+  // had been flowing) holds the quality ladders instead of reading as a
+  // famine: the display is gone either way, and a ladder that walked
+  // down during the gap would cost seconds of climbing to undo.
+  int blackout_hold_ms = 1500;
   // Ticks in a row a path has to fail the stability rules before it is
   // evicted. Loss measured over a short window is noisy; a path must not
   // be thrown out for one unlucky window.
@@ -172,6 +183,13 @@ struct PathControllerConfig {
   // long: the quota (or the wire) is the limit, not the link, and
   // re-asking every cooldown only pushed padding nobody could carry.
   int ceiling_recheck_ms = 2000;
+  // A group whose members do not push against the cap their probes keep
+  // raising is demand limited: the room is real but unused, and asking
+  // again at the probe cooldown (sixteen steps a second, each a burst at
+  // the raised rate) only floods the shared link the steps ride on. One
+  // step per recheck keeps the climb within the switch budget and lets
+  // the wire between the steps drain.
+  int demand_cap_recheck_ms = 500;
 
   // Erasure code sizing. The margin prices the gap between the smoothed
   // measured loss and the loss of the window a group actually rides
@@ -463,6 +481,11 @@ class PathController {
     int sent_kbps = 0;
     int queue_delay_ms = 0;
     Timestamp hold_until = Timestamp::MinusInfinity();
+    // Set when the path was evicted by a load verdict (a verdict about
+    // what the path carried, not about the path): such a path may be
+    // readmitted without a handshake once the set runs thin.
+    bool soft_eviction = false;
+    Timestamp evicted_at = Timestamp::MinusInfinity();
     int overuse_events = 0;
     std::deque<Timestamp> overuse_times;
     Timestamp next_probe_time = Timestamp::MinusInfinity();
@@ -546,6 +569,11 @@ class PathController {
     // what the members were delivering, over the step duration. A step
     // that could not emit its share of it never tested the link.
     int64_t padding_asked_bytes = 0;
+    // The deepest member queue when the step began: a step that leaves
+    // the members' queue far deeper than this did not measure capacity -
+    // it measured the buffer behind the link. The bytes came back, but
+    // late, and the media that shared the queue with them paid for it.
+    int queue_delay_before_ms = 0;
     // Probe bytes each member had sent when the step started; the
     // padding that actually went out is the rise of these.
     std::map<size_t, uint64_t> probe_before;
@@ -554,6 +582,13 @@ class PathController {
     // that were in the group at both ends.
     std::map<size_t, int64_t> sent_before;
   };
+  // The last control tick with at least one active path: a blackout that
+  // started after media had been flowing holds the quality ladders for
+  // `blackout_hold_ms` instead of reading as a famine.
+  Timestamp last_active_at_ = Timestamp::MinusInfinity();
+  // The set size the selection wants: the fast readmission of a
+  // soft-evicted path waits for the live set to fall under half of it.
+  int wanted_path_count_ = 0;
   std::optional<GroupProbe> group_probe_;
   Timestamp next_group_probe_not_before_ = Timestamp::MinusInfinity();
   // When each group's cap was last written (sighting, quiet merge, probe
@@ -657,6 +692,11 @@ class PathController {
   // Appends a data-sent sample (probe bytes excluded) to `path`.
   void RecordSent(PathRuntime* path, size_t wire_bytes, Timestamp now);
   void Evict(PathRuntime& path, const std::string& reason, Timestamp now);
+  // Verdicts about what a path carried (load), as opposed to verdicts
+  // about the path itself (feedback lost, divergence): the former demote
+  // the last live path and soft-evict for a fast readmission, the latter
+  // always evict outright.
+  static bool IsLoadVerdict(const std::string& reason);
 
   // Control steps, in order.
   void MaintainHandshakes(Timestamp now);

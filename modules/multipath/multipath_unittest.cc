@@ -3378,6 +3378,9 @@ class ControllerHarness {
       now_ms_ += 5;
       const Timestamp now = Timestamp::Millis(now_ms_);
       for (const std::string& id : path_ids_) {
+        if (muted_.count(id) > 0) {
+          continue;
+        }
         // Round trip echoes at a fixed 40 ms.
         PingEchoMessage echo;
         echo.seq = ++echo_seq_;
@@ -3426,6 +3429,12 @@ class ControllerHarness {
   // Media rate the reports acknowledge, kbps, and the loss they report.
   int data_kbps_ = 2400;
   double loss_ratio_ = 0.0;
+
+  // Path ids whose feedback the harness stops feeding - no echo, no
+  // report, no sent accounting. This is how a path goes silent on the
+  // controller, which is what a feedback-lost eviction and a blackout of
+  // the whole set are made of.
+  std::set<std::string> muted_;
 
  private:
   struct ProbeFeed {
@@ -3937,6 +3946,24 @@ void DelayEcho(ControllerHarness& h, std::initializer_list<const char*> ids,
   }
 }
 
+// Merges the paths into one bottleneck group with delay-only pulses
+// (no loss: CongestBoth's loss stays in the 1500 ms window for over two
+// seconds and the delivery-loss sighting would keep rewriting the cap
+// under it). A pulse whose tick lands on an in-flight growth probe
+// carries no congestion at all, so the pulses retry until the sighting
+// has landed.
+void MergeByPulses(ControllerHarness& h) {
+  const int64_t deadline = h.now_ms() + 6000;
+  while (h.SnapshotOf("a").bottleneck_group !=
+             h.SnapshotOf("b").bottleneck_group &&
+         h.now_ms() < deadline) {
+    DelayEcho(h, {"a", "b"}, 60);
+  }
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the sighting never merged the paths";
+}
+
 // True while a group probe step has its padding on the wire (the
 // members' scheduler entries carry `padding`).
 bool SawGroupPadding(ControllerHarness& h) {
@@ -3971,12 +3998,10 @@ TEST(PathControllerSharedOverloadTest, QuietMergeKeepsWhatMembersWereShapedTo) {
   const int64_t shaped_before = GroupRateSum(h);
   ASSERT_EQ(shaped_before, 19400) << "the fixture's shape moved";
   // Delay only, no loss: both members cross the 30 ms queue delay line
-  // on the same tick, before any backoff has touched their rates.
-  CongestBoth(h);
+  // on the same tick, before any backoff has touched their rates, and
+  // the 1500 ms loss window stays clean for the rest of the test.
+  MergeByPulses(h);
   h.Advance(h.now_ms() + 600);
-  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
-            h.SnapshotOf("b").bottleneck_group)
-      << "the sighting never merged the paths";
   EXPECT_EQ(h.controller().estimate_counters().cap_keeps_quiet_merge, 1u);
   EXPECT_EQ(h.controller().estimate_counters().cap_writes_saturated, 0u);
   // The merge keeps what the members were shaped to (within the noise
@@ -3998,14 +4023,11 @@ TEST(PathControllerSharedOverloadTest,
 
   // First sighting, demand limited: the merge keeps the shaped rates
   // (see QuietMergeKeepsWhatMembersWereShapedTo) - the cap is 19400, not
-  // 1.1x of the pushed 6000.
+  // 1.1x of the pushed 6000. Delay only, so no loss rides the window.
   h.sent_kbps_ = 3000;
   h.data_kbps_ = 3000;
-  CongestBoth(h);
+  MergeByPulses(h);
   h.Advance(h.now_ms() + 600);
-  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
-            h.SnapshotOf("b").bottleneck_group)
-      << "the sighting never merged the paths";
   const int64_t cap_after_sighting = GroupRateSum(h);
   ASSERT_GT(cap_after_sighting, 15000)
       << "the quiet merge did not keep the shaped rates (1.1x of the "
@@ -4013,13 +4035,13 @@ TEST(PathControllerSharedOverloadTest,
 
   // Demand limited sighting: the group now pushes 500 kbps against a
   // cap of ~19400. The congestion is the probes' padding queueing, not
-  // the link shrinking - the cap keeps. (The gap first lets the first
-  // stimulus' loss leave the 1500 ms measurement window, so the second
-  // sighting reads as demand limited and not as delivery loss.)
+  // the link shrinking - the cap keeps. Delay only again: a lossy
+  // sighting here would be a delivery loss sighting, which is the other
+  // test's business.
   h.sent_kbps_ = 250;
   h.data_kbps_ = 250;
-  h.Advance(h.now_ms() + 1700);
-  CongestBoth(h);
+  h.Advance(h.now_ms() + 600);
+  DelayEcho(h, {"a", "b"}, 60);
   h.Advance(h.now_ms() + 5);
   EXPECT_GT(GroupRateSum(h), cap_after_sighting * 2 / 3)
       << "a demand limited sighting cut the cap (a cut would land at "
@@ -4081,7 +4103,7 @@ TEST(PathControllerSharedOverloadTest, DeliveryLossCutsAQuietGroupsCap) {
   h.Advance(600);
   h.sent_kbps_ = 3000;
   h.data_kbps_ = 3000;
-  CongestBoth(h);
+  MergeByPulses(h);
   h.Advance(h.now_ms() + 600);
   ASSERT_GT(GroupRateSum(h), 15000)
       << "the quiet merge did not keep the shaped rates";
@@ -4121,7 +4143,7 @@ TEST(PathControllerSharedOverloadTest, UnissuedStepIsInconclusive) {
   h.Advance(600);
   h.sent_kbps_ = 3000;
   h.data_kbps_ = 3000;
-  CongestBoth(h);
+  MergeByPulses(h);
   h.Advance(h.now_ms() + 600);
   const int64_t cap_written = GroupRateSum(h);
   ASSERT_GT(cap_written, 2 * kMinPathBandwidthKbps);
@@ -4156,7 +4178,7 @@ TEST(PathControllerSharedOverloadTest, DisbandCarriesTheCapIntoThePaths) {
   h.Advance(600);
   h.sent_kbps_ = 3000;
   h.data_kbps_ = 3000;
-  CongestBoth(h);
+  MergeByPulses(h);
   h.Advance(h.now_ms() + 600);
   const int64_t cap_written = GroupRateSum(h);
   ASSERT_GT(cap_written, 2 * kMinPathBandwidthKbps);
@@ -4461,34 +4483,87 @@ TEST(PathControllerBackoffTest, LossMakesTheBackoffHard) {
 // the rule.
 TEST(PathControllerBackoffTest, SoftBackoffNeverCountsTowardEviction) {
   ControllerHarness h(PathControllerConfig{});
+  // Two paths, both under the floor-pinned quota: the contrast needs a
+  // peer, because a load verdict on the last live path is demoted rather
+  // than evicted (see LastLivePathIsDemotedNotEvicted).
+  h.AddCandidate("a", false, 1900);
+  h.AddCandidate("b", false, 1900);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  ASSERT_EQ(h.SnapshotOf("a").bandwidth_kbps, 9700);
+  ASSERT_EQ(h.SnapshotOf("b").bandwidth_kbps, 9700);
+
+  // Eight soft pulses: the estimate steps down by the backoff factor
+  // each time (the backoff hold outlives its pulse, and the next pulse
+  // comes after it), never leaving the usable band, never counting
+  // toward an eviction.
+  DelayEcho(h, {"a", "b"}, 8 * 325);
+  EXPECT_GE(h.controller().estimate_counters().backoffs_soft, 4u);
+  EXPECT_EQ(h.controller().estimate_counters().backoffs_hard, 0u);
+  for (const char* id : {"a", "b"}) {
+    const PathSnapshot soft = h.SnapshotOf(id);
+    EXPECT_EQ(soft.overuse_events, 0);
+    EXPECT_EQ(soft.evictions, 0);
+    EXPECT_TRUE(soft.active);
+    EXPECT_GE(soft.bandwidth_kbps, 2000);
+  }
+
+  // The contrast: the same ledger fed by hard backoffs evicts on the
+  // fourth one inside the sustained window. Both paths take it - a load
+  // verdict on the last live path is demoted, not evicted, so the
+  // eviction has to land on a path whose peer is still up. The pulses
+  // come every 200 ms (a cadence `DelayEcho`'s calm cannot make), and
+  // the hold a backoff sets (2 x 66 + 60) just fits under it, so the
+  // ledger accumulates faster than its 600 ms window forgets.
+  h.data_kbps_ = 1000;
+  h.loss_ratio_ = 0.6;
+  const int64_t deadline = h.now_ms() + 4000;
+  while (h.now_ms() < deadline && h.SnapshotOf("a").active &&
+         h.SnapshotOf("b").active) {
+    const int64_t pulse_end = h.now_ms() + 25;
+    while (h.now_ms() < pulse_end) {
+      h.Advance(h.now_ms() + 5);
+      PingEchoMessage echo;
+      echo.seq = 1;
+      echo.send_time_us = (h.now_ms() - 100) * 1000;
+      echo.recv_time_us = h.now_ms() * 1000;
+      h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+      h.controller().OnPingEcho("b", echo, Timestamp::Millis(h.now_ms()));
+    }
+    h.Advance(h.now_ms() + 175);
+  }
+  const bool a_evicted = !h.SnapshotOf("a").active;
+  const bool b_evicted = !h.SnapshotOf("b").active;
+  EXPECT_TRUE(a_evicted || b_evicted)
+      << "four hard backoffs at the floor did not evict";
+  const PathSnapshot& out = a_evicted ? h.SnapshotOf("a") : h.SnapshotOf("b");
+  EXPECT_EQ(out.last_evict_reason, "sustained overload below 2 Mbps");
+  EXPECT_GE(h.controller().estimate_counters().backoffs_hard, 4u)
+      << "the eviction did not run through the hard backoffs";
+}
+
+// A load verdict on the last live path is demoted, not evicted: the
+// estimate goes to the floor, the ledger clears, and the path - the only
+// thing between the session and a blackout - stays.
+TEST(PathControllerEvictionTest, LastLivePathIsDemotedNotEvicted) {
+  ControllerHarness h(PathControllerConfig{});
   h.AddCandidate("a", false, 1900);
   h.Start();
   h.CompleteHandshake("a");
   h.Advance(600);
   ASSERT_EQ(h.SnapshotOf("a").bandwidth_kbps, 9700);
 
-  // Eight soft pulses: the estimate steps down by the backoff factor
-  // each time (the backoff hold outlives its pulse, and the next pulse
-  // comes after it), never leaving the usable band, never counting
-  // toward an eviction.
-  DelayEcho(h, {"a"}, 8 * 325);
-  EXPECT_GE(h.controller().estimate_counters().backoffs_soft, 4u);
-  EXPECT_EQ(h.controller().estimate_counters().backoffs_hard, 0u);
-  const PathSnapshot soft = h.SnapshotOf("a");
-  EXPECT_EQ(soft.overuse_events, 0);
-  EXPECT_EQ(soft.evictions, 0);
-  EXPECT_TRUE(soft.active);
-  EXPECT_GE(soft.bandwidth_kbps, 2000);
-
-  // The contrast: the same ledger fed by hard backoffs evicts on the
-  // fourth one inside the sustained window. The pulses come every 200 ms
-  // (a cadence `DelayEcho`'s calm cannot make), and the hold a backoff
-  // sets (2 x 66 + 60) just fits under it, so the ledger accumulates
-  // faster than its 600 ms window forgets.
+  // The same recipe the soft/hard contrast uses: sustained loss at a
+  // thin delivery walks the estimate to the floor and accumulates the
+  // sustained-overuse ledger, which evicts at the fourth mark. On the
+  // last live path every such verdict demotes instead.
   h.data_kbps_ = 1000;
   h.loss_ratio_ = 0.6;
   const int64_t deadline = h.now_ms() + 4000;
-  while (h.now_ms() < deadline && h.SnapshotOf("a").active) {
+  int pulses = 0;
+  while (h.now_ms() < deadline && pulses < 12) {
     const int64_t pulse_end = h.now_ms() + 25;
     while (h.now_ms() < pulse_end) {
       h.Advance(h.now_ms() + 5);
@@ -4499,13 +4574,97 @@ TEST(PathControllerBackoffTest, SoftBackoffNeverCountsTowardEviction) {
       h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
     }
     h.Advance(h.now_ms() + 175);
+    ++pulses;
   }
-  EXPECT_FALSE(h.SnapshotOf("a").active)
-      << "four hard backoffs at the floor did not evict";
-  EXPECT_EQ(h.SnapshotOf("a").last_evict_reason,
-            "sustained overload below 2 Mbps");
-  EXPECT_GE(h.controller().estimate_counters().backoffs_hard, 4u)
-      << "the eviction did not run through the hard backoffs";
+  const PathSnapshot after = h.SnapshotOf("a");
+  EXPECT_TRUE(after.active)
+      << "the last live path was evicted by a load verdict";
+  EXPECT_EQ(after.evictions, 0);
+  EXPECT_GE(h.controller().estimate_counters().demotions, 1u);
+  EXPECT_EQ(after.bandwidth_kbps, 2000)
+      << "the demotion did not leave the estimate at the floor";
+}
+
+// A verdict about the path itself - feedback lost - is not a load
+// verdict: it evicts even the last live path, and the way back is the
+// full cooldown plus a fresh handshake, not the fast readmission.
+TEST(PathControllerEvictionTest, FeedbackLostPathStillTakesTheFullHandshake) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 1900);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.Advance(600);
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  const int handshakes_at_eviction = h.sink().handshakes("a");
+
+  // The feedback dies: nothing reaches the controller for this path
+  // again. The path is the last live one, and it still goes.
+  h.muted_.insert("a");
+  // The selection drops a feedback-dead path at once; the verdict itself
+  // lands after the death timer, and marks the path failed.
+  const int64_t deadline = h.now_ms() + 3000;
+  while (h.now_ms() < deadline &&
+         h.SnapshotOf("a").phase != PathPhase::kFailed) {
+    h.Advance(h.now_ms() + 20);
+  }
+  const PathSnapshot evicted = h.SnapshotOf("a");
+  EXPECT_FALSE(evicted.active) << "a feedback-lost path was kept alive";
+  EXPECT_EQ(evicted.phase, PathPhase::kFailed)
+      << "the feedback never ran out";
+  EXPECT_EQ(evicted.last_evict_reason, "feedback lost");
+  EXPECT_EQ(h.controller().estimate_counters().demotions, 0u)
+      << "a hard verdict was demoted";
+
+  // Past the full cooldown the recovery restarts the handshake.
+  h.Advance(h.now_ms() + 2500);
+  EXPECT_GT(h.sink().handshakes("a"), handshakes_at_eviction)
+      << "the recovery skipped the handshake";
+}
+
+// A blackout of the whole set right after media had been flowing is not a
+// famine: for the hold window the ladders do not move; when the hold is
+// out and the set is still dark, the famine sheds a rung as usual.
+TEST(PathControllerBlackoutTest, BlackoutHoldsTheLaddersForItsHold) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  h.Advance(400);
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  const VideoResolution start_rung =
+      h.controller().quality().target().resolution;
+
+  // The whole set goes silent: both paths lose feedback within a window,
+  // both are evicted (a hard verdict each - the second one is the last
+  // live path and still goes), and the usable estimate falls to zero.
+  h.muted_.insert("a");
+  h.muted_.insert("b");
+  const int64_t deadline = h.now_ms() + 1500;
+  while (h.now_ms() < deadline &&
+         (h.SnapshotOf("a").active || h.SnapshotOf("b").active)) {
+    h.Advance(h.now_ms() + 20);
+  }
+  ASSERT_FALSE(h.SnapshotOf("a").active);
+  ASSERT_FALSE(h.SnapshotOf("b").active);
+  const int64_t blackout_started_at = h.now_ms();
+
+  // Inside the hold: the rung stays where it was, and the holds count.
+  h.Advance(blackout_started_at + 1200);
+  EXPECT_EQ(h.controller().quality().target().resolution, start_rung)
+      << "the ladders moved during the blackout hold";
+  EXPECT_GE(h.controller().estimate_counters().blackout_holds, 1u);
+
+  // The hold is 1500 ms; past it the zero usable is a famine again, and
+  // the famine sheds its first rung after its dwell and confirm
+  // (250 + 500 ms). Well past that the rung is down.
+  h.Advance(blackout_started_at + 3200);
+  EXPECT_NE(h.controller().quality().target().resolution, start_rung)
+      << "the famine never shed a rung after the hold was out";
 }
 
 }  // namespace
