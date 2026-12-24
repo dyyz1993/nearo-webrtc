@@ -1034,6 +1034,8 @@ void Harness::RecordTimeline(Timestamp now, const SessionStats& stats) {
   sample.policy_fps = stats.quality.fps;
   sample.policy_usable_kbps = stats.quality.usable_bandwidth_kbps;
   sample.policy_bitrate_kbps = stats.quality.bitrate_kbps;
+  sample.policy_budget_kbps = stats.policy_budget_kbps;
+  sample.policy_overhead_kbps = stats.policy_overhead_kbps;
   sample.encoder_target_kbps = stats.encoder_target_kbps;
   sample.aggregate_rate_kbps = stats.aggregate_rate_kbps;
   sample.active_paths = static_cast<int>(stats.active_count);
@@ -1801,6 +1803,9 @@ std::string HarnessReport::ToJson() const {
     AppendJsonField(&item, "policy_fps", sample.policy_fps);
     AppendJsonField(&item, "policy_usable_kbps", sample.policy_usable_kbps);
     AppendJsonField(&item, "policy_bitrate_kbps", sample.policy_bitrate_kbps);
+    AppendJsonField(&item, "policy_budget_kbps", sample.policy_budget_kbps);
+    AppendJsonField(&item, "policy_overhead_kbps",
+                    sample.policy_overhead_kbps);
     AppendJsonField(&item, "encoder_target_kbps", sample.encoder_target_kbps);
     AppendJsonField(&item, "aggregate_rate_kbps", sample.aggregate_rate_kbps);
     AppendJsonField(&item, "active_paths", sample.active_paths);

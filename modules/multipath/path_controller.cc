@@ -408,11 +408,12 @@ void PathController::EvaluateProbeStep(PathRuntime& path, Timestamp now) {
       static_cast<uint64_t>(path.probe_rate_kbps) *
       std::max<int64_t>(0, asked_window_ms) / 8;
   if (emitted_bytes * 5 < asked_bytes * 4) {
-    fprintf(stderr, "SKIP t=%lldms %s step=%zu emitted=%llu asked=%llu rate=%d connect=%d\n",
-            static_cast<long long>(now.ms()), path.id.c_str(), path.probe_step,
-            static_cast<unsigned long long>(emitted_bytes),
-            static_cast<unsigned long long>(asked_bytes),
-            path.probe_rate_kbps, path.connect_probe ? 1 : 0);
+    RTC_LOG(LS_VERBOSE) << "PROBE skip t=" << now.ms() << "ms " << path.id
+                        << " step=" << path.probe_step
+                        << " emitted=" << emitted_bytes
+                        << " asked=" << asked_bytes
+                        << " rate=" << path.probe_rate_kbps
+                        << " connect=" << (path.connect_probe ? 1 : 0);
     ++path.probe_step;
     if (path.probe_step >= path.probe_steps.size()) {
       FinishProbe(path, now);
@@ -1171,7 +1172,14 @@ void PathController::RunRateControl(Timestamp now) {
           config_.path_rate_ceiling_kbps,
           static_cast<int>(path.capacity_kbps * step + 0.5));
       if (grown > path.capacity_kbps) {
-        TraceEstimate(path.id, "ambient", path.capacity_kbps, grown, now, path.queue_delay_ms, path.loss_ratio);
+        // One line per path every 400 ms: the ambient growth writes every
+        // control tick while the path is saturated.
+        if (path.last_ambient_trace.IsMinusInfinity() ||
+            now - path.last_ambient_trace >= TimeDelta::Millis(400)) {
+          path.last_ambient_trace = now;
+          TraceEstimate(path.id, "ambient", path.capacity_kbps, grown, now,
+                        path.queue_delay_ms, path.loss_ratio);
+        }
         path.capacity_kbps = grown;
       }
     }
@@ -1802,6 +1810,7 @@ void PathController::UpdateAggregate(Timestamp now) {
   // thresholds every time a path looks for spare capacity.
   const int overhead_kbps =
       parity_kbps_ + rtx_kbps_ + config_.control_overhead_kbps;
+  priced_overhead_kbps_ = overhead_kbps;
   quality_.Update(drain_kbps_, overhead_kbps, now, ReceiveHealth(now));
 }
 

@@ -323,6 +323,12 @@ class QualityController {
                                   receive_health = std::nullopt);
 
   const QualityTarget& target() const { return target_; }
+  // The filtered media budget this tick's switch decisions read (the ~200
+  // ms EMA of the raw samples). Evidence for the rung decisions: the raw
+  // budget the bitrate follows moves within a tick, the rungs see this.
+  int filtered_budget_kbps() const {
+    return filtered_budget_kbps_;
+  }
   // True when more bandwidth would raise quality, which tells the path
   // controller to keep looking for spare capacity.
   bool bandwidth_limited() const { return bandwidth_limited_; }
@@ -350,6 +356,7 @@ class QualityController {
   // The ~200 ms exponential average of the media budget samples, seeded
   // from the first sample; -1 until then.
   double filtered_media_budget_kbps_ = -1.0;
+  int filtered_budget_kbps_ = 0;
   Timestamp last_update_ = Timestamp::MinusInfinity();
   bool bandwidth_limited_ = true;
   std::vector<QualityChange> changes_;

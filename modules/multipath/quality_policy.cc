@@ -286,6 +286,7 @@ const QualityTarget& QualityController::Update(int usable_kbps,
   }
   last_update_ = now;
   const int budget = static_cast<int>(filtered_media_budget_kbps_);
+  filtered_budget_kbps_ = budget;
   const QualityTarget wanted = ChooseForMediaBudget(budget, config_.start_fps);
 
   if (!config_.fixed_resolution) {

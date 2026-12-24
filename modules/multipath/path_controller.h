@@ -320,6 +320,9 @@ class PathController {
   // protection group counts as lost: the delay spread of the active set.
   int StragglerGraceMs() const;
   double ErasureLoss() const { return erasure_loss_; }
+  // Parity + retransmission + control the media budget of this tick was
+  // priced against (`quality()` decisions derive from usable - this).
+  int PricedOverheadKbps() const { return priced_overhead_kbps_; }
   const QualityController& quality() const { return quality_; }
   // The frame health the quality policy reads on this tick: what the peer
   // reported over its window, when the report is fresh enough to count as
@@ -397,6 +400,10 @@ class PathController {
     int overuse_events = 0;
     std::deque<Timestamp> overuse_times;
     Timestamp next_probe_time = Timestamp::MinusInfinity();
+    // Last time this path's ambient growth wrote a verbose trace line:
+    // the growth fires every control tick while saturated, and a line a
+    // tick would flood the verbose log with one cause.
+    Timestamp last_ambient_trace = Timestamp::MinusInfinity();
 
     // Loss.
     double loss_ratio = 0;
@@ -612,6 +619,7 @@ class PathController {
   // target and the on wire cap of everything the scheduler sends.
   int drain_kbps_ = 0;
   double erasure_loss_ = 0.05;
+  int priced_overhead_kbps_ = 0;
   // Scheduler counters at the previous tick, for overhead rates.
   uint64_t last_media_bytes_ = 0;
   uint64_t last_parity_bytes_ = 0;

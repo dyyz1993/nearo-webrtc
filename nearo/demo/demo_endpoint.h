@@ -69,6 +69,16 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
                      std::string* report_json,
                      std::string* error);
 
+// Log switches of the demo processes: `level_name` is "off" (the default:
+// warnings only, on stderr), "info" or "verbose" ("NEARO_TRACE=1" in the
+// environment reads as "verbose"). `file_path` routes every log line to
+// that file, flushed per line, so a run killed hard still leaves its
+// estimate traces behind; stderr keeps the warnings. False when the file
+// cannot be opened (the reason in `error`); the level still applies then.
+bool ApplyDemoLogOptions(const std::string& level_name,
+                         const std::string& file_path,
+                         std::string* error);
+
 }  // namespace nearo
 }  // namespace webrtc
 
