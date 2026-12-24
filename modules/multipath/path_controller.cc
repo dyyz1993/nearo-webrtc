@@ -1267,23 +1267,34 @@ void PathController::StartGroupProbe(Timestamp now) {
   // media, its cap is what the quality decision is reading, and no member
   // is congested right now.
   std::map<int, int> group_sizes;
+  // The groups' quota sums, accumulated before the queue delay check so
+  // no active member is missed, and whether any member carries no quota
+  // at all (0 = unlimited): one unlimited member leaves the group
+  // unbounded.
+  std::map<int, int64_t> group_quota_sum;
+  std::set<int> unlimited_groups;
   std::set<int> congested_groups;
   for (const auto& owned : paths_) {
     if (owned->phase != PathPhase::kActive || owned->probing) {
       continue;
     }
     const int root = GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned)));
+    // The quota binds a group only when the cap already sits at what
+    // every member is paid for together. One member at its own ceiling
+    // clamps its share (`EffectiveRateKbps`) and nothing else: gating
+    // the probe on a single quota-bound member turned a leased
+    // session's estimate into a ratchet that could only fall - the cap
+    // reset sat just above what the demand limited members carried, and
+    // the probe that would have justified more never ran again.
+    if (owned->quota_kbps > 0) {
+      group_quota_sum[root] += owned->quota_kbps;
+    } else {
+      unlimited_groups.insert(root);
+    }
     if (owned->queue_delay_ms > kGrowthProbeQueueDelayMs) {
       // One member with a full queue is enough: the group's delivery over
       // the step would then include that queue draining, which reads as
       // room that is not there.
-      congested_groups.insert(root);
-      continue;
-    }
-    if (QuotaBound(*owned)) {
-      // One member whose quota binds is enough: the group step would push
-      // the shared link past what the lease pays for, and the group's
-      // own capacity estimate is capped by that quota anyway.
       congested_groups.insert(root);
       continue;
     }
@@ -1295,6 +1306,16 @@ void PathController::StartGroupProbe(Timestamp now) {
     if (group_cap_kbps_.count(candidate_root) == 0 ||
         congested_groups.count(candidate_root) > 0) {
       continue;
+    }
+    if (unlimited_groups.count(candidate_root) == 0) {
+      const auto quota = group_quota_sum.find(candidate_root);
+      const auto cap = group_cap_kbps_.find(candidate_root);
+      if (quota != group_quota_sum.end() && quota->second > 0 &&
+          cap != group_cap_kbps_.end() && cap->second >= quota->second) {
+        // The cap already uses the group's whole quota: a step past it
+        // would push the shared link past what the lease pays for.
+        continue;
+      }
     }
     if (size > members) {
       root = candidate_root;
@@ -1811,7 +1832,8 @@ void PathController::UpdateAggregate(Timestamp now) {
   const int overhead_kbps =
       parity_kbps_ + rtx_kbps_ + config_.control_overhead_kbps;
   priced_overhead_kbps_ = overhead_kbps;
-  quality_.Update(drain_kbps_, overhead_kbps, now, ReceiveHealth(now));
+  quality_.Update(drain_kbps_, overhead_kbps, now, ReceiveHealth(now),
+                  media_ready_);
 }
 
 int PathController::EffectiveRateKbps(const PathRuntime& path) const {
