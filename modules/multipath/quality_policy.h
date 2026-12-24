@@ -324,6 +324,23 @@ struct QualityControllerConfig {
   // and a loss level where the rung above keeps dying ends up parked at
   // the rung that lives.
   int health_recovery_dwell_ms = 8000;
+  // Early release of the hold above: when the recovery bars hold AND the
+  // budget no longer pays for the rung the episode gave up, the hold
+  // releases after this long instead of the full dwell. The hold's job is
+  // to keep the ladder from pricing itself back into the rung that died -
+  // "the budget the sickness happened under". Once the budget itself has
+  // fallen under that rung's need, the bandwidth ladder is its own gate: a
+  // step up cannot happen before the budget recovers past the need, and
+  // when it does, the loss that killed the rung is gone too. A budget that
+  // still pays for the dead rung keeps the hold for the full dwell, so
+  // the protection is untouched exactly when the rung could actually be
+  // retaken. Measured on the sweep's startup collapse (4k dies on a 9
+  // Mbps uplink ~2.8 s in, the hold then sat 13.2 s while the recovery
+  // clock was reset by probe bursts): with the early release the display
+  // parks at the rung the budget can carry within ~2.5 s and climbs when
+  // the wire widens, at the same sub-1.5 s latency the budget ladder has
+  // everywhere else.
+  int health_hold_release_ms = 500;
   // Windows smaller than this many frames carry too little evidence; the
   // health input reads as unknown until the receiver released this many
   // frames in its window.
@@ -511,6 +528,11 @@ class QualityController {
   Timestamp unhealthy_since_ = Timestamp::MinusInfinity();
   Timestamp healthy_since_ = Timestamp::MinusInfinity();
   bool health_hold_ = false;
+  // The hold episode: the highest resolution rung the health evidence gave
+  // up since the hold set (the rung a recovery would climb back into), and
+  // since when the release condition of `health_hold_release_ms` has held.
+  std::optional<VideoResolution> hold_rung_;
+  Timestamp hold_release_since_ = Timestamp::MinusInfinity();
   // The carried frame rate bar (see `realized_fps_ratio` in the config):
   // since when the delivered rate has been under the bar, when the next
   // check may run (settle after any rung move), and how long the

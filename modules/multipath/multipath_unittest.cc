@@ -2575,6 +2575,228 @@ TEST(QualityControllerTest, ReceiveHealthRecoveryNeedsTheLongDwell) {
   EXPECT_EQ(target.resolution, VideoResolution::k1440p);
 }
 
+// Two episodes of a 4k death. The budget that was on the wire when the
+// picture died paid for 4k; once the budget itself has fallen under the 4k
+// need, the bandwidth ladder is the gate that keeps the rung unclimbed, and
+// the hold releases early instead of sitting out the full dwell. This is
+// what keeps a startup collapse (a rich startup estimate that dies on the
+// shared link it summed over) from pinning the ladder for 8 s.
+TEST(QualityControllerTest, HealthHoldYieldsToABudgetThatExplainsIt) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  // Climb to 4k healthy, then let the picture die twice: 4k -> 1440p ->
+  // 1080p, hold on, the lost rung of the episode is 4k.
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 5; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (const VideoResolution expected :
+       {VideoResolution::k1440p, VideoResolution::k1080p}) {
+    for (int i = 0; i < 4; ++i) {
+      controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+      now += TimeDelta::Millis(100);
+    }
+    now += TimeDelta::Millis(100);
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+    ASSERT_EQ(controller.target().resolution, expected);
+  }
+  EXPECT_TRUE(controller.health_hold());
+
+  // Healthy again, but the budget collapsed with the picture: 10000 of
+  // usable is 8000 of media budget, far under the 25000 the 4k rung needs.
+  // The hold releases after its short release dwell, not anywhere near
+  // the 8 s.
+  int ticks_to_release = 0;
+  while (controller.health_hold() && ticks_to_release < 80) {
+    controller.Update(10000, 0, now, HealthAt(1.0, 0, 1.0));
+    ++ticks_to_release;
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_FALSE(controller.health_hold()) << "hold never released";
+  // First tick starts the count, the release dwell is 500 ms: six ticks.
+  EXPECT_LE(ticks_to_release, 7) << "released late";
+  EXPECT_LE(ticks_to_release * 100, 8000);
+
+  // The budget cannot pay for what was lost, so the ladder stays where it
+  // is: 8000 is 1080p room (4500), not 1440p room (12000), and no 4k.
+  for (int i = 0; i < 10; ++i) {
+    controller.Update(10000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+    EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  }
+  // The wire widens again and the ladder climbs on its own dwell: the
+  // hold is really gone, not merely quiet.
+  for (int i = 0; i < 6; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+}
+
+// The mirror case: the budget still pays for the rung the episode lost.
+// Nothing has changed about the wire the rung died on, so the hold sits
+// for the full recovery dwell - the early release must not loosen the
+// protection exactly where it matters.
+TEST(QualityControllerTest, HoldStaysWhileTheBudgetStillPaysTheLostRung) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 5; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (int i = 0; i < 4; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+  }
+  now += TimeDelta::Millis(100);
+  controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+  now += TimeDelta::Millis(100);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  EXPECT_TRUE(controller.health_hold());
+
+  // Healthy again at the same rich budget (32000 of media budget against
+  // the 25000 the lost 4k rung needs): the hold releases only when the
+  // 8 s dwell completes - 80 ticks of health is 7.9 s, one short.
+  for (int i = 0; i < 80; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    EXPECT_TRUE(controller.health_hold()) << "released early at "
+                                          << now.ms();
+    now += TimeDelta::Millis(100);
+  }
+  controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+  EXPECT_FALSE(controller.health_hold());
+}
+
+// The early release needs health AND budget continuously; either one
+// failing for a tick restarts the count.
+TEST(QualityControllerTest, ReleaseNeedsContinuousHealthAndBudget) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 5; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (const VideoResolution expected :
+       {VideoResolution::k1440p, VideoResolution::k1080p}) {
+    for (int i = 0; i < 4; ++i) {
+      controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+      now += TimeDelta::Millis(100);
+    }
+    now += TimeDelta::Millis(100);
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+    ASSERT_EQ(controller.target().resolution, expected);
+  }
+  EXPECT_TRUE(controller.health_hold());
+
+  // Four clean ticks at the collapsed budget, then one sick tick: the
+  // release count restarts, so the next four clean ticks must not release
+  // (they only reach 400 ms of the 500).
+  const auto clean = [&]() {
+    controller.Update(10000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  };
+  for (int i = 0; i < 4; ++i) {
+    clean();
+  }
+  controller.Update(10000, 0, now, HealthAt(1.0, 0, 0.2));  // Sick.
+  now += TimeDelta::Millis(100);
+  for (int i = 0; i < 4; ++i) {
+    clean();
+    EXPECT_TRUE(controller.health_hold()) << "released after an "
+                                             "interrupted run";
+  }
+  // The budget pays for the lost rung again: rich ticks push the filtered
+  // budget over the 4k need (25000) within a few ticks, and while it pays,
+  // the release count stays reset. A single rich tick cannot - the filter
+  // gets there over ~3 ticks - so start this segment from a fresh count.
+  controller.Update(10000, 0, now, HealthAt(1.0, 0, 0.2));  // Sick: resets.
+  now += TimeDelta::Millis(100);
+  for (int i = 0; i < 6 && controller.filtered_budget_kbps() < 25000; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_GE(controller.filtered_budget_kbps(), 25000);
+  controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+  now += TimeDelta::Millis(100);
+  for (int i = 0; i < 4; ++i) {
+    clean();
+    EXPECT_TRUE(controller.health_hold()) << "released while the budget "
+                                             "paid for the lost rung";
+  }
+  // Continuous from here: the first clean tick is back under the need
+  // (the filter answers within one tick) and starts the count; the six
+  // clean ticks of this tail - the four above are part of the same count
+  // - reach the 500 ms release dwell at the sixth.
+  clean();
+  EXPECT_TRUE(controller.health_hold()) << "released early at "
+                                        << now.ms();
+  clean();
+  EXPECT_FALSE(controller.health_hold());
+}
+
+// The release prices the budget against the highest rung of the episode,
+// not the one it landed on: a budget between the 1440p need and the 4k
+// need releases the hold only because the rung it lost was 4k.
+TEST(QualityControllerTest, LostRungIsTheTopOfTheEpisode) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 5; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (const VideoResolution expected :
+       {VideoResolution::k1440p, VideoResolution::k1080p}) {
+    for (int i = 0; i < 4; ++i) {
+      controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+      now += TimeDelta::Millis(100);
+    }
+    now += TimeDelta::Millis(100);
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+    ASSERT_EQ(controller.target().resolution, expected);
+  }
+  EXPECT_TRUE(controller.health_hold());
+
+  // 16000 of media budget: under the 4k need (25000), over the 1440p need
+  // (12000) and over the 1080p need (4500). The hold releases because the
+  // episode's top rung was 4k - against the rung it landed on the budget
+  // would pay and the hold would stay.
+  int ticks_to_release = 0;
+  while (controller.health_hold() && ticks_to_release < 80) {
+    controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+    ++ticks_to_release;
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_FALSE(controller.health_hold()) << "hold never released";
+  EXPECT_LE(ticks_to_release, 7) << "released late";
+
+  // The budget pays for 1440p: the ladder climbs there, on its own dwell,
+  // and stops under the 4k the budget cannot pay for.
+  for (int i = 0; i < 4; ++i) {
+    controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+}
+
 TEST(QualityControllerTest, HealthyStreamNeverDowngrades) {
   QualityController controller;
   Timestamp now = Timestamp::Millis(0);

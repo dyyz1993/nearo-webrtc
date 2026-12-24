@@ -328,6 +328,7 @@ const QualityTarget& QualityController::Update(int usable_kbps,
     fps_protection_since_ = Timestamp::MinusInfinity();
     unhealthy_since_ = Timestamp::MinusInfinity();
     healthy_since_ = Timestamp::MinusInfinity();
+    hold_release_since_ = Timestamp::MinusInfinity();
     realized_low_since_ = Timestamp::MinusInfinity();
     target_.usable_bandwidth_kbps = usable;
     target_.bitrate_kbps =
@@ -411,19 +412,24 @@ const QualityTarget& QualityController::Update(int usable_kbps,
     }
     if (sick.has_value() && *sick) {
       healthy_since_ = Timestamp::MinusInfinity();
+      hold_release_since_ = Timestamp::MinusInfinity();
       if (unhealthy_since_.IsMinusInfinity()) {
         unhealthy_since_ = now;
       }
       if (now - unhealthy_since_ >=
           TimeDelta::Millis(config_.health_downgrade_dwell_ms)) {
-        if (resolution_ > VideoResolution::k720p) {
-          changes_.push_back({now, resolution_, NextLower(resolution_), usable,
-                              budget, QualityChangeReason::kHealth});
+        // The rung the evidence gave up: the highest of the episode, taken
+        // before the step down - the release condition below prices the
+        // budget against the rung that died, not the one it landed on.
+        const VideoResolution rung = resolution_;
+        if (rung > VideoResolution::k720p) {
+          changes_.push_back({now, rung, NextLower(rung), usable, budget,
+                              QualityChangeReason::kHealth});
           // The rung the evidence gave up stays unclimbed (see
           // `rung_backoff_ms`): the swing that follows a dead phase would
           // otherwise price it straight back into the next one.
-          BanRung(resolution_, now);
-          resolution_ = NextLower(resolution_);
+          BanRung(rung, now);
+          resolution_ = NextLower(rung);
         }
         // The dwell restarts at the new rung: a picture that is still
         // dead one rung down gives up the next rung after the same
@@ -431,6 +437,7 @@ const QualityTarget& QualityController::Update(int usable_kbps,
         unhealthy_since_ = now;
         higher_since_ = Timestamp::MinusInfinity();
         health_hold_ = true;
+        hold_rung_ = std::max(hold_rung_.value_or(rung), rung);
       }
     } else if (recovered.has_value() && *recovered) {
       unhealthy_since_ = Timestamp::MinusInfinity();
@@ -442,6 +449,32 @@ const QualityTarget& QualityController::Update(int usable_kbps,
             TimeDelta::Millis(config_.health_recovery_dwell_ms)) {
           health_hold_ = false;
           healthy_since_ = Timestamp::MinusInfinity();
+          hold_rung_.reset();
+        } else if (hold_rung_.has_value() &&
+                   config_.health_hold_release_ms > 0 &&
+                   budget < FpsNeedKbps(*hold_rung_, config_.start_fps)) {
+          // Early release: the recovery bars hold and the budget no longer
+          // pays for the rung the episode lost, so the bandwidth ladder is
+          // its own gate - it cannot climb until the budget recovers past
+          // the need, which is exactly the protection the hold was bought
+          // for. Without it a startup collapse pins the ladder for the
+          // full dwell (measured: 13.2 s on the sweep) even though every
+          // later climb is priced by a budget that no longer includes the
+          // wire that died. Any tick where the budget pays for the lost
+          // rung again restarts the count: that is the case the hold
+          // exists for.
+          if (hold_release_since_.IsMinusInfinity()) {
+            hold_release_since_ = now;
+          }
+          if (now - hold_release_since_ >=
+              TimeDelta::Millis(config_.health_hold_release_ms)) {
+            health_hold_ = false;
+            healthy_since_ = Timestamp::MinusInfinity();
+            hold_release_since_ = Timestamp::MinusInfinity();
+            hold_rung_.reset();
+          }
+        } else {
+          hold_release_since_ = Timestamp::MinusInfinity();
         }
       }
     } else {
@@ -449,6 +482,7 @@ const QualityTarget& QualityController::Update(int usable_kbps,
       // inside the hysteresis band between the bars: neither timer runs.
       unhealthy_since_ = Timestamp::MinusInfinity();
       healthy_since_ = Timestamp::MinusInfinity();
+      hold_release_since_ = Timestamp::MinusInfinity();
     }
 
     if (wanted.resolution > resolution_ && !health_hold_ &&
