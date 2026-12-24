@@ -642,6 +642,13 @@ void PathController::OnFrameHealth(const FrameHealthMessage& message,
                                      ? -1.0
                                      : static_cast<double>(message.decode_per_mille) / 1000.0;
   receive_health_at_ = now;
+  // The delivered frame rate read below: (time, cumulative frames
+  // released) samples, the 1.5 s ring the release window reads.
+  released_history_.emplace_back(now.ms(), message.frames_released);
+  while (!released_history_.empty() &&
+         now.ms() - released_history_.front().first > 1500) {
+    released_history_.pop_front();
+  }
 }
 
 std::optional<ReceiveHealthInput> PathController::ReceiveHealth(
@@ -1905,7 +1912,40 @@ void PathController::UpdateAggregate(Timestamp now) {
       parity_kbps_ + rtx_kbps_ + config_.control_overhead_kbps;
   priced_overhead_kbps_ = overhead_kbps;
   quality_.Update(drain_kbps_, overhead_kbps, now, ReceiveHealth(now),
-                  media_ready_);
+                  media_ready_, DeliveredFps(now));
+}
+
+// The frame rate the wire actually delivered to the receiver's decoder:
+// what the media sender's reassembler released over the last full second,
+// times the share of those frames the decoder rendered. This is carried
+// evidence about the current rung - it never prices the budget and never
+// raises a rung - and it is unknown (-1) while the feed is stale or has
+// not spanned a second yet.
+int PathController::DeliveredFps(Timestamp now) const {
+  if (released_history_.empty() ||
+      now.ms() - released_history_.back().first > 500) {
+    return -1;
+  }
+  // The oldest sample at least a second old: the window it opens is the
+  // longest one the 1.5 s ring can measure.
+  auto oldest = released_history_.front();
+  for (const auto& sample : released_history_) {
+    if (now.ms() - sample.first >= 1000) {
+      oldest = sample;
+    } else {
+      break;
+    }
+  }
+  const int64_t span_ms = now.ms() - oldest.first;
+  if (span_ms < 1000) {
+    return -1;
+  }
+  const double released_fps =
+      static_cast<double>(released_history_.back().second - oldest.second) *
+      1000.0 / static_cast<double>(span_ms);
+  const double ratio =
+      receive_health_.decode_ratio >= 0 ? receive_health_.decode_ratio : 1.0;
+  return static_cast<int>(released_fps * ratio);
 }
 
 int PathController::EffectiveRateKbps(const PathRuntime& path) const {

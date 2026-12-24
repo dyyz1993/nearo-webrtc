@@ -685,6 +685,10 @@ class PathController {
   ReceiveHealthInput receive_health_;
   uint64_t receive_health_sample_ = 0;
   Timestamp receive_health_at_ = Timestamp::MinusInfinity();
+  // (time_ms, cumulative frames_released) of every advancing frame health
+  // sample, a few seconds deep: the delivered frame rate the quality
+  // policy reads as carried evidence (M6-3).
+  std::deque<std::pair<int64_t, uint64_t>> released_history_;
 
   QualityController quality_;
 };

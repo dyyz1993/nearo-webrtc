@@ -1955,6 +1955,270 @@ TEST(QualityControllerTest, ProtectedRungIsNotRetakenBeforeTheReclaimHold) {
   EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
 }
 
+// The carried frame rate bar (M6-3): delivered evidence only ever steps
+// the ladder down, one dwell to the first step and one settle per step
+// after, through 1440p -> 1080p -> 720p and then the fps rungs.
+TEST(QualityControllerTest, RealizedFrameRateOnlyEverStepsDown) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  // 50000 usable is a 40000 budget: it pays 1440p@60 (24000) and cannot
+  // pay the 4k step at the transmitted peak (32000 < 50000), so the
+  // ladder parks at 1440p.
+  controller.Update(50000, 0, Timestamp::Millis(0), std::nullopt, true, 40);
+  controller.Update(50000, 0, Timestamp::Millis(200), std::nullopt, true, 40);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  ASSERT_EQ(controller.target().fps, 60);
+
+  // The wire only ever showed 40 fps. The climb to 1440p at 200 is a
+  // rung move itself - its own encoder restart reads as a low rate, so
+  // the carried bar settles until 2200 and its dwell starts at 2300.
+  // The low rate was already held when the settle ended, so the first
+  // step lands at 2200 (settle end), then one per settle (2000 ms):
+  // 1440p, 1080p, 720p, fps 50, fps 40 - where the delivered 40 meets
+  // the 40 rung's own bar (34) and the ladder stops.
+  struct Step {
+    int64_t at_ms;
+    VideoResolution res;
+    int fps;
+  };
+  const Step step_table[] = {{2200, VideoResolution::k1080p, 60},
+                             {4200, VideoResolution::k720p, 60},
+                             {6200, VideoResolution::k720p, 50},
+                             {8200, VideoResolution::k720p, 40}};
+  const std::vector<Step> pending(std::begin(step_table),
+                                  std::end(step_table));
+  Step current{0, VideoResolution::k1440p, 60};
+  auto expected = pending;
+  int64_t t = 200;
+  while (t <= 8400) {
+    t += 100;
+    controller.Update(50000, 0, Timestamp::Millis(t), std::nullopt, true, 40);
+    if (!expected.empty() && t >= expected.front().at_ms) {
+      current = expected.front();
+      expected.erase(expected.begin());
+    }
+    // At its step time and after, the rung the ladder is at - before it,
+    // the rung it came from. Past the last step nothing moves either,
+    // however rich the budget stays.
+    EXPECT_EQ(controller.target().resolution, current.res) << "t=" << t;
+    EXPECT_EQ(controller.target().fps, current.fps) << "t=" << t;
+  }
+  ASSERT_EQ(controller.changes().size(), 3u);
+  EXPECT_EQ(controller.changes()[0].reason, QualityChangeReason::kBudgetUp);
+  EXPECT_EQ(controller.changes()[1].reason, QualityChangeReason::kCarried);
+  EXPECT_EQ(controller.changes()[2].reason, QualityChangeReason::kCarried);
+  ASSERT_EQ(controller.fps_changes().size(), 2u);
+  EXPECT_EQ(controller.fps_changes()[0].reason, FpsChangeReason::kCarried);
+  EXPECT_EQ(controller.fps_changes()[1].reason, FpsChangeReason::kCarried);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.target().fps, 40);
+}
+
+TEST(QualityControllerTest, RealizedRateNeedsTheDwellAndTheSettle) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  // The warm-up delivers 60: the carried bar never arms, so the low
+  // rate's dwell starts fresh when it begins.
+  controller.Update(50000, 0, Timestamp::Millis(0), std::nullopt, true, 60);
+  controller.Update(50000, 0, Timestamp::Millis(200), std::nullopt, true, 60);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  // The climb's own settle runs to 2200. 900 ms of low delivered rate
+  // after it (2300..3200) is under the dwell: nothing moves.
+  for (int64_t t = 2300; t <= 3200; t += 100) {
+    controller.Update(50000, 0, Timestamp::Millis(t), std::nullopt, true, 40);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p)
+        << "t=" << t;
+    ASSERT_EQ(controller.target().fps, 60) << "t=" << t;
+  }
+  // The dwell is out at 3300: the first step.
+  controller.Update(50000, 0, Timestamp::Millis(3300), std::nullopt, true, 40);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  // The settle holds the bar off for 2000 ms: no second step inside it,
+  // whatever the delivered rate reads.
+  for (int64_t t = 3400; t <= 5200; t += 100) {
+    controller.Update(50000, 0, Timestamp::Millis(t), std::nullopt, true, 40);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+  }
+  controller.Update(50000, 0, Timestamp::Millis(5300), std::nullopt, true, 40);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+}
+
+TEST(QualityControllerTest, RealizedRateNeverBlocksAClimbAfterItsReclaim) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  // The rung backoff off: this pins the reclaim gate of the carried step
+  // alone (the rung ban is `HealthOrCarriedDowngradeBarsTheRung`).
+  config.rung_backoff_ms = 0;
+  QualityController controller(config);
+  controller.Update(50000, 0, Timestamp::Millis(0), std::nullopt, true, 60);
+  controller.Update(50000, 0, Timestamp::Millis(200), std::nullopt, true, 60);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  // Low delivered 2300..3300 (dwell): the carried step at 3300,
+  // 1440p -> 1080p, reclaim to 13300.
+  for (int64_t t = 2300; t <= 3200; t += 100) {
+    controller.Update(50000, 0, Timestamp::Millis(t), std::nullopt, true, 40);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p)
+        << "t=" << t;
+  }
+  controller.Update(50000, 0, Timestamp::Millis(3300), std::nullopt, true, 40);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  // The wire recovers; the rung still does not come back inside the
+  // reclaim, however rich the budget.
+  for (int64_t t = 3400; t <= 13400; t += 100) {
+    controller.Update(50000, 0, Timestamp::Millis(t), std::nullopt, true, 60);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+  }
+  // The reclaim is over at 13300: one dwell later the climb runs.
+  controller.Update(50000, 0, Timestamp::Millis(13600), std::nullopt, true, 60);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+}
+
+// A rung a health downgrade gave up stays unclimbed 30 s; the next
+// downgrade of the same rung doubles it to 60 s. The ban rides the same
+// display-first switch as the protection, so a 30 fps session - the
+// calibration world - is never barred.
+TEST(QualityControllerTest, HealthOrCarriedDowngradeBarsTheRung) {
+  const ReceiveHealthInput sick = [] {
+    ReceiveHealthInput h;
+    h.decode_ratio = 0.2;
+    h.window_frames = 100;
+    h.health_share = 1.0;
+    return h;
+  }();
+  const ReceiveHealthInput healthy = [] {
+    ReceiveHealthInput h;
+    h.decode_ratio = 1.0;
+    h.window_frames = 100;
+    h.health_share = 1.0;
+    return h;
+  }();
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  controller.Update(40000, 0, Timestamp::Millis(0));
+  controller.Update(40000, 0, Timestamp::Millis(200));
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  // Health downgrade at 1500 (500 ms dwell): 1440p -> 1080p, strike 1.
+  for (int64_t t = 1000; t <= 1500; t += 100) {
+    controller.Update(40000, 0, Timestamp::Millis(t), sick);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  // Healthy: the hold clears after the 8 s recovery dwell, and the
+  // budget pays - but the rung is out until 31500 (strike 1: 30 s from
+  // the downgrade at 1500).
+  for (int64_t t = 1600; t <= 10000; t += 100) {
+    controller.Update(40000, 0, Timestamp::Millis(t), healthy);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+  }
+  for (int64_t t = 10100; t <= 31400; t += 1000) {
+    controller.Update(40000, 0, Timestamp::Millis(t), healthy);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+  }
+  controller.Update(40000, 0, Timestamp::Millis(31500), healthy);
+  controller.Update(40000, 0, Timestamp::Millis(31700), healthy);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  // The second downgrade of the same rung doubles the ban: strike 2 is
+  // 60 s from 31700 - out until 91700, however healthy the recovery.
+  for (int64_t t = 31800; t <= 32300; t += 100) {
+    controller.Update(40000, 0, Timestamp::Millis(t), sick);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  for (int64_t t = 32400; t <= 42000; t += 1000) {
+    controller.Update(40000, 0, Timestamp::Millis(t), healthy);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+  }
+  EXPECT_GT(controller.rung_backoff_remaining_ms(VideoResolution::k1440p,
+                                                 Timestamp::Millis(42000)),
+            0);
+  EXPECT_EQ(controller.rung_backoff_remaining_ms(VideoResolution::k1080p,
+                                                 Timestamp::Millis(42000)),
+            0);
+}
+
+TEST(QualityControllerTest, CarriedChangeCarriesItsEvidence) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  controller.Update(50000, 0, Timestamp::Millis(0), std::nullopt, true);
+  controller.Update(50000, 0, Timestamp::Millis(200), std::nullopt, true);
+  for (int64_t t = 300; t <= 9100; t += 100) {
+    controller.Update(50000, 0, Timestamp::Millis(t), std::nullopt, true, 40);
+  }
+  bool saw_carried_res = false;
+  for (const QualityChange& change : controller.changes()) {
+    if (change.reason == QualityChangeReason::kCarried) {
+      saw_carried_res = true;
+      EXPECT_GT(change.delivered_fps, 0);
+      EXPECT_GT(change.budget_kbps, 0);
+    } else {
+      EXPECT_EQ(change.delivered_fps, -1);
+    }
+  }
+  ASSERT_TRUE(saw_carried_res);
+  bool saw_carried_fps = false;
+  for (const FpsChange& change : controller.fps_changes()) {
+    if (change.reason == FpsChangeReason::kCarried) {
+      saw_carried_fps = true;
+      EXPECT_GT(change.delivered_fps, 0);
+      EXPECT_GT(change.budget_kbps, 0);
+      EXPECT_GT(change.need_kbps, 0);
+    } else {
+      EXPECT_EQ(change.delivered_fps, -1);
+    }
+  }
+  ASSERT_TRUE(saw_carried_fps);
+}
+
+TEST(QualityControllerTest, UnknownBudgetHoldsRungsAndTheFilter) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  controller.Update(40000, 0, Timestamp::Millis(0));
+  controller.Update(40000, 0, Timestamp::Millis(200));
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  // A famine starts: 4000 budget is under the 1440p margin - the
+  // resolution goes at once, the protection confirm starts.
+  controller.Update(5000, 0, Timestamp::Millis(1000));
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  for (int64_t t = 1100; t <= 2000; t += 100) {
+    controller.Update(5000, 0, Timestamp::Millis(t));
+  }
+
+  // The path set blacks out: no budget evidence at all. The rung holds,
+  // the filter keeps its value, the bitrate follows the raw budget to
+  // the floor.
+  controller.Update(0, 0, Timestamp::Millis(2100), std::nullopt, true, -1,
+                    false);
+  EXPECT_TRUE(controller.blackout_hold());
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_EQ(controller.target().fps, 60);
+  EXPECT_NEAR(controller.filtered_budget_kbps(), 4000, 100);
+  EXPECT_EQ(controller.target().bitrate_kbps, 0);
+
+  // The paths are back: the famine timers start from zero, so the
+  // protection's confirm is not out at its pre-blackout deadline (3000)
+  // but a full dwell + confirm after the famine resumed (2200 + 250 +
+  // 1750 = 4200).
+  for (int64_t t = 2200; t <= 4100; t += 100) {
+    controller.Update(5000, 0, Timestamp::Millis(t));
+    ASSERT_FALSE(controller.blackout_hold()) << "t=" << t;
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+    ASSERT_EQ(controller.target().fps, 60) << "t=" << t;
+  }
+  controller.Update(5000, 0, Timestamp::Millis(4250));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.changes().back().reason,
+            QualityChangeReason::kFpsProtection);
+}
+
 // A session starting at or below the floor runs the old order: famine
 // sheds framerate rungs directly, the protection never fires.
 TEST(QualityControllerTest, FpsHoldFloorIsTheStartFramerateAtOrBelowFifty) {
