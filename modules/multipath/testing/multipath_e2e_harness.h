@@ -366,6 +366,10 @@ struct HarnessReport {
   uint64_t nack_received_controlled = 0;
   uint64_t pli_received_controlled = 0;
   uint64_t pli_requested_controller = 0;
+  // The receiver's dead gap watchdog: released gaps it gave up on, and the
+  // rate limited key frame rescues they produced.
+  uint64_t dead_gaps_receiver = 0;
+  uint64_t keyframe_requests_receiver = 0;
 
   int64_t input_sent = 0;
   int64_t input_received = 0;

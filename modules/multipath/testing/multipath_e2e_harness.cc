@@ -753,6 +753,17 @@ void Harness::BuildOnQueue() {
   controller_config.rtp_extensions = &rtp_extensions_;
   controller_config.receive_media_ssrc = kMediaSsrc;
   controller_config.receive_media_payload_type = kMediaPayloadType;
+  // Dead gap rescue: the receiving session asks its receive stream for a
+  // key frame when the watchdog fires. The session queue is the sequence
+  // the receive stream's packets arrive on, which is where
+  // `GenerateKeyFrame` wants to run; the PLI it produces goes out through
+  // `recv_rtcp_transport_`, which defers the send one task hop (see its
+  // class comment).
+  controller_config.request_key_frame = [this]() {
+    if (recv_stream_ != nullptr) {
+      recv_stream_->GenerateKeyFrame();
+    }
+  };
   controller_ = std::make_unique<MultipathSession>(controller_config);
 
   for (const Candidate& candidate : candidates) {
@@ -1374,6 +1385,8 @@ HarnessReport Harness::Finalize() {
   report_.nack_received_controlled = controlled.nack_received;
   report_.pli_received_controlled = controlled.pli_received;
   report_.pli_requested_controller = controller.picture_loss_requests;
+  report_.dead_gaps_receiver = controller.reassembler.dead_gaps;
+  report_.keyframe_requests_receiver = controller.keyframe_requests_sent;
 
   // Phases: stretches of constant displayed resolution, with the steadiness
   // and latency of each.
@@ -2087,6 +2100,9 @@ std::string HarnessReport::ToJson() const {
   AppendJsonField(&json, "nack_received_controlled", nack_received_controlled);
   AppendJsonField(&json, "pli_received_controlled", pli_received_controlled);
   AppendJsonField(&json, "pli_requested_controller", pli_requested_controller);
+  AppendJsonField(&json, "dead_gaps_receiver", dead_gaps_receiver);
+  AppendJsonField(&json, "keyframe_requests_receiver",
+                  keyframe_requests_receiver);
   AppendJsonKey(&json, "estimate_counters");
   {
     std::string item = "{";

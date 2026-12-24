@@ -19,6 +19,7 @@
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/copy_on_write_buffer.h"
+#include "rtc_base/logging.h"
 #include "rtc_base/network/sent_packet.h"
 
 namespace webrtc {
@@ -88,6 +89,11 @@ MultipathSession::MultipathSession(MultipathSessionConfig config)
           }),
       network_controller_factory_() {
   network_controller_factory_.set_rate_source(this);
+  // The dead gap watchdog: rate limited key frame rescue. The reassembler
+  // fires on its pump, in the middle of datagram handling; what we do
+  // about it has to survive that context.
+  reassembler_.set_dead_gap_callback(
+      [this](uint32_t sequence, Timestamp now) { OnDeadGap(sequence, now); });
   RTC_DCHECK(config_.queue);
   RTC_DCHECK(config_.clock);
   RTC_DCHECK(link_);
@@ -805,6 +811,7 @@ void MultipathSession::OnDatagram(const std::string& path_id,
                                     payload[payload_offset + 1]);
           const bool needed = reassembler_.RtxStillNeeded(original_seq);
           if (needed) {
+            reassembler_.OnRtxFilled(original_seq);
             reassembler_.OnOtherRtp(payload, now);
           }
         } else {
@@ -896,6 +903,30 @@ void MultipathSession::DeliverRtp(std::span<const uint8_t> rtp,
 
 // Control pass --------------------------------------------------------------
 
+TimeDelta MultipathSession::DeadGapWait(Timestamp now) const {
+  // A gap the RTX path can still fill is not a dead one: wait two of the
+  // fastest round trips the active set has - the retransmission round and
+  // its retry - plus a margin for the pacer and the jitter of the slower
+  // paths.
+  const int min_rtt_ms = controller_.MinActiveRttMs();
+  return TimeDelta::Millis(
+      2 * std::max(min_rtt_ms, config_.controller.default_rtt_ms) + 200);
+}
+
+void MultipathSession::OnDeadGap(uint32_t /*sequence*/, Timestamp now) {
+  if (now < next_keyframe_request_at_) {
+    return;  // One rescue per watchdog window; the others add nothing.
+  }
+  next_keyframe_request_at_ = now + DeadGapWait(now);
+  ++keyframe_requests_sent_;
+  RTC_LOG(LS_WARNING) << "SESSION dead gap t=" << now.ms()
+                      << "ms: RTX did not fill a released gap, asking for a"
+                      << " key frame";
+  if (config_.request_key_frame) {
+    config_.request_key_frame();
+  }
+}
+
 void MultipathSession::ApplyControllerOutput() {
   const Timestamp now = config_.clock->CurrentTime();
   scheduler_.SetPaths(controller_.SchedulerPaths(now));
@@ -905,6 +936,9 @@ void MultipathSession::ApplyControllerOutput() {
   // its chance to deliver it; the reordering repair below that spread
   // would hand the RTP stack holes that parity then has to fill.
   reassembler_.set_straggler_grace_ms(controller_.StragglerGraceMs());
+  // The dead gap watchdog follows the fastest round trip of the set: a gap
+  // RTX still had the chance to fill is not a dead one.
+  reassembler_.set_dead_gap_timeout_ms(DeadGapWait(now).ms());
 }
 
 void MultipathSession::ControlTick() {
@@ -1067,6 +1101,7 @@ void MultipathSession::UpdateSnapshot() {
   snapshot.rtcp_duplicates = rtcp_duplicates_;
   snapshot.nack_received = nack_received_;
   snapshot.pli_received = pli_received_;
+  snapshot.keyframe_requests_sent = keyframe_requests_sent_;
   stats_ = std::move(snapshot);
 }
 
