@@ -133,7 +133,8 @@ def judge_run(run_dir, steady_from_s=10.0, fps_floor=50, want_paths=None,
         failures.append("resolution ping-pong inside the first 10 s")
 
     # Display / encoded ratio over the steady window: how much of what the
-    # encoder produced was actually shown.
+    # encoder produced was actually shown. The encoded side reads the
+    # sender's timeline, the displayed side the receiver's.
     enc_first = enc_last = None
     for s in (sender.get("timeline") or []):
         if s.get("t_ms", 0) < steady_from_ms:
@@ -141,13 +142,14 @@ def judge_run(run_dir, steady_from_s=10.0, fps_floor=50, want_paths=None,
         if enc_first is None:
             enc_first = s
         enc_last = s
-    disp_first = timeline[0] if timeline else None
-    disp_last = timeline[-1] if timeline else None
-    if enc_first and enc_last and disp_first and disp_last:
+    recv_tl = [s for s in (receiver.get("frames_timeline") or [])
+               if s.get("t_ms", 0) >= steady_from_ms]
+    if (enc_first and enc_last and len(recv_tl) >= 2
+            and enc_last.get("t_ms", 0) - enc_first.get("t_ms", 0) > 0):
         encoded = (enc_last.get("frames_encoded", 0)
                    - enc_first.get("frames_encoded", 0))
-        shown = (disp_last.get("frames_displayed", 0)
-                 - disp_first.get("frames_displayed", 0))
+        shown = (recv_tl[-1].get("frames_displayed", 0)
+                 - recv_tl[0].get("frames_displayed", 0))
         if encoded > 0:
             m["display_ratio_pct"] = 100.0 * shown / encoded
             if m["display_ratio_pct"] < 95.0:
@@ -194,13 +196,12 @@ def judge_run(run_dir, steady_from_s=10.0, fps_floor=50, want_paths=None,
             failures.append(
                 f"wire loss {mean_loss * 100:.1f}% outside 15-25%")
     if want_paths:
-        active = sum(1 for s in timeline[-1:]
-                     if s.get("active_paths", 0) == want_paths)
-        m["active_paths"] = timeline[-1].get("active_paths", 0) if timeline \
-            else 0
-        if not active:
+        counts = sorted(s.get("active_paths", 0) for s in timeline)
+        median_active = counts[len(counts) // 2] if counts else 0
+        m["active_paths"] = median_active
+        if median_active != want_paths:
             failures.append(
-                f"active paths {m.get('active_paths')} != want "
+                f"median active paths {median_active} != want "
                 f"{want_paths}")
 
     # Control plane: the counters lead, the log cross-checks.
