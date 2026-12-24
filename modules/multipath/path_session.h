@@ -120,6 +120,11 @@ struct SessionStats {
   // against. Evidence for every rung the ladder moved.
   int policy_budget_kbps = 0;
   int policy_overhead_kbps = 0;
+  // What the path estimator did to itself and to the set (backoffs by
+  // strength, cap writes by cause, group probe verdicts, dissolves,
+  // demotions and readmissions), for the attribution of every usable
+  // dip and every rung the ladder moved.
+  EstimateCounters estimate_counters;
   std::vector<QualityChange> quality_changes;
   // Every rung the fps ladder gave up or climbed, with the budget that
   // decided it, cumulative since connect.

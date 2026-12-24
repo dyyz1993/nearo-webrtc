@@ -11,6 +11,7 @@
 #ifndef MODULES_MULTIPATH_QUALITY_POLICY_H_
 #define MODULES_MULTIPATH_QUALITY_POLICY_H_
 
+#include <map>
 #include <optional>
 #include <vector>
 
@@ -345,25 +346,34 @@ struct QualityControllerConfig {
 };
 
 // Why a resolution rung moved: the budget paid for the next rung, or
-// stopped paying for this one, the receiver's frame health forced it, or
-// it was given up to keep the framerate above the floor (the fps
-// protection).
+// stopped paying for this one, the receiver's frame health forced it, it
+// was given up to keep the framerate above the floor (the fps
+// protection), or the wire carried less than the rung showed (kCarried -
+// the delivered frame rate is evidence only ever against a rung).
 enum class QualityChangeReason {
   kBudgetUp,
   kBudgetDown,
   kHealth,
   kFpsProtection,
+  kCarried,
 };
 
 // Why an fps rung moved: the famine outlasted dwell + confirm, it
-// collapsed under the resolution's own margin (immediate), or the
-// consecutive surplus windows filled.
+// collapsed under the resolution's own margin (immediate), the
+// consecutive surplus windows filled, or the delivered frame rate fell
+// under what the rung claimed (kCarried).
 enum class FpsChangeReason {
   kFamine,
   kCollapse,
   kSurplus,
   kFpsProtection,
+  kCarried,
 };
+
+// Names for the change reasons, as the reports and the demo JSON export
+// them (see `FpsChange::reason` / `QualityChange::reason`).
+const char* FpsChangeReasonName(FpsChangeReason reason);
+const char* QualityChangeReasonName(QualityChangeReason reason);
 
 struct QualityChange {
   Timestamp at;
@@ -374,6 +384,9 @@ struct QualityChange {
   // why. A downgrade leaves nothing on the wire to explain it.
   int budget_kbps = 0;
   QualityChangeReason reason = QualityChangeReason::kBudgetDown;
+  // For a kCarried move: the delivered frame rate the decision read.
+  // -1 for every other reason.
+  int delivered_fps = -1;
 };
 
 // One rung the fps ladder gave up or climbed, with the budget it decided
@@ -391,6 +404,9 @@ struct FpsChange {
   int need_kbps = 0;
   int overhead_kbps = 0;
   FpsChangeReason reason = FpsChangeReason::kFamine;
+  // For a kCarried move: the delivered frame rate the decision read.
+  // -1 for every other reason.
+  int delivered_fps = -1;
 };
 
 // Stateful "automatic mode": follows the usable bandwidth of the path set

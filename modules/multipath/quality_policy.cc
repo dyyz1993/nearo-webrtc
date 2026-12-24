@@ -255,6 +255,38 @@ const char* ResolutionName(VideoResolution resolution) {
   return "unknown";
 }
 
+const char* FpsChangeReasonName(FpsChangeReason reason) {
+  switch (reason) {
+    case FpsChangeReason::kFamine:
+      return "famine";
+    case FpsChangeReason::kCollapse:
+      return "collapse";
+    case FpsChangeReason::kSurplus:
+      return "surplus";
+    case FpsChangeReason::kFpsProtection:
+      return "fps-protection";
+    case FpsChangeReason::kCarried:
+      return "carried";
+  }
+  return "unknown";
+}
+
+const char* QualityChangeReasonName(QualityChangeReason reason) {
+  switch (reason) {
+    case QualityChangeReason::kBudgetUp:
+      return "budget-up";
+    case QualityChangeReason::kBudgetDown:
+      return "budget-down";
+    case QualityChangeReason::kHealth:
+      return "health";
+    case QualityChangeReason::kFpsProtection:
+      return "fps-protection";
+    case QualityChangeReason::kCarried:
+      return "carried";
+  }
+  return "unknown";
+}
+
 QualityController::QualityController(QualityControllerConfig config)
     : config_(config), fps_(std::max(kHardFloorFps, config.start_fps)) {
   if (config_.fixed_resolution) {

@@ -735,6 +735,7 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
   uint64_t last_frames_encoded = 0;
   uint64_t last_emit_calls = 0;
   uint64_t last_emits = 0;
+  VideoSendStream::Stats last_send_stats;
   const int64_t start_ms = RunNowMs();
   const int64_t end_ms = start_ms + config.duration_ms;
   std::vector<std::string> per_second;
@@ -743,17 +744,20 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
   // Evidence timelines. The sender samples the policy and the scheduler
   // every 100 ms (paths every 500 ms), the receiver its display every
   // 1 s: the judge script reads them instead of the per second stdout
-  // lines, whose windows close only when a frame arrives.
+  // lines, whose windows close only when a frame arrives. Every sample
+  // carries the wall clock it was taken at, so the judge can close the
+  // window where both endpoints were still alive - the receiver leaves
+  // about a second before the sender does, and the sender's last second
+  // of samples (its feedback gone, every path evicted, usable at 0) is
+  // teardown noise no verdict should read.
   Json::Value sender_timeline(Json::arrayValue);
   Json::Value path_timeline(Json::arrayValue);
-  Json::Value resolution_changes(Json::arrayValue);
   Json::Value receiver_timeline(Json::arrayValue);
   int64_t timeline_base_ms = -1;
   int64_t last_path_sample_ms = -1;
   int64_t last_receiver_sample_ms = -1;
   multipath::SchedulerStats last_scheduler;
   int64_t last_scheduler_ms = -1;
-  multipath::VideoResolution applied_resolution = multipath::VideoResolution::k720p;
   while (RunNowMs() < end_ms) {
     ::usleep(100 * 1000);
     SendTaskOnQueue(queue.get(), [&] {
@@ -766,8 +770,8 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
       if (sender) {
         const multipath::SessionStats stats = session->GetStats();
         if (send_stream != nullptr) {
-          const VideoSendStream::Stats send = send_stream->GetStats();
-          last_frames_encoded = send.frames_encoded;
+          last_send_stats = send_stream->GetStats();
+          last_frames_encoded = last_send_stats.frames_encoded;
         }
         // Apply the quality policy's decision to the capture and the
         // encoder. An fps move only re-rates the capture loop (the
@@ -781,16 +785,6 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
         if (width != applied_width || height != applied_height ||
             fps != applied_fps) {
           const bool fps_changed = fps != applied_fps;
-          if (stats.quality.resolution != applied_resolution) {
-            Json::Value item(Json::objectValue);
-            item["t_ms"] = Json::Int64(timeline_base_ms < 0
-                                           ? 0
-                                           : now.ms() - timeline_base_ms);
-            item["from"] = ResolutionName(applied_resolution);
-            item["to"] = ResolutionName(stats.quality.resolution);
-            resolution_changes.append(item);
-            applied_resolution = stats.quality.resolution;
-          }
           applied_width = width;
           applied_height = height;
           applied_fps = fps;
@@ -808,6 +802,7 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
         {
           Json::Value item(Json::objectValue);
           item["t_ms"] = Json::Int64(now.ms() - timeline_base_ms);
+          item["wall_ms"] = Json::Int64(RunNowMs());
           item["resolution"] = ResolutionName(stats.quality.resolution);
           item["policy_fps"] = stats.quality.fps;
           item["policy_usable_kbps"] = stats.quality.usable_bandwidth_kbps;
@@ -819,6 +814,19 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
           item["active_paths"] = Json::UInt64(stats.active_count);
           item["frames_encoded"] = Json::UInt64(last_frames_encoded);
           item["picture_loss_requests"] = Json::UInt64(stats.pli_received);
+          // Where the display rate is lost before the wire: the capture
+          // and encode rates, the frames the encoder queue shed, the
+          // scheduler's queue depth and its stale frame drops.
+          item["input_fps"] = last_send_stats.input_frame_rate;
+          item["encode_fps"] = last_send_stats.encode_frame_rate;
+          item["dropped_encoder_queue"] =
+              Json::UInt64(last_send_stats.frames_dropped_by_encoder_queue);
+          item["queue_time_ms"] =
+              Json::Int64(stats.scheduler.queue_time_ms);
+          item["stale_frames_dropped"] =
+              Json::UInt64(stats.scheduler.stale_frames_dropped);
+          item["parity_short_groups"] =
+              Json::UInt64(stats.scheduler.parity_short_groups);
           // Scheduler rate counters over the window since the previous
           // sample, in kbps.
           const int64_t dt_ms =
@@ -878,10 +886,18 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
           last_receiver_sample_ms = now.ms();
           Json::Value item(Json::objectValue);
           item["t_ms"] = Json::Int64(now.ms() - timeline_base_ms);
+          item["wall_ms"] = Json::Int64(RunNowMs());
           item["frames_displayed"] =
               Json::UInt64(display != nullptr ? display->frames() : 0);
           item["frames_decoded"] = Json::UInt64(recv.frames_decoded);
           item["frames_dropped"] = Json::UInt64(recv.frames_dropped);
+          // Where the display rate is lost at this end: the frame buffer's
+          // network and decode rates, the decode cost and the jitter
+          // buffer depth.
+          item["decode_fps"] = recv.decode_frame_rate;
+          item["network_fps"] = recv.network_frame_rate;
+          item["decode_ms"] = recv.decode_ms;
+          item["jitter_buffer_ms"] = recv.jitter_buffer_ms;
           receiver_timeline.append(item);
         }
       }
@@ -980,6 +996,12 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
     report["policy_fps"] = stats.quality.fps;
     report["usable_kbps"] = stats.quality.usable_bandwidth_kbps;
     report["frames_encoded"] = Json::UInt64(last_frames_encoded);
+    // Encoder queue drops over the run, from the send stream's stats: a
+    // share past ~3% says the run measured the machine, not the product
+    // (the judge reads it as INVALID, not as FAIL).
+    report["input_frames"] = Json::UInt64(last_send_stats.frames);
+    report["frames_dropped_by_encoder_queue"] =
+        Json::UInt64(last_send_stats.frames_dropped_by_encoder_queue);
     report["media_ready"] = stats.media_ready;
     report["emit_calls"] = Json::UInt64(last_emit_calls);
     report["emits"] = Json::UInt64(last_emits);
@@ -996,12 +1018,64 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
       item["to"] = change.to;
       item["usable_kbps"] = change.usable_kbps;
       item["budget_kbps"] = change.budget_kbps;
+      item["need_kbps"] = change.need_kbps;
+      item["overhead_kbps"] = change.overhead_kbps;
+      item["reason"] = multipath::FpsChangeReasonName(change.reason);
+      item["delivered_fps"] = change.delivered_fps;
       rungs.append(item);
     }
     report["fps_changes"] = rungs;
+    // Every resolution rung the ladder gave up or took, straight from the
+    // policy's own record: the budget, the usable rate it read, the
+    // delivered frame rate it read (kCarried moves) and the reason. A
+    // downgrade leaves nothing on the wire to explain itself, so the
+    // reason rides with the record.
+    Json::Value quality_rungs(Json::arrayValue);
+    for (const multipath::QualityChange& change : stats.quality_changes) {
+      Json::Value item(Json::objectValue);
+      item["at_ms"] = Json::Int64(change.at.ms());
+      item["t_ms"] = Json::Int64(timeline_base_ms < 0
+                                     ? 0
+                                     : change.at.ms() - timeline_base_ms);
+      item["from"] = ResolutionName(change.from);
+      item["to"] = ResolutionName(change.to);
+      item["usable_kbps"] = change.usable_kbps;
+      item["budget_kbps"] = change.budget_kbps;
+      item["reason"] = multipath::QualityChangeReasonName(change.reason);
+      item["delivered_fps"] = change.delivered_fps;
+      quality_rungs.append(item);
+    }
+    report["resolution_changes"] = quality_rungs;
+    // What the estimator did to itself (see `EstimateCounters`): the
+    // attribution side of every usable dip.
+    Json::Value counters(Json::objectValue);
+    counters["probe_burst_exemptions"] = Json::UInt64(
+        stats.estimate_counters.probe_burst_exemptions);
+    counters["backoffs_hard"] =
+        Json::UInt64(stats.estimate_counters.backoffs_hard);
+    counters["backoffs_soft"] =
+        Json::UInt64(stats.estimate_counters.backoffs_soft);
+    counters["cap_writes_saturated"] = Json::UInt64(
+        stats.estimate_counters.cap_writes_saturated);
+    counters["cap_writes_delivery"] = Json::UInt64(
+        stats.estimate_counters.cap_writes_delivery);
+    counters["cap_keeps_quiet_merge"] = Json::UInt64(
+        stats.estimate_counters.cap_keeps_quiet_merge);
+    counters["group_probes_carried"] = Json::UInt64(
+        stats.estimate_counters.group_probes_carried);
+    counters["group_probes_failed"] = Json::UInt64(
+        stats.estimate_counters.group_probes_failed);
+    counters["group_probes_unissued"] = Json::UInt64(
+        stats.estimate_counters.group_probes_unissued);
+    counters["dissolves"] = Json::UInt64(stats.estimate_counters.dissolves);
+    counters["demotions"] = Json::UInt64(stats.estimate_counters.demotions);
+    counters["readmissions"] =
+        Json::UInt64(stats.estimate_counters.readmissions);
+    counters["blackout_holds"] =
+        Json::UInt64(stats.estimate_counters.blackout_holds);
+    report["estimate_counters"] = counters;
     report["timeline"] = sender_timeline;
     report["path_timeline"] = path_timeline;
-    report["resolution_changes"] = resolution_changes;
   } else {
     frames_displayed = display->frames();
     report["frames_displayed"] = Json::UInt64(frames_displayed);

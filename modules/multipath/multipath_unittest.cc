@@ -3260,6 +3260,72 @@ class ControllerHarness {
   std::map<std::string, ProbeFeed> feeds_;
 };
 
+// The scheduler counters price the media budget's overhead (parity +
+// retransmissions + the control allowance). Two properties matter: a
+// same millisecond second sample has a zero span and must not divide by
+// it (the old per tick code produced inf, and after the int truncation
+// a wrapped ~1e9 kbps that threw the encoder target to 300 kbps for a
+// second), and a parity burst must reach the rate as a window average,
+// not as a per tick spike.
+TEST(PathControllerEstimateTest, CounterRatesIgnoreSameMillisecondTicks) {
+  ControllerHarness h(PathControllerConfig{});
+  // Steady 10 Mbps of parity, one 25 ms counter sample at a time: the
+  // priced overhead settles at the parity rate plus the fixed 200 kbps
+  // control allowance.
+  uint64_t parity_total = 0;
+  for (int i = 0; i < 24; ++i) {
+    h.Advance(h.now_ms() + 25);
+    parity_total += 31250;
+    h.controller().OnSchedulerCounters(
+        0, parity_total, 0, 0, Timestamp::Millis(h.now_ms()));
+  }
+  h.Advance(h.now_ms() + 25);
+  EXPECT_NEAR(h.controller().PricedOverheadKbps(), 10200, 300);
+  // The same millisecond again, carrying a 300 KB parity burst. Zero
+  // span: no new rate, and the window average (which now contains the
+  // burst) stays bounded.
+  parity_total += 300 * 1024;
+  h.controller().OnSchedulerCounters(
+      0, parity_total, 0, 0, Timestamp::Millis(h.now_ms()));
+  h.Advance(h.now_ms() + 25);
+  const int priced = h.controller().PricedOverheadKbps();
+  EXPECT_GE(priced, 8000);
+  EXPECT_LE(priced, 20000);
+}
+
+TEST(PathControllerEstimateTest, CounterRateIsTheWindowAverage) {
+  ControllerHarness h(PathControllerConfig{});
+  uint64_t parity_total = 0;
+  auto feed = [&h, &parity_total](uint64_t extra) {
+    parity_total += extra;
+    h.controller().OnSchedulerCounters(
+        0, parity_total, 0, 0, Timestamp::Millis(h.now_ms()));
+  };
+  for (int i = 0; i < 24; ++i) {
+    h.Advance(h.now_ms() + 25);
+    feed(31250);
+  }
+  h.Advance(h.now_ms() + 25);
+  EXPECT_NEAR(h.controller().PricedOverheadKbps(), 10200, 300);
+  // One 260 KB parity burst inside a single tick. The old per tick span
+  // read it as ~84 Mbps; over the window it is ~3.5 Mbps of error for as
+  // long as the burst stays inside the window.
+  h.Advance(h.now_ms() + 25);
+  feed(260 * 1024);
+  h.Advance(h.now_ms() + 25);
+  const int bursty = h.controller().PricedOverheadKbps();
+  EXPECT_GT(bursty, 10200);
+  EXPECT_LT(bursty, 10200 + 8000);
+  // A window later the burst has left it: the reading is the steady rate
+  // again, within the quantization of the 25 ms samples.
+  for (int i = 0; i < 24; ++i) {
+    h.Advance(h.now_ms() + 25);
+    feed(31250);
+  }
+  h.Advance(h.now_ms() + 25);
+  EXPECT_NEAR(h.controller().PricedOverheadKbps(), 10200, 1500);
+}
+
 TEST(PathControllerQuotaTest, QuotaCapsRateAndDrain) {
   ControllerHarness h(PathControllerConfig{});
   h.BringUp("a");

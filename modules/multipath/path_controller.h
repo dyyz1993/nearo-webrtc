@@ -215,6 +215,41 @@ struct PathSnapshot {
   }
 };
 
+// Estimate-side counters: what the estimator did to itself and to the
+// path set, in the terms the acceptance attribution reads (W1 per path
+// backoff, W2 merge cut, W3 group probe, evictions and their recovery).
+// Exported with `SessionStats` as `estimate_counters`.
+struct EstimateCounters {
+  // Congestion flags inside a group probe's burst window that the
+  // exemption silenced (`probe-burst` in the evidence log).
+  uint64_t probe_burst_exemptions = 0;
+  // Per path backoffs, by the strength of their evidence: a path that
+  // used its credit or lost above its floor cuts to what it delivered
+  // (hard); every other backoff only multiplies the estimate (soft).
+  uint64_t backoffs_hard = 0;
+  uint64_t backoffs_soft = 0;
+  // Shared bottleneck cap writes: a saturated sighting (the old rule),
+  // a delivery loss sighting, and quiet merges that kept what the
+  // members were shaped to.
+  uint64_t cap_writes_saturated = 0;
+  uint64_t cap_writes_delivery = 0;
+  uint64_t cap_keeps_quiet_merge = 0;
+  // Group probe verdicts: the step was carried, it was sent and failed,
+  // or it never reached the wire (no conclusion: the cap is restored).
+  uint64_t group_probes_carried = 0;
+  uint64_t group_probes_failed = 0;
+  uint64_t group_probes_unissued = 0;
+  // Shared bottleneck groups taken apart.
+  uint64_t dissolves = 0;
+  // Last-live-path load verdicts demoted instead of evicted, and soft
+  // evictions readmitted without a handshake once the set ran thin.
+  uint64_t demotions = 0;
+  uint64_t readmissions = 0;
+  // Control ticks that held the quality ladders during a momentary
+  // blackout of the path set (usable == 0 inside the hold window).
+  uint64_t blackout_holds = 0;
+};
+
 // Control plane of one endpoint of a multipath session.
 //
 // `PathController` owns every decision about paths and quality:
@@ -324,6 +359,11 @@ class PathController {
   // priced against (`quality()` decisions derive from usable - this).
   int PricedOverheadKbps() const { return priced_overhead_kbps_; }
   const QualityController& quality() const { return quality_; }
+  // The estimate side's own counters (see `EstimateCounters`), for the
+  // stats the demo and the harness export.
+  const EstimateCounters& estimate_counters() const {
+    return estimate_counters_;
+  }
   // The frame health the quality policy reads on this tick: what the peer
   // reported over its window, when the report is fresh enough to count as
   // evidence.
@@ -573,12 +613,16 @@ class PathController {
   void UpdateBottlenecks(Timestamp now);
   void RunSelection(Timestamp now);
   void UpdateAggregate(Timestamp now);
+  // The frame rate the wire carried to the receiver's decoder over its
+  // last full second (see `released_history_`), or -1 when unknown.
+  int DeliveredFps(Timestamp now) const;
   int EffectiveRateKbps(const PathRuntime& path) const;
   PathMetrics MetricsOf(const PathRuntime& path) const;
 
   const PathControllerConfig config_;
   const FieldTrialsView* field_trials_;
   Sink* sink_;
+  EstimateCounters estimate_counters_;
 
   std::vector<std::unique_ptr<PathRuntime>> paths_;
   std::optional<std::string> direct_id_;
@@ -620,12 +664,16 @@ class PathController {
   int drain_kbps_ = 0;
   double erasure_loss_ = 0.05;
   int priced_overhead_kbps_ = 0;
-  // Scheduler counters at the previous tick, for overhead rates.
-  uint64_t last_media_bytes_ = 0;
-  uint64_t last_parity_bytes_ = 0;
-  uint64_t last_rtx_bytes_ = 0;
-  uint64_t last_padding_bytes_ = 0;
-  Timestamp last_counters_at_ = Timestamp::MinusInfinity();
+  // Scheduler counters over the counter window: the front is the newest
+  // sample a full window back, the back is the newest sample.
+  struct CounterSample {
+    int64_t time_ms;
+    uint64_t media_bytes;
+    uint64_t parity_bytes;
+    uint64_t rtx_bytes;
+    uint64_t padding_bytes;
+  };
+  std::deque<CounterSample> counter_history_;
   int media_kbps_ = 0;
   int parity_kbps_ = 0;
   int rtx_kbps_ = 0;

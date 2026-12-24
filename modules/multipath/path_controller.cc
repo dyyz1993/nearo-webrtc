@@ -64,7 +64,15 @@ constexpr int kMinLossSamples = 10;
 constexpr int kMaxProbeEvalDefers = 5;
 constexpr int kBelowBandTicks = 3;
 constexpr int kSustainedOveruses = 4;
-constexpr double kOverheadEwmaGain = 0.3;
+// The scheduler counters turn into rates over this long a window: the
+// counter rate is the average over the window, not an exponential average
+// of per tick deltas. A same millisecond second sample has zero span and
+// used to divide by it (inf, then a wrap into ~1e9 kbps after the int
+// truncation); a parity burst used to ride the short per tick span as a
+// ~25 Mbps spike. Spread over the window, the same burst is ~4 Mbps for
+// one window.
+constexpr int64_t kCounterWindowMs = 500;
+constexpr int64_t kCounterMinSpanMs = 100;
 // A growth probe only starts while the path's own queue delay is below
 // this: a deep queue says the link is already carrying what the set asked
 // of it, and the probe would only deepen it.
@@ -695,25 +703,35 @@ void PathController::OnSchedulerCounters(uint64_t media_bytes,
                                          uint64_t rtx_bytes,
                                          uint64_t padding_bytes,
                                          Timestamp now) {
-  if (last_counters_at_.IsFinite() && now > last_counters_at_) {
-    const double ms = (now - last_counters_at_).ms();
-    auto rate = [ms](uint64_t delta) {
-      return static_cast<int>(std::max<double>(0, static_cast<double>(delta)) * 8 / ms);
-    };
-    parity_kbps_ += kOverheadEwmaGain *
-                    (rate(parity_bytes - last_parity_bytes_) - parity_kbps_);
-    rtx_kbps_ += kOverheadEwmaGain *
-                 (rate(rtx_bytes - last_rtx_bytes_) - rtx_kbps_);
-    padding_kbps_ += kOverheadEwmaGain *
-                     (rate(padding_bytes - last_padding_bytes_) - padding_kbps_);
-    media_kbps_ += kOverheadEwmaGain *
-                   (rate(media_bytes - last_media_bytes_) - media_kbps_);
+  counter_history_.push_back(
+      {now.ms(), media_bytes, parity_bytes, rtx_bytes, padding_bytes});
+  // Keep the front of the deque the most recent sample a full window back:
+  // every sample older than that is dropped, one per call, so the deque
+  // stays two or three samples long.
+  while (counter_history_.size() > 1 &&
+         now.ms() - counter_history_[1].time_ms >= kCounterWindowMs) {
+    counter_history_.pop_front();
   }
-  last_media_bytes_ = media_bytes;
-  last_parity_bytes_ = parity_bytes;
-  last_rtx_bytes_ = rtx_bytes;
-  last_padding_bytes_ = padding_bytes;
-  last_counters_at_ = now;
+  const CounterSample& base = counter_history_.front();
+  const int64_t span_ms = now.ms() - base.time_ms;
+  // Two control ticks can land on the same millisecond (a task that fell
+  // behind is requeued with zero delay): the span is then zero and no rate
+  // can be read out of it. The rates of the previous window stand until a
+  // real span exists again.
+  if (span_ms < kCounterMinSpanMs) {
+    return;
+  }
+  auto rate = [span_ms](uint64_t now_bytes, uint64_t base_bytes) {
+    // The counters are monotonic except across a session restart; the int64
+    // difference keeps a wrap negative instead of astronomic.
+    const int64_t delta = static_cast<int64_t>(now_bytes) -
+                          static_cast<int64_t>(base_bytes);
+    return static_cast<int>(std::max<int64_t>(0, delta) * 8 / span_ms);
+  };
+  media_kbps_ = rate(media_bytes, base.media_bytes);
+  parity_kbps_ = rate(parity_bytes, base.parity_bytes);
+  rtx_kbps_ = rate(rtx_bytes, base.rtx_bytes);
+  padding_kbps_ = rate(padding_bytes, base.padding_bytes);
 }
 
 double PathController::ReceivedBytesAt(const PathRuntime& path,
@@ -1221,6 +1239,9 @@ void PathController::StartCapacityProbe(PathRuntime& path, Timestamp now) {
 
 void PathController::DissolveGroup(int root, int64_t justified_kbps,
                                    Timestamp now) {
+  ++estimate_counters_.dissolves;
+  RTC_LOG(LS_VERBOSE) << "EST group " << root << " dissolve justified="
+                      << justified_kbps;
   int members = 0;
   for (const auto& owned : paths_) {
     const size_t index = IndexOf(*owned);
@@ -1422,8 +1443,15 @@ void PathController::EvaluateGroupProbe(Timestamp now) {
       sent_rise > 0 && delivered_rise >= config_.probe_success_ratio *
                                                expected_share * sent_rise;
   if (carried) {
+    ++estimate_counters_.group_probes_carried;
     group_probe_failures_[probe.root] = 0;
   }
+  RTC_LOG(LS_VERBOSE) << "GPROBE root " << probe.root
+                      << (carried ? " carried" : " failed")
+                      << " sent=" << sent_rise
+                      << " delivered=" << static_cast<int64_t>(delivered_rise)
+                      << " cap_before=" << probe.cap_before_kbps
+                      << " asked=" << cap->second - probe.cap_before_kbps;
   if (carried) {
     // The link carried the step: the group's members jointly delivered
     // `cap` worth of traffic, which is evidence about them as well. Their
@@ -1450,6 +1478,11 @@ void PathController::EvaluateGroupProbe(Timestamp now) {
   if (sent_rise <= 0) {
     // Nothing was pushed: the step never reached the wire, so it proved
     // nothing. Undo it and ask again later.
+    ++estimate_counters_.group_probes_unissued;
+    RTC_LOG(LS_VERBOSE) << "GPROBE root " << probe.root
+                        << " unissued sent=0 delivered="
+                        << static_cast<int64_t>(delivered_rise)
+                        << " cap_restored=" << probe.cap_before_kbps;
     cap->second = probe.cap_before_kbps;
     return;
   }
@@ -1478,6 +1511,11 @@ void PathController::EvaluateGroupProbe(Timestamp now) {
   }
   cap->second = static_cast<int>(
       std::min<int64_t>(probe.cap_before_kbps, justified));
+  ++estimate_counters_.group_probes_failed;
+  RTC_LOG(LS_VERBOSE) << "EST group " << probe.root << " cap "
+                      << probe.cap_before_kbps << "->" << cap->second
+                      << " probe-fail pushed=" << sent_rise
+                      << " delivered=" << static_cast<int64_t>(delivered_rise);
   // A step that never comes back, step after step, says this group is not
   // the bottleneck's owner - usually the link is shared with another
   // group whose probes do the work. Its dead cap and its probe padding
@@ -1592,9 +1630,17 @@ void PathController::UpdateBottlenecks(Timestamp now) {
           pushed_kbps >=
               static_cast<int64_t>(0.90 * static_cast<double>(existing->second));
       if (saturated) {
+        const int before = existing == group_cap_kbps_.end()
+                               ? 0
+                               : existing->second;
         group_cap_kbps_[root] = std::max(
             BackoffFloorKbps(),
             static_cast<int>(config_.bottleneck_cap_headroom * delivered_kbps));
+        ++estimate_counters_.cap_writes_saturated;
+        RTC_LOG(LS_VERBOSE) << "EST group " << root << " cap " << before
+                            << "->" << group_cap_kbps_[root]
+                            << " sighting pushed=" << pushed_kbps
+                            << " delivered=" << delivered_kbps;
       }
       group_last_shared_overload_.insert_or_assign(root, now);
     } else {
