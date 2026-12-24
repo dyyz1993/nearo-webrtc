@@ -60,6 +60,21 @@ constexpr double kJitterGain = 1.0 / 16.0;
 constexpr int kAckedShortMs = 60;
 constexpr int kAckedMidMs = 150;
 constexpr int kSentWindowMs = 100;
+// The window the quality input reads the carried rate over: several
+// report intervals - long enough that one report's gap does not dip it,
+// short enough that a climb reads the new carried rate within a couple
+// of round trips of the demand that proves it. A real collapse does not
+// wait the window out: the congestion verdict cuts the group cap, the
+// drain follows at once, and the input reads the drain.
+constexpr int kCarriedDataWindowMs = 300;
+// Headroom over the carried rate the quality input allows, expressed on
+// the wire equivalent the budget arithmetic prices: the carried rate is
+// what the set proved it can carry, and a 35% margin above it lets the
+// ladder (and the bitrate it prices) lean on that proof - and bootstrap
+// the next rung's need, whose overhead the budget subtracts from the
+// same number - without reading the probe-found room the estimates
+// chase.
+constexpr int kQualityCarriedHeadroomPercent = 135;
 constexpr int kMinLossSamples = 10;
 constexpr int kMaxProbeEvalDefers = 5;
 constexpr int kBelowBandTicks = 3;
@@ -787,6 +802,23 @@ int PathController::LatestAckedKbps(const PathRuntime& path,
   const double bytes =
       ReceivedBytesAt(path, end_ms) - ReceivedBytesAt(path, end_ms - window_ms);
   return static_cast<int>(std::max(0.0, bytes) * 8 / window_ms);
+}
+
+int PathController::LatestCarriedDataKbps(const PathRuntime& path,
+                                          int window_ms) const {
+  // Everything the path carried over the freshest window the reports can
+  // measure, probe padding included: a probe burst is a hired question,
+  // but the bytes that came back are a real answer - the link carried
+  // them, and the ladder may lean on that proof until the window rolls
+  // off. What the bound must not read is the room above the wire the
+  // estimates chase.
+  if (path.reports.empty()) {
+    return 0;
+  }
+  const int64_t end_ms = path.reports.back().time_ms;
+  const double all =
+      ReceivedBytesAt(path, end_ms) - ReceivedBytesAt(path, end_ms - window_ms);
+  return static_cast<int>(std::max(0.0, all) * 8 / std::max(1, window_ms));
 }
 
 int PathController::SentKbps(const PathRuntime& path,
@@ -1832,7 +1864,48 @@ void PathController::UpdateAggregate(Timestamp now) {
   const int overhead_kbps =
       parity_kbps_ + rtx_kbps_ + config_.control_overhead_kbps;
   priced_overhead_kbps_ = overhead_kbps;
-  quality_.Update(drain_kbps_, overhead_kbps, now, ReceiveHealth(now),
+
+  // The quality ladder reads what the set actually carried, capped by
+  // what it is shaped to carry - not the estimates alone. The estimates
+  // answer "how much room is there above what I am sending": on a
+  // demand limited set (an encoder under its rung's cap, a lease under
+  // its quota) that is the quota sum or wherever the probes last found
+  // room, and a ladder that reads it climbs onto rungs the set is not
+  // using - then gives them up when the next probe burst's queue says
+  // otherwise. The carried rate is the honest number: what arrived over
+  // the last few round trips - media, parity, and the probe bursts whose
+  // delivered bytes are proof of room - loss compensated to the design
+  // floor the parity is built for. It lags the estimate by a report
+  // round trip, which is exactly the hysteresis a climb should pay; the
+  // estimates still drive the probes, the ladder drives on what the wire
+  // actually proved.
+  int64_t carried_kbps = 0;
+  for (const auto& owned : paths_) {
+    const PathRuntime& path = *owned;
+    if (!path.active) {
+      continue;
+    }
+    const double loss_compensation =
+        1.0 / (1.0 - std::clamp(path.random_loss_floor, 0.0, 0.5));
+    carried_kbps += static_cast<int64_t>(
+        LatestCarriedDataKbps(path, kCarriedDataWindowMs) * loss_compensation);
+  }
+  // The carried bytes include the parity and the retransmissions, which
+  // the budget prices separately. Rescale by this session's own media
+  // share so the input is the wire equivalent the old estimate based
+  // arithmetic expects: a mix with no parity on the wire rescales 1:1.
+  const int overhead_wire_kbps =
+      parity_kbps_ + rtx_kbps_ + media_kbps_;
+  const double media_share =
+      overhead_wire_kbps > 0
+          ? std::clamp(static_cast<double>(media_kbps_) / overhead_wire_kbps,
+                       0.25, 1.0)
+          : 1.0;
+  const int64_t carried_bound = static_cast<int64_t>(
+      carried_kbps * kQualityCarriedHeadroomPercent / 100 / media_share);
+  const int quality_usable =
+      static_cast<int>(std::min<int64_t>(drain_kbps_, carried_bound));
+  quality_.Update(quality_usable, overhead_kbps, now, ReceiveHealth(now),
                   media_ready_);
 }
 

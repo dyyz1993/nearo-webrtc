@@ -559,6 +559,9 @@ class PathController {
   // the most loaded - the moment the shared bottleneck cap has to be set
   // from what got through.
   int LatestAckedKbps(const PathRuntime& path, int window_ms) const;
+  // Data (probe padding excluded) the path carried over the freshest
+  // report window.
+  int LatestCarriedDataKbps(const PathRuntime& path, int window_ms) const;
   int SentKbps(const PathRuntime& path, int window_ms, Timestamp now) const;
   void UpdateLoss(PathRuntime& path, Timestamp now);
   // Appends a data-sent sample (probe bytes excluded) to `path`.

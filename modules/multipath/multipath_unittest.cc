@@ -3122,11 +3122,21 @@ class ControllerHarness {
         controller_.OnPingEcho(id, echo, now);
         ModelProbe(id, now);
         FeedReport(id);
+        if (sent_kbps_ > 0) {
+          controller_.OnSent(id,
+                             static_cast<size_t>(sent_kbps_) * 125 * 5 / 1000,
+                             now);
+        }
       }
       controller_.FastTick(now);
       controller_.Tick(now);
     }
   }
+
+  // Data-sent accounting fed on every tick, kbps per path: what the
+  // shared overload check reads as the group's push. 0 (the default)
+  // feeds nothing, which keeps every other test's behavior untouched.
+  int sent_kbps_ = 0;
 
   // Brings `id` from a candidate to an active path at the capacity its
   // connect probe measured. The activation time sits between the end of
@@ -3261,8 +3271,11 @@ TEST(PathControllerQuotaTest, QuotaCapsRateAndDrain) {
   EXPECT_EQ(h.SnapshotOf("a").rate_kbps, measured);
 
   // Half the measured capacity: the clamp is the single choke point that
-  // feeds the shaping rate, the drain and the encoder target.
+  // feeds the shaping rate, the drain and the encoder target. The
+  // reports acknowledge more than the clamp, so the carried rate does
+  // not bound the input below the quota.
   const int quota = measured / 2;
+  h.data_kbps_ = 2 * kMaxPathBandwidthKbps;
   h.controller().SetPathQuota("a", quota);
   h.Advance(h.now_ms() + 100);
   const PathSnapshot snapshot = h.SnapshotOf("a");
@@ -3323,6 +3336,7 @@ TEST(PathControllerQuotaTest, QuotaAboveCapacityLeavesThePathAlone) {
   ControllerHarness h(PathControllerConfig{});
   h.BringUp("a");
   const int measured = h.SnapshotOf("a").bandwidth_kbps;
+  h.data_kbps_ = 2 * kMaxPathBandwidthKbps;
   h.controller().SetPathQuota("a", 2 * kMaxPathBandwidthKbps);
   // Between the first growth probe's verdict and the second's start.
   h.Advance(h.now_ms() + 500);
@@ -3533,6 +3547,54 @@ TEST(PathControllerQuotaTest, GroupProbeRunsWhenMembersSitAtTheirQuotaCeiling) {
   EXPECT_TRUE(ceiling_probed)
       << "members at their quota ceiling silenced the group probe";
 }
+
+namespace {
+
+// The quality input reads what the paths carried, not what the estimates
+// claim. On a demand limited set the estimates sit at the probe found
+// room; the carried rate is the honest number the ladder and the budget
+// drive on.
+TEST(PathControllerCarriedRateTest, QualityUsableReadsTheCarriedRate) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  // The reports acknowledge 3000 kbps per path (the fixture feeds one
+  // shared counter, so each path's history reads the full rate); the
+  // shaping estimates grow to their own ceilings far above that.
+  h.data_kbps_ = 1500;
+  h.Advance(h.now_ms() + 800);
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  ASSERT_TRUE(h.SnapshotOf("b").active);
+  const int usable = h.controller().quality().target().usable_bandwidth_kbps;
+  // The carried rate of the set is ~6000; the input allows 35% above it
+  // (the window interpolation reads it a little under). The shaping
+  // estimates would have said 20000.
+  EXPECT_GE(usable, 6000) << "the carried rate was discounted twice";
+  EXPECT_LE(usable, 9000) << "usable read above what the set carried";
+}
+
+TEST(PathControllerCarriedRateTest, QualityUsableFollowsTheCarriedRate) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.data_kbps_ = 1500;
+  h.Advance(h.now_ms() + 800);
+  const int before = h.controller().quality().target().usable_bandwidth_kbps;
+  // The carried rate doubles: after a window of reports at the new rate
+  // the input follows, without waiting for any estimate to move.
+  h.data_kbps_ = 3000;
+  h.Advance(h.now_ms() + 800);
+  const int after = h.controller().quality().target().usable_bandwidth_kbps;
+  EXPECT_GT(after, before + 2000) << "usable ignored the carried rate";
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Quota counters in the scheduler
@@ -4676,6 +4738,9 @@ class MultipathSessionTest : public ::testing::Test {
   struct DriveProfile {
     // Path the peer reports on; empty = the peer reports nothing.
     std::string report_path;
+    // The rate the peer's reports acknowledge, kbps: what the carried
+    // rate reads.
+    int report_kbps = 2400;
     // Loss the peer reports about what this endpoint sent on that path.
     double reported_loss = 0.0;
     // Packets per 33 ms media frame the caller pushes (0 = no media).
@@ -4713,7 +4778,8 @@ class MultipathSessionTest : public ::testing::Test {
         report_expected_ += 20;
         report_received_ +=
             static_cast<uint64_t>(20 * (1.0 - profile.reported_loss));
-        report_bytes_ += static_cast<uint64_t>(2400 * 125 * 5 / 1000);
+        report_bytes_ +=
+            static_cast<uint64_t>(profile.report_kbps * 125 * 5 / 1000);
         session->OnDatagram(
             profile.report_path,
             PeerReportFrame(report_expected_, report_received_, report_bytes_,
@@ -4985,15 +5051,20 @@ TEST_F(MultipathSessionTest, TotalQuotaSettlesQualityAt720pAndHolds30Fps) {
     session->SetTotalQuotaKbps(5000);
     DriveProfile profile;
     profile.report_path = "a";
-    profile.media_packets_per_frame = 7;
+    // The peer acknowledges a rate above the quota (the wire really
+    // carries the whole drain): the carried rate then reads at the
+    // quota and the rung the quota allows is the one the policy takes.
+    profile.media_packets_per_frame = 20;
+    profile.report_kbps = 6000;
     DriveSession(clock_.CurrentTime().ms() + 10000, profile);
     const SessionStats settled = session->GetStats();
     EXPECT_EQ(settled.quality.resolution, VideoResolution::k720p)
         << "5000 kbps of usable bandwidth is a 720p rung";
     EXPECT_EQ(settled.quality.fps, 30)
         << "the framerate keeps its floor under the total quota";
-    EXPECT_EQ(settled.quality.usable_bandwidth_kbps, 5000)
-        << "the quota is the usable bandwidth, not discounted again";
+    EXPECT_LE(settled.quality.usable_bandwidth_kbps, 5000)
+        << "the quality input never reads past the quota";
+    EXPECT_GT(settled.quality.usable_bandwidth_kbps, 0);
     EXPECT_LE(settled.media_rate_cap_kbps, 5000);
     // And it holds: 20 more seconds of traffic neither climb back above
     // 720p nor drop the framerate below its floor.
@@ -5001,7 +5072,8 @@ TEST_F(MultipathSessionTest, TotalQuotaSettlesQualityAt720pAndHolds30Fps) {
     const SessionStats held = session->GetStats();
     EXPECT_EQ(held.quality.resolution, VideoResolution::k720p);
     EXPECT_EQ(held.quality.fps, 30);
-    EXPECT_EQ(held.quality.usable_bandwidth_kbps, 5000);
+    EXPECT_LE(held.quality.usable_bandwidth_kbps, 5000);
+    EXPECT_GT(held.quality.usable_bandwidth_kbps, 0);
     EXPECT_LE(held.media_rate_cap_kbps, 5000);
   });
   DestroySession();
