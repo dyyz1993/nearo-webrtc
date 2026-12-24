@@ -48,6 +48,7 @@
 #include "modules/multipath/testing/multipath_e2e_harness_internal.h"
 #include "modules/multipath/testing/screen_capture_source.h"
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
+#include "rtc_base/logging.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/strings/string_builder.h"
@@ -1054,6 +1055,7 @@ void Harness::RecordTimeline(Timestamp now, const SessionStats& stats) {
   sample.receive_window_frames = stats.policy_receive_window_frames;
   sample.receive_incomplete = stats.policy_receive_incomplete;
   sample.receive_decode_ratio = stats.policy_receive_decode_ratio;
+  sample.policy_health_hold = stats.policy_health_hold;
   // The receiver's own delay level: `stats` is the sender's snapshot, whose
   // reassembler never sees the media, so read the receiving session's.
   {
@@ -1099,6 +1101,9 @@ void Harness::RecordPaths(Timestamp now, const SessionStats& stats) {
     sample.rate_kbps = path.rate_kbps;
     sample.evictions = path.evictions;
     sample.last_evict_reason = path.last_evict_reason;
+    sample.acked_kbps = path.acked_kbps;
+    sample.sent_kbps = path.sent_kbps;
+    sample.bottleneck_group = path.bottleneck_group;
     const auto it = wire.find(path.id);
     if (it != wire.end()) {
       const auto previous = last_wire_bytes_.find(path.id);
@@ -1170,6 +1175,7 @@ HarnessReport Harness::Finalize() {
   std::vector<DisplayedFrame> frames;
   int64_t video_packets_lost = 0;
   std::string first_media_path;
+  std::vector<SimulatedPathMetrics> wire_metrics;
   {
     MutexLock lock(&mutex_);
     controlled = final_controlled_;
@@ -1181,6 +1187,7 @@ HarnessReport Harness::Finalize() {
     frames_pending_.clear();
     video_packets_lost = static_cast<int64_t>(video_packets_lost_);
     first_media_path = first_media_path_;
+    wire_metrics = final_wire_;
   }
   if (options_.wire == "udp") {
     // The udp wire has no per packet ledger: the loss is what the peer's
@@ -1335,6 +1342,38 @@ HarnessReport Harness::Finalize() {
     rung.delivered_fps = change.delivered_fps;
     report_.fps_changes.push_back(rung);
   }
+
+  // The resolution rungs, with the budget evidence behind each one.
+  for (const QualityChange& change : controlled.quality_changes) {
+    QualityRungChange rung;
+    rung.at_ms = RelativeMs(change.at, epoch);
+    rung.from = ResolutionName(change.from);
+    rung.to = ResolutionName(change.to);
+    rung.usable_kbps = change.usable_kbps;
+    rung.budget_kbps = change.budget_kbps;
+    rung.reason = QualityChangeReasonName(change.reason);
+    rung.delivered_fps = change.delivered_fps;
+    report_.quality_changes.push_back(rung);
+  }
+
+  // The estimator's own counters and the wire's own accounting, the ground
+  // truth under what the endpoints report.
+  report_.estimate_counters = controlled.estimate_counters;
+  for (const SimulatedPathMetrics& metrics : wire_metrics) {
+    WirePathStats stats;
+    stats.id = metrics.id;
+    stats.a_to_b_sent = metrics.a_to_b_sent;
+    stats.a_to_b_delivered = metrics.a_to_b_delivered;
+    stats.a_to_b_lost = metrics.a_to_b_lost;
+    stats.a_to_b_queue_dropped = metrics.a_to_b_queue_dropped;
+    stats.b_to_a_lost = metrics.b_to_a_lost;
+    stats.max_queue_delay_ms = metrics.max_queue_delay_ms;
+    report_.wire_stats.push_back(stats);
+  }
+  report_.stream_stats = std::move(stream_stats);
+  report_.nack_received_controlled = controlled.nack_received;
+  report_.pli_received_controlled = controlled.pli_received;
+  report_.pli_requested_controller = controller.picture_loss_requests;
 
   // Phases: stretches of constant displayed resolution, with the steadiness
   // and latency of each.
@@ -1842,6 +1881,7 @@ std::string HarnessReport::ToJson() const {
     AppendJsonField(&item, "receive_window_frames", sample.receive_window_frames);
     AppendJsonField(&item, "receive_incomplete", sample.receive_incomplete);
     AppendJsonField(&item, "receive_decode_ratio", sample.receive_decode_ratio);
+    AppendJsonField(&item, "policy_health_hold", sample.policy_health_hold);
     AppendJsonField(&item, "recv_delay_min_ms", sample.recv_delay_min_ms);
     AppendJsonField(&item, "recv_delay_avg_ms", sample.recv_delay_avg_ms);
     AppendJsonField(&item, "recv_delay_max_ms", sample.recv_delay_max_ms);
@@ -1873,6 +1913,9 @@ std::string HarnessReport::ToJson() const {
     AppendJsonField(&item, "bandwidth_kbps", path.bandwidth_kbps);
     AppendJsonField(&item, "rate_kbps", path.rate_kbps);
     AppendJsonField(&item, "wire_send_kbps", path.wire_send_kbps);
+    AppendJsonField(&item, "acked_kbps", path.acked_kbps);
+    AppendJsonField(&item, "sent_kbps", path.sent_kbps);
+    AppendJsonField(&item, "bottleneck_group", path.bottleneck_group);
     AppendJsonField(&item, "evictions", path.evictions);
     AppendJsonField(&item, "last_evict_reason", path.last_evict_reason);
     item += "}";
@@ -1959,6 +2002,28 @@ std::string HarnessReport::ToJson() const {
   }
   json += "]";
 
+  AppendJsonKey(&json, "quality_changes");
+  json += "[";
+  for (size_t i = 0; i < quality_changes.size(); ++i) {
+    const QualityRungChange& rung = quality_changes[i];
+    std::string item = "{";
+    AppendJsonField(&item, "at_ms", rung.at_ms);
+    AppendJsonField(&item, "from", rung.from);
+    AppendJsonField(&item, "to", rung.to);
+    AppendJsonField(&item, "usable_kbps", rung.usable_kbps);
+    AppendJsonField(&item, "budget_kbps", rung.budget_kbps);
+    AppendJsonField(&item, "reason", rung.reason);
+    if (rung.delivered_fps >= 0) {
+      AppendJsonField(&item, "delivered_fps", rung.delivered_fps);
+    }
+    item += "}";
+    if (i > 0) {
+      json += ",";
+    }
+    json += item;
+  }
+  json += "]";
+
   AppendJsonKey(&json, "phases");
   json += "[";
   for (size_t i = 0; i < phases.size(); ++i) {
@@ -2019,6 +2084,78 @@ std::string HarnessReport::ToJson() const {
   AppendJsonField(&json, "frames_encoded", frames_encoded);
   AppendJsonField(&json, "frames_displayed", frames_displayed);
   AppendJsonField(&json, "frames_dropped_by_sender", frames_dropped_by_sender);
+  AppendJsonField(&json, "nack_received_controlled", nack_received_controlled);
+  AppendJsonField(&json, "pli_received_controlled", pli_received_controlled);
+  AppendJsonField(&json, "pli_requested_controller", pli_requested_controller);
+  AppendJsonKey(&json, "estimate_counters");
+  {
+    std::string item = "{";
+    AppendJsonField(&item, "probe_burst_exemptions",
+                    estimate_counters.probe_burst_exemptions);
+    AppendJsonField(&item, "demand_cap_waits", estimate_counters.demand_cap_waits);
+    AppendJsonField(&item, "backoffs_hard", estimate_counters.backoffs_hard);
+    AppendJsonField(&item, "backoffs_soft", estimate_counters.backoffs_soft);
+    AppendJsonField(&item, "cap_writes_saturated",
+                    estimate_counters.cap_writes_saturated);
+    AppendJsonField(&item, "cap_writes_delivery",
+                    estimate_counters.cap_writes_delivery);
+    AppendJsonField(&item, "cap_keeps_quiet_merge",
+                    estimate_counters.cap_keeps_quiet_merge);
+    AppendJsonField(&item, "group_probes_carried",
+                    estimate_counters.group_probes_carried);
+    AppendJsonField(&item, "group_probes_failed",
+                    estimate_counters.group_probes_failed);
+    AppendJsonField(&item, "group_probes_unissued",
+                    estimate_counters.group_probes_unissued);
+    AppendJsonField(&item, "dissolves", estimate_counters.dissolves);
+    AppendJsonField(&item, "demotions", estimate_counters.demotions);
+    AppendJsonField(&item, "readmissions", estimate_counters.readmissions);
+    AppendJsonField(&item, "blackout_holds", estimate_counters.blackout_holds);
+    item += "}";
+    json += item;
+  }
+  AppendJsonKey(&json, "wire_stats");
+  json += "[";
+  for (size_t i = 0; i < wire_stats.size(); ++i) {
+    const WirePathStats& wire_path = wire_stats[i];
+    std::string item = "{";
+    AppendJsonField(&item, "id", wire_path.id);
+    AppendJsonField(&item, "a_to_b_sent", wire_path.a_to_b_sent);
+    AppendJsonField(&item, "a_to_b_delivered", wire_path.a_to_b_delivered);
+    AppendJsonField(&item, "a_to_b_lost", wire_path.a_to_b_lost);
+    AppendJsonField(&item, "a_to_b_queue_dropped",
+                    wire_path.a_to_b_queue_dropped);
+    AppendJsonField(&item, "b_to_a_lost", wire_path.b_to_a_lost);
+    AppendJsonField(&item, "max_queue_delay_ms", wire_path.max_queue_delay_ms);
+    item += "}";
+    if (i > 0) {
+      json += ",";
+    }
+    json += item;
+  }
+  json += "]";
+  AppendJsonKey(&json, "stream_stats");
+  json += "[";
+  for (size_t i = 0; i < stream_stats.size(); ++i) {
+    const StreamStatsSample& sample = stream_stats[i];
+    std::string item = "{";
+    AppendJsonField(&item, "time_ms", sample.time_ms);
+    AppendJsonField(&item, "frames_encoded", sample.frames_encoded);
+    AppendJsonField(&item, "media_bitrate_bps", sample.media_bitrate_bps);
+    AppendJsonField(&item, "frames_decoded", sample.frames_decoded);
+    AppendJsonField(&item, "frames_dropped", sample.frames_dropped);
+    AppendJsonField(&item, "key_frames_decoded", sample.key_frames_decoded);
+    AppendJsonField(&item, "frame_width", sample.frame_width);
+    AppendJsonField(&item, "frame_height", sample.frame_height);
+    AppendJsonField(&item, "freeze_count", sample.freeze_count);
+    AppendJsonField(&item, "jitter_buffer_ms", sample.jitter_buffer_ms);
+    item += "}";
+    if (i > 0) {
+      json += ",";
+    }
+    json += item;
+  }
+  json += "]";
   AppendJsonField(&json, "packets_lost_on_wire", packets_lost_on_wire);
   AppendJsonField(&json, "packets_recovered_by_parity",
                   packets_recovered_by_parity);
@@ -2320,6 +2457,7 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     int dump_fps = 2;
     std::vector<ScenarioEvent> events;
     std::vector<std::string> scenarios;
+    bool verbose = false;
   } flags;
 
   bool list_only = false;
@@ -2502,6 +2640,11 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
         return 2;
       }
       flags.events.push_back(event);
+    } else if (arg == "--verbose") {
+      // The estimator and the probe verdicts log their decisions at
+      // LS_VERBOSE ("EST", "GPROBE" lines); this turns the whole session's
+      // trace on, to stderr.
+      flags.verbose = true;
     } else if (!arg.empty() && arg[0] != '-') {
       flags.scenarios.push_back(arg);
     } else {
@@ -2514,6 +2657,9 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
       std::printf("%s\n", name.c_str());
     }
     return 0;
+  }
+  if (flags.verbose) {
+    LogMessage::LogToDebug(LS_VERBOSE);
   }
 
   // No names given: run the whole acceptance set.

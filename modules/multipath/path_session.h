@@ -139,6 +139,10 @@ struct SessionStats {
   uint32_t policy_receive_window_frames = 0;
   uint32_t policy_receive_incomplete = 0;
   double policy_receive_decode_ratio = -1.0;
+  // True while the health hold of the quality policy is on: the resolution
+  // ladder may not climb. Timeline evidence for the upgrade latency
+  // attribution.
+  bool policy_health_hold = false;
   double erasure_loss = 0;
   double path_loss = 0;
   TimeDelta round_trip_time = TimeDelta::Zero();

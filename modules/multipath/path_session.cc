@@ -1053,6 +1053,7 @@ void MultipathSession::UpdateSnapshot() {
       policy_health.has_value() ? policy_health->incomplete_window : 0;
   snapshot.policy_receive_decode_ratio =
       policy_health.has_value() ? policy_health->decode_ratio : -1.0;
+  snapshot.policy_health_hold = controller_.quality().health_hold();
   snapshot.erasure_loss = controller_.ErasureLoss();
 
   MutexLock lock(&stats_mutex_);
