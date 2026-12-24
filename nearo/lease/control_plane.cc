@@ -144,10 +144,6 @@ void ControlPlane::Route(const HttpServer::Request& request,
 void ControlPlane::RequestLease(const HttpServer::Request& request,
                                 HttpServer::Response* out,
                                 std::string* subject) {
-  fprintf(stderr, "DBG rl req=%p body=%p sz=%zu '%s'\n",
-          static_cast<const void*>(&request),
-          static_cast<const void*>(request.body.data()), request.body.size(),
-          request.body.c_str());
   Json::Value body(Json::objectValue);
   if (!ParseBody(request, &body) || !body.isMember("session_id") ||
       !body.isMember("endpoint_role") || !body["session_id"].isString() ||
@@ -255,6 +251,15 @@ void ControlPlane::Stats(HttpServer::Response* out) {
   root["leases"] = stats.leases;
   root["paths_total"] = stats.paths_total;
   root["paths_allocated"] = stats.paths_allocated;
+  // The lease lifecycle, cumulative since start. One session is one
+  // lease both endpoint roles share: the demo's healthy shape is
+  // granted 1, requests 2 (each end asks once), released 1.
+  root["lease_requests_ok"] = Json::Int64(stats.lease_requests_ok);
+  root["leases_granted"] = Json::Int64(stats.leases_granted);
+  root["renewals_ok"] = Json::Int64(stats.renewals_ok);
+  root["usage_reports_ok"] = Json::Int64(stats.usage_reports_ok);
+  root["leases_released"] = Json::Int64(stats.leases_released);
+  root["leases_expired"] = Json::Int64(stats.leases_expired);
   Json::Value paths(Json::arrayValue);
   for (const LeaseStore::PathStats& path : stats.paths) {
     Json::Value item(Json::objectValue);

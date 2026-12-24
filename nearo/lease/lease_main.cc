@@ -125,6 +125,11 @@ int main(int argc, char* argv[]) {
                  config.log_dir.c_str());
     return 2;
   }
+  // The access log is the operator's evidence of the control plane's
+  // work; a request answered must be in the file when the response is
+  // on the wire, not when the buffer happens to fill. A few lines a
+  // second make the per line flush cost nothing.
+  log_sink->DisableBuffering();
   webrtc::LogMessage::AddLogToStream(log_sink.get(), level);
 
   RTC_LOG(LS_INFO) << "nearo lease server starting: listen "

@@ -61,6 +61,7 @@ LeaseStore::CallResult LeaseStore::RequestLease(const std::string& session_id,
   const auto existing = sessions_.find(session_id);
   if (existing != sessions_.end()) {
     // Idempotent: both roles and repeat requests read the same lease.
+    ++lease_requests_ok_;
     *out = BuildLeaseView(session_id, now_ms);
     return CallResult::kOk;
   }
@@ -90,6 +91,8 @@ LeaseStore::CallResult LeaseStore::RequestLease(const std::string& session_id,
   }
   sessions_.emplace(session_id, session);
   lease_index_.emplace(session.lease_id, session_id);
+  ++lease_requests_ok_;
+  ++leases_granted_;
   *out = BuildLeaseView(session_id, now_ms);
   return CallResult::kOk;
 }
@@ -109,6 +112,7 @@ LeaseStore::CallResult LeaseStore::RenewLease(const std::string& lease_id,
     return CallResult::kNotFound;
   }
   session->second.expires_at_ms = now_ms + config_.lease_ttl_ms;
+  ++renewals_ok_;
   *out = BuildLeaseView(session->second.session_id, now_ms);
   return CallResult::kOk;
 }
@@ -122,6 +126,7 @@ bool LeaseStore::ReleaseLease(const std::string& lease_id) {
   lease_index_.erase(entry);
   sessions_.erase(session_id);
   FreePathsOf(session_id);
+  ++leases_released_;
   return true;
 }
 
@@ -156,6 +161,7 @@ bool LeaseStore::ReportUsage(const std::string& lease_id,
       }
     }
   }
+  ++usage_reports_ok_;
   return true;
 }
 
@@ -174,6 +180,7 @@ void LeaseStore::SweepExpired(int64_t now_ms) {
     sessions_.erase(session_id);
     FreePathsOf(session_id);
   }
+  leases_expired_ += static_cast<int64_t>(expired.size());
 }
 
 bool LeaseStore::HasLease(const std::string& lease_id) const {
@@ -221,6 +228,12 @@ LeaseStore::Stats LeaseStore::GetStats() const {
   Stats stats;
   stats.sessions = static_cast<int>(sessions_.size());
   stats.leases = static_cast<int>(lease_index_.size());
+  stats.lease_requests_ok = lease_requests_ok_;
+  stats.leases_granted = leases_granted_;
+  stats.renewals_ok = renewals_ok_;
+  stats.usage_reports_ok = usage_reports_ok_;
+  stats.leases_released = leases_released_;
+  stats.leases_expired = leases_expired_;
   for (const PathState& path : paths_) {
     PathStats out;
     out.path_id = PathIdOf(path.port);
