@@ -300,6 +300,14 @@ struct EstimateCounters {
   uint64_t group_probes_carried = 0;
   uint64_t group_probes_failed = 0;
   uint64_t group_probes_unissued = 0;
+  // Demand limited re-ask verdicts with a conclusion: the step's padding
+  // went out, the queue it left behind says the link could not carry the
+  // ask, and the cap was written from what the link delivered while the
+  // step was up instead of being restored (`refused-reask` in the evidence
+  // log). `group_probes_refused` counts the verdicts, the cap writes count
+  // the ones whose delivery was unambiguous enough to write.
+  uint64_t cap_writes_refused_reask = 0;
+  uint64_t group_probes_refused = 0;
   // Shared bottleneck groups taken apart.
   uint64_t dissolves = 0;
   // Last-live-path load verdicts demoted instead of evicted, and soft
