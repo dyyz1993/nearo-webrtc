@@ -5152,6 +5152,89 @@ TEST(PathControllerEvictionTest, FeedbackLostPathStillTakesTheFullHandshake) {
       << "the recovery skipped the handshake";
 }
 
+// The whole set going silent at once - every path's feedback dying in the
+// same window - is a link blink, not one path going bad. The verdict
+// waits out the set-wide grace: the paths keep their phases and their
+// capacities, and when the echoes come back the set is reselected at the
+// next control pass without a handshake. (One path alone still takes the
+// full death path - that is the test above.)
+TEST(PathControllerEvictionTest, SetWideSilenceKeepsThePathsReady) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  ASSERT_TRUE(h.SnapshotOf("b").active);
+  const int handshakes_before = h.sink().handshakes("a") +
+                                h.sink().handshakes("b");
+
+  // Both paths lose feedback in the same window. Past the old death
+  // timer (250 ms) and well into the grace, they must still be paths of
+  // the set: not failed, not evicted, capacities untouched.
+  h.muted_.insert("a");
+  h.muted_.insert("b");
+  h.Advance(h.now_ms() + 1100);
+  const PathSnapshot a = h.SnapshotOf("a");
+  const PathSnapshot b = h.SnapshotOf("b");
+  EXPECT_NE(a.phase, PathPhase::kFailed)
+      << "a set-wide silence took the full death path";
+  EXPECT_NE(b.phase, PathPhase::kFailed)
+      << "a set-wide silence took the full death path";
+  EXPECT_EQ(a.evictions + b.evictions, 0)
+      << "a set-wide silence evicted";
+  EXPECT_GT(a.bandwidth_kbps, 0) << "the silence erased the capacity";
+  EXPECT_EQ(h.sink().handshakes("a") + h.sink().handshakes("b"),
+            handshakes_before)
+      << "the silence restarted a handshake";
+
+  // The echoes come back (the outage was a blink): the next control pass
+  // reselects both, without a handshake in between.
+  h.muted_.clear();
+  h.Advance(h.now_ms() + 100);
+  EXPECT_TRUE(h.SnapshotOf("a").active) << "the blink did not recover";
+  EXPECT_TRUE(h.SnapshotOf("b").active) << "the blink did not recover";
+  EXPECT_EQ(h.sink().handshakes("a") + h.sink().handshakes("b"),
+            handshakes_before)
+      << "the recovery shook hands";
+}
+
+// A silence that outlives the grace is a real outage: the verdict takes
+// the full death path - evict, fail, and a fresh handshake on the way
+// back.
+TEST(PathControllerEvictionTest, LongOutageStillTakesTheFullHandshake) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  const int handshakes_before = h.sink().handshakes("a");
+
+  h.muted_.insert("a");
+  h.muted_.insert("b");
+  // The grace is 1000 ms on top of the 250 ms death timer; hold the
+  // silence well past both.
+  const int64_t deadline = h.now_ms() + 4000;
+  while (h.now_ms() < deadline &&
+         h.SnapshotOf("a").phase != PathPhase::kFailed) {
+    h.Advance(h.now_ms() + 20);
+  }
+  EXPECT_EQ(h.SnapshotOf("a").phase, PathPhase::kFailed)
+      << "the outage never took the paths down";
+  EXPECT_EQ(h.SnapshotOf("a").last_evict_reason, "feedback lost");
+
+  // The links come back: the recovery restarts the handshake.
+  h.muted_.clear();
+  h.Advance(h.now_ms() + 2500);
+  EXPECT_GT(h.sink().handshakes("a"), handshakes_before)
+      << "the recovery skipped the handshake";
+}
+
 // A blackout of the whole set right after media had been flowing is not a
 // famine: for the hold window the ladders do not move; when the hold is
 // out and the set is still dark, the famine sheds a rung as usual.
@@ -6880,17 +6963,18 @@ TEST_F(MultipathSessionTest, EvictedLeasedPathReportsTheWindowEvictionReason) {
     ASSERT_TRUE(SnapshotOf("relay-01").active);
 
     // The path breaks: no reports and no echoes come back. The controller
-    // waits out the feedback timeout and declares it dead.
+    // waits out the feedback timeout - plus the set-wide grace, which a
+    // one path session is always in (M8-B) - and declares it dead.
     DriveProfile dead;
     dead.on_tick = alive.on_tick;
-    DriveSession(t0 + 3200, dead);
+    DriveSession(t0 + 3600, dead);
     const PathSnapshot evicted = SnapshotOf("relay-01");
     EXPECT_EQ(evicted.phase, PathPhase::kFailed);
     EXPECT_EQ(evicted.evictions, 1);
     EXPECT_EQ(evicted.last_evict_reason, "feedback lost");
 
     // The window that saw it reports the eviction to the server.
-    DriveSession(t0 + 4400, dead);
+    DriveSession(t0 + 4800, dead);
     ASSERT_GE(server.usage_reports().size(), 2u);
     bool reported = false;
     for (const UsageReport& report : server.usage_reports()) {

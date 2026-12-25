@@ -124,6 +124,15 @@ struct PathControllerConfig {
   // silence is already (1 - 0.8 * 0.8)^10, a few per mille at 20% loss on
   // both directions.
   int feedback_timeout_ms = 100;
+  // When every active path loses its feedback at the same time - the whole
+  // set went silent, which is a link blink or a network hop dropping out,
+  // not one path going bad - the verdict waits this much longer than
+  // `kFeedbackDeadForRetry`. The paths keep their phases, capacities and
+  // the group caps; the pings keep going out at the idle interval, so the
+  // moment an echo comes back the next control pass reselects the path
+  // without a handshake. An outage that outlives the grace takes the full
+  // death path (evict, fail, fresh handshake).
+  int feedback_lost_grace_ms = 1000;
   // The frame health messages ride next to the reports (every 20 ms, on
   // every active path, at the acceptance loss rate that leaves many copies
   // per interval). Past this age the last share is stale: it stops being
@@ -632,6 +641,10 @@ class PathController {
   int wanted_path_count_ = 0;
   std::optional<GroupProbe> group_probe_;
   Timestamp next_group_probe_not_before_ = Timestamp::MinusInfinity();
+  // When the whole active set lost its feedback at once (see
+  // `feedback_lost_grace_ms`), and minus infinity while any active path is
+  // hearing back from its peer.
+  Timestamp set_silent_since_ = Timestamp::MinusInfinity();
   // When each group's cap was last written (sighting, quiet merge, probe
   // verdict). An inconclusive probe restores the cap it started with -
   // unless the cap was written after it started: a newer sighting's

@@ -1153,6 +1153,42 @@ void PathController::MaintainProbes(Timestamp now) {
 }
 
 void PathController::UpdateMeasurements(Timestamp now) {
+  // The whole set silent at once is a different event from one path going
+  // quiet: every path's feedback dying together is what a link blink, a
+  // network hop dropping out or a shape change on the far side looks
+  // like, and it usually ends within a second. While it lasts, the death
+  // verdict waits out `feedback_lost_grace_ms` on top of the usual one -
+  // the paths keep their phases, capacities and group caps, and the
+  // revival is a ping echo and a control pass, not an eviction plus a
+  // fresh handshake. The set is read by phase, not by the active flags:
+  // the selection drops a feedback-dead path on the same tick that
+  // notices, and the flags would never describe a full set.
+  bool set_silent = false;
+  if (media_ready_) {
+    bool any_set_path = false;
+    set_silent = true;
+    for (const auto& owned : paths_) {
+      if (owned->phase == PathPhase::kActive ||
+          owned->phase == PathPhase::kReady) {
+        any_set_path = true;
+        if (owned->feedback_alive) {
+          set_silent = false;
+          break;
+        }
+      }
+    }
+    set_silent = set_silent && any_set_path;
+  }
+  if (set_silent) {
+    if (set_silent_since_.IsMinusInfinity()) {
+      set_silent_since_ = now;
+    }
+  } else {
+    set_silent_since_ = Timestamp::MinusInfinity();
+  }
+  const TimeDelta death_after =
+      kFeedbackDeadForRetry +
+      (set_silent ? Ms(config_.feedback_lost_grace_ms) : TimeDelta::Zero());
   for (const auto& owned : paths_) {
     PathRuntime& path = *owned;
     if (path.phase == PathPhase::kRetired) {
@@ -1177,9 +1213,10 @@ void PathController::UpdateMeasurements(Timestamp now) {
     if (!path.feedback_alive) {
       // Wait before declaring a path dead so that one lost report (20% of
       // them are at the acceptance loss rate) does not count as an outage.
+      // A set-wide silence waits longer (see `death_after` above).
       if (path.feedback_lost_at.IsMinusInfinity()) {
         path.feedback_lost_at = now;
-      } else if (now - path.feedback_lost_at > kFeedbackDeadForRetry) {
+      } else if (now - path.feedback_lost_at > death_after) {
         // The death itself is the verdict: record it as the eviction the
         // usage contract reports (kUnreachable), even though selection has
         // usually taken the path out of the active set long before this
