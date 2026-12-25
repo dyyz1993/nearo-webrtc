@@ -597,6 +597,19 @@ class PathController {
     // what the members were delivering, over the step duration. A step
     // that could not emit its share of it never tested the link.
     int64_t padding_asked_bytes = 0;
+    // The total rate the step asked the link to carry (padding plus the
+    // media that was flowing anyway), kbps. The verdict's carried bar
+    // reads the link's peak delivery against 0.9 of it: a step that the
+    // link carried is a measurement of the link, and a step it did not
+    // carry is a refusal - the media on its own cannot carry a verdict,
+    // because it was flowing before the step and flows after it.
+    int64_t ask_kbps = 0;
+    // True when the members were pushing under 90% of the cap when the
+    // step began: the room the step asks into is real but unused, and the
+    // verdict of such a step is about the cap's claim, not about demand.
+    // A queued conclusive step of a demand limited group is the one
+    // verdict that reads the link instead of restoring the cap.
+    bool demand_limited = false;
     // The deepest member queue when the step began: a step that leaves
     // the members' queue far deeper than this did not measure capacity -
     // it measured the buffer behind the link. The bytes came back, but
@@ -715,6 +728,13 @@ class PathController {
   // the most loaded - the moment the shared bottleneck cap has to be set
   // from what got through.
   int LatestAckedKbps(const PathRuntime& path, int window_ms) const;
+  // The delivery rate's peak over sliding `window_ms` windows ending at
+  // every report that arrived inside [from_ms, to_ms], loss compensated
+  // with the path's own random floor. The peak, not the average: the
+  // windows a group probe's own burst shadows read low, and the windows
+  // before the burst took effect read the link - the max is the link.
+  int PeakDeliveredKbps(const PathRuntime& path,
+                        int window_ms, int64_t from_ms, int64_t to_ms) const;
   int SentKbps(const PathRuntime& path, int window_ms, Timestamp now) const;
   // Data rate (probes excluded) the path pushed over `[end_ms - window_ms,
   // end_ms]` of sender time. The sighting windows end where the evidence

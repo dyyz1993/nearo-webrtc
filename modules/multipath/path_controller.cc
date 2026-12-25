@@ -58,6 +58,19 @@ constexpr TimeDelta kCoOveruseMemory = TimeDelta::Seconds(2);
 constexpr double kRttEwmaGain = 0.2;
 constexpr double kJitterGain = 1.0 / 16.0;
 constexpr int kAckedShortMs = 60;
+// What share of a delivered probe step's measurement the estimate keeps.
+// A connect probe's 0.97 is the founding value. A growth step keeps 0.90
+// (M8): the growth step exists to find room above the estimate, and its
+// measurement is taken with the probe's own burst draining behind it -
+// reading it at 97% parks the estimate right on the link, where the next
+// step, the parity burst and the keyframe all fight for the same wire.
+constexpr double kConnectProbeKeepShare = 0.97;
+constexpr double kGrowthProbeKeepShare = 0.90;
+// The delivery window a refused re-ask's verdict reads its peak from (see
+// `PeakDeliveredKbps`): short enough to sit inside the quiet stretch
+// before the step's own burst shadows the reports, long enough to span
+// two reports.
+constexpr int kRefusedReaskWindowMs = 50;
 // The window pair of the overdrive sighting: what the group pushed over
 // 300 ms against what came through over the same 300 ms, aligned for the
 // round trip.
@@ -474,10 +487,12 @@ void PathController::EvaluateProbeStep(PathRuntime& path, Timestamp now) {
   const bool delivered = capacity_kbps >=
                          config_.probe_success_ratio * path.probe_rate_kbps;
   if (delivered) {
-    const int grown =
-        std::max(path.capacity_kbps,
-                 std::min(config_.path_rate_ceiling_kbps,
-                          static_cast<int>(capacity_kbps * 0.97)));
+    const int grown = std::max(
+        path.capacity_kbps,
+        std::min(config_.path_rate_ceiling_kbps,
+                 static_cast<int>(capacity_kbps *
+                                  (path.connect_probe ? kConnectProbeKeepShare
+                                                      : kGrowthProbeKeepShare))));
     TraceEstimate(path.id, "probe-ok", path.capacity_kbps, grown, now, path.queue_delay_ms, path.loss_ratio);
     path.capacity_kbps = grown;
     path.known_capacity_kbps = path.capacity_kbps;
@@ -820,6 +835,42 @@ int PathController::LatestAckedKbps(const PathRuntime& path,
   const double bytes =
       ReceivedBytesAt(path, end_ms) - ReceivedBytesAt(path, end_ms - window_ms);
   return static_cast<int>(std::max(0.0, bytes) * 8 / window_ms);
+}
+
+int PathController::PeakDeliveredKbps(const PathRuntime& path,
+                                      int window_ms, int64_t from_ms,
+                                      int64_t to_ms) const {
+  if (path.reports.empty() || window_ms <= 0) {
+    return 0;
+  }
+  // Loss compensation uses the path's own random floor: a link that loses
+  // 20% for reasons of its own delivers 80% of what it carries, and the
+  // floor is the part of the loss that is not congestion.
+  const double loss_compensation =
+      1.0 / (1.0 - std::clamp(path.random_loss_floor, 0.0, 0.5));
+  int peak = 0;
+  int64_t previous_time = -1;
+  for (const ReportSnapshot& report : path.reports) {
+    const bool in_window =
+        report.time_ms >= from_ms && report.time_ms <= to_ms;
+    // A window ending at this report interpolates between it and the
+    // report before it. A gap under twice the window interpolates
+    // honestly; one over it does not - the linear read between two
+    // samples a queue apart turns a stalled report stream into a
+    // delivery of megabits. Skip the windows a gap poisons.
+    const bool poisoned =
+        previous_time >= 0 && report.time_ms - previous_time > 2 * window_ms;
+    previous_time = report.time_ms;
+    if (!in_window || poisoned) {
+      continue;
+    }
+    const double bytes = ReceivedBytesAt(path, report.time_ms) -
+                         ReceivedBytesAt(path, report.time_ms - window_ms);
+    const int kbps = static_cast<int>(std::max(0.0, bytes) * 8 / window_ms *
+                                      loss_compensation);
+    peak = std::max(peak, kbps);
+  }
+  return peak;
 }
 
 int PathController::SentKbps(const PathRuntime& path,
@@ -1483,28 +1534,12 @@ void PathController::StartGroupProbe(Timestamp now) {
     next_group_probe_not_before_ = MsAfter(now, config_.probe_cooldown_ms);
     return;
   }
-  // The cap the group may ask past: its lease's quota sum, when it has
-  // one. A cap that already sits there is not wrong about the link -
-  // the lease is the limit - and re-asking every cooldown only pushed
-  // padding nobody was allowed to carry. Re-check after a recheck
-  // period instead (the lease, the set or the demand may have moved).
-  int64_t ceiling = kMaxGroupCapKbps;
-  const auto quota_sum = group_quota_sum.find(root);
-  if (unlimited_groups.count(root) == 0 && quota_sum != group_quota_sum.end() &&
-      quota_sum->second > 0) {
-    ceiling = std::min(ceiling, quota_sum->second);
-  }
-  if (cap->second >= ceiling) {
-    next_group_probe_not_before_ = MsAfter(now, config_.ceiling_recheck_ms);
-    ++estimate_counters_.demand_cap_waits;
-    RTC_LOG(LS_VERBOSE) << "GPROBE root " << root
-                        << " unissued at_ceiling cap=" << cap->second
-                        << " ceiling=" << ceiling;
-    return;
-  }
-  // A cap the members do not push against is re-asked slowly: the room
-  // is real but unused, and a step per cooldown is a burst at the raised
-  // rate sixteen times a second on the link the steps ride on.
+  // Whether the members are pushing against the cap. Read before the
+  // ceiling gate: a demand limited group parked at the safety ceiling is
+  // exactly the state a link change leaves behind - the cap is at a bound
+  // nobody tested and the media cannot unstick it - and it is the one
+  // state that has to keep asking.
+  bool demand_limited = false;
   {
     int64_t pushed_now = 0;
     for (const auto& owned : paths_) {
@@ -1514,11 +1549,43 @@ void PathController::StartGroupProbe(Timestamp now) {
         pushed_now += owned->sent_kbps;
       }
     }
-    if (pushed_now < static_cast<int64_t>(0.90 * static_cast<double>(cap->second))) {
-      next_group_probe_not_before_ =
-          MsAfter(now, config_.demand_cap_recheck_ms);
+    demand_limited =
+        pushed_now < static_cast<int64_t>(0.90 * static_cast<double>(cap->second));
+    if (demand_limited) {
       ++estimate_counters_.demand_cap_waits;
     }
+  }
+  // The cap the group may ask past: its lease's quota sum, when it has
+  // one. A cap that already sits there is not wrong about the link -
+  // the lease is the limit - and re-asking every cooldown only pushed
+  // padding nobody was allowed to carry. Re-check after a recheck
+  // period instead (the lease, the set or the demand may have moved).
+  // The safety ceiling (`kMaxGroupCapKbps`) is different: it is a bound
+  // on the ask, not evidence about the link, and a demand limited group
+  // sitting at it keeps asking (throttled to the recheck period) - the
+  // media cannot shrink the cap on its own, and only a step the link
+  // refuses can.
+  int64_t ceiling = kMaxGroupCapKbps;
+  const auto quota_sum = group_quota_sum.find(root);
+  const bool quota_ceiling =
+      unlimited_groups.count(root) == 0 && quota_sum != group_quota_sum.end() &&
+      quota_sum->second > 0;
+  if (quota_ceiling) {
+    ceiling = std::min(ceiling, quota_sum->second);
+  }
+  if (cap->second >= ceiling && (quota_ceiling || !demand_limited)) {
+    next_group_probe_not_before_ = MsAfter(now, config_.ceiling_recheck_ms);
+    RTC_LOG(LS_VERBOSE) << "GPROBE root " << root
+                        << " unissued at_ceiling cap=" << cap->second
+                        << " ceiling=" << ceiling;
+    return;
+  }
+  // A cap the members do not push against is re-asked slowly: the room
+  // is real but unused, and a step per cooldown is a burst at the raised
+  // rate sixteen times a second on the link the steps ride on.
+  if (demand_limited) {
+    next_group_probe_not_before_ =
+        MsAfter(now, config_.demand_cap_recheck_ms);
   }
   GroupProbe probe;
   probe.root = root;
@@ -1567,17 +1634,28 @@ void PathController::StartGroupProbe(Timestamp now) {
       1000, static_cast<int64_t>(probe.delivered_kbps_before *
                                  config_.group_probe_step_percent / 100));
   step = std::min(step, ceiling - static_cast<int64_t>(cap->second));
-  // The padding the step asks for: the room between the raised cap and
-  // what the members were delivering, over the step's duration. This is
-  // what the verdict's conclusiveness is judged on - media has priority
-  // over padding in the scheduler, so a demand limited group emits only
-  // the share of this its media left over.
-  probe.padding_asked_bytes = std::max<int64_t>(
-      0, (static_cast<int64_t>(cap->second) + step - probe.delivered_kbps_before)) *
-      duration_ms / 8;
   cap->second = static_cast<int>(
       std::min<int64_t>(static_cast<int64_t>(cap->second) + step,
                         kMaxGroupCapKbps));
+  // The padding the step asks for: what the step wants to see the link
+  // carry beyond the media that is flowing anyway, over the step's
+  // duration. The ask is the raised cap bounded by roughly twice the
+  // delivery plus a floor - enough above the push to test the room the
+  // cap claims, but no longer the (cap - delivery) fill that pushed
+  // several hundred kilobytes into a link a fraction that size in one
+  // step. A link the ask fits answers "carried"; a link it does not fit
+  // queues and the verdict reads what got through instead. This is what
+  // the verdict's conclusiveness is judged on - media has priority over
+  // padding in the scheduler, so a demand limited group emits only the
+  // share of this its media left over.
+  const int64_t ask_kbps = std::min<int64_t>(
+      cap->second, std::max<int64_t>(10000,
+                                     2 * probe.delivered_kbps_before + 10000));
+  probe.padding_asked_bytes =
+      std::max<int64_t>(0, ask_kbps - probe.delivered_kbps_before) *
+      duration_ms / 8;
+  probe.ask_kbps = ask_kbps;
+  probe.demand_limited = demand_limited;
   group_probe_ = probe;
   // The probe's own members are exempt from their burst's delay evidence
   // until the echoes of the step have had the time to come back.
@@ -1613,24 +1691,12 @@ void PathController::EvaluateGroupProbe(Timestamp now) {
     delivered_rise += ReceivedBytesAt(*member, probe.eval_at.ms()) -
                       ReceivedBytesAt(*member, probe.start.ms());
   }
-  // Of the bytes the group pushed while the step was up, the ones in the
-  // last stretch of the window are still on the wire or in the queue when
-  // the verdict falls: they arrive one way delay and a queue later. The
-  // expectation is scaled to the share that could have made it back.
-  const int64_t window_ms =
-      std::max<int64_t>(1, (probe.eval_at - probe.start).ms());
-  int64_t lag_ms = 0;
-  for (const auto& owned : paths_) {
-    if (owned->phase == PathPhase::kActive &&
-        GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned))) == probe.root) {
-      lag_ms = std::max<int64_t>(lag_ms, RttMs(*owned) / 2 + owned->queue_delay_ms);
-    }
-  }
-  const double expected_share =
-      std::max(0.4, 1.0 - static_cast<double>(lag_ms) / window_ms);
-  const bool carried =
-      sent_rise > 0 && delivered_rise >= config_.probe_success_ratio *
-                                               expected_share * sent_rise;
+  // The old verdict - the window's delivered share of what was pushed, a
+  // share scaled by how much of the window could plausibly have made it
+  // back - is gone. The verdict itself is the link's peak delivery
+  // against the ask (below): a window where the media dominates the
+  // bytes "carries" every step the media survives, and that verdict is
+  // what let the climb rebuild a cap a refused write had just cut.
   // Conclusiveness first: the step only tests the link through its
   // padding, and the scheduler gives media priority over padding. On a
   // demand limited group - the media fills the paths the cap was going
@@ -1670,6 +1736,29 @@ void PathController::EvaluateGroupProbe(Timestamp now) {
           static_cast<double>(probe.padding_asked_bytes));
   const bool queued = queue_delay_now - probe.queue_delay_before_ms >
                       kGroupProbeQueueGrowthMs;
+  // What the link delivered while the step was up: the peak of sliding
+  // 50 ms windows ending at the reports of the step's window. The peak,
+  // not the average: the windows the step's own burst shadows read low,
+  // and the windows before the burst took effect read the link - the max
+  // is the link. Every verdict below reads this.
+  int64_t peak = 0;
+  for (const auto& [index, probe_at_start] : probe.probe_before) {
+    PathRuntime* member = paths_[index].get();
+    if (member->phase == PathPhase::kActive &&
+        GroupRoot(group_parent_, static_cast<int>(index)) == probe.root) {
+      peak += PeakDeliveredKbps(*member, kRefusedReaskWindowMs,
+                                probe.start.ms(), now.ms());
+    }
+  }
+  // A step the link carried, judged by the link itself: the peak delivery
+  // reached 0.9 of the ask. The media on its own cannot carry the verdict
+  // (it was flowing before the step and flows after it), so a verdict
+  // read out of sent-against-delivered over the whole window reads the
+  // media's own delivery and "carries" every step, including one the link
+  // refused - the climb that follows then rebuilds the cap the write had
+  // just corrected, and the two loop.
+  const bool carried = conclusive && !queued &&
+            peak >= static_cast<int64_t>(0.90 * static_cast<double>(probe.ask_kbps));
   if (queued) {
     ++estimate_counters_.group_probes_unissued;
     RTC_LOG(LS_VERBOSE) << "GPROBE root " << probe.root
@@ -1677,6 +1766,67 @@ void PathController::EvaluateGroupProbe(Timestamp now) {
                         << "->" << queue_delay_now
                         << " padding=" << padding_sent
                         << " asked=" << probe.padding_asked_bytes;
+  }
+  // A demand limited re-ask whose padding went out and whose queue the
+  // link could not drain is a conclusion, not a non-answer: the step
+  // asked past the link and the link said so by queueing. The members
+  // were not pushing against the cap, so nothing of theirs competes with
+  // the answer - what the link delivered while the step was up is what
+  // the link carries, and the cap is written from its peak at the shared
+  // bottleneck's headroom - the same write a saturated sighting makes,
+  // for the same reason: the delivery understates a link a queue just
+  // drained, and the encoder target spends the cap minus its own margin,
+  // so the wire settles a few percent under the link instead of right on
+  // it. Writing 0.9 of the peak instead parked the cap at 0.72x the link,
+  // and the 1440p and 4k budgets - priced from the cap - fell a few
+  // percent short of their rungs for good. This is the correction that
+  // does not wait for a loss window to fill: the ask went out, the answer
+  // came back, the cap moves - down when the link shrank under the
+  // claim, and up when the claim was sitting below a link the ask only
+  // now tested. (A carried verdict never gets here: a step the link
+  // carried does not queue.) There is no cap-relative dead zone on
+  // purpose: one that refuses writes within 20% of the claim pins the
+  // cap below 1.125x the link forever. What keeps this from oscillating
+  // instead: the written value is the link's own delivery, the carried
+  // keep-the-raise lands on the same side of the pin, and the re-ask
+  // after a write waits the recheck period, so the ladder reads a stable
+  // budget rather than a per-step verdict.
+  if (conclusive && queued && probe.demand_limited && peak > 0) {
+    ++estimate_counters_.group_probes_refused;
+    const int64_t refused = static_cast<int64_t>(
+        config_.bottleneck_cap_headroom * static_cast<double>(peak));
+    // The ceiling of a group cap is the group's own bound, not the per
+    // path one: a link of 15000 delivers its peak through two members
+    // and the cap prices 16500.
+    cap->second = static_cast<int>(std::clamp<int64_t>(
+        refused, BackoffFloorKbps(), kMaxGroupCapKbps));
+    group_cap_written_at_.insert_or_assign(probe.root, now);
+    group_cap_unproven_.erase(probe.root);
+    ++estimate_counters_.cap_writes_refused_reask;
+    // A write that moved the cap is a correction in progress: re-ask at
+    // the probe cooldown, so the next slot goes to the next group still
+    // claiming room on this link - a cut of a set in several bottleneck
+    // groups is corrected one probe per group, and a recheck period
+    // between them would stretch the whole correction past the switch
+    // budget. A write that re-banked the cap it started from (within
+    // five percent of it - the read noise of a saturated link) is the
+    // pin answering the same question with the same number - the group
+    // is converged, and probing it every cooldown is a burst on the
+    // link every couple of hundred milliseconds that costs the display
+    // its continuity for nothing: wait the recheck period.
+    const bool settled =
+        std::abs(static_cast<int64_t>(cap->second) -
+                 static_cast<int64_t>(probe.cap_before_kbps)) *
+            20 <=
+        static_cast<int64_t>(probe.cap_before_kbps);
+    next_group_probe_not_before_ =
+        MsAfter(now, settled ? config_.demand_cap_recheck_ms
+                             : config_.probe_cooldown_ms);
+    RTC_LOG(LS_VERBOSE) << "EST group " << probe.root << " cap "
+                        << probe.cap_before_kbps << "->" << cap->second
+                        << " refused-reask peak=" << peak
+                        << " pushed=" << sent_rise;
+    return;
   }
   if (!conclusive || queued) {
     ++estimate_counters_.group_probes_unissued;
@@ -1703,6 +1853,26 @@ void PathController::EvaluateGroupProbe(Timestamp now) {
   if (carried) {
     ++estimate_counters_.group_probes_carried;
     group_probe_failures_[probe.root] = 0;
+    // The link carried the ask, and the delivery it demonstrated while
+    // doing so is a measurement of the link: the cap is written from it
+    // at the shared bottleneck's headroom - the same semantics a
+    // saturated sighting writes, for the same reason (the delivery
+    // understates a link a queue just drained, and the encoder target
+    // spends the headroom minus its own margin, so the wire settles just
+    // under the link). Without the write a carried step only keeps its
+    // small `step` raise, and the honest cap the refused writes leave
+    // behind can never be climbed out of: the next rung's budget prices
+    // from the cap, and the rung needs the headroom to be affordable at
+    // all.
+    const int64_t proven = static_cast<int64_t>(
+        config_.bottleneck_cap_headroom * static_cast<double>(peak));
+    const int64_t raised = std::max<int64_t>(cap->second, proven);
+    if (raised != cap->second) {
+      cap->second = static_cast<int>(std::clamp<int64_t>(
+          raised, BackoffFloorKbps(), kMaxGroupCapKbps));
+      group_cap_written_at_.insert_or_assign(probe.root, now);
+      group_cap_unproven_.erase(probe.root);
+    }
     // A carried step proves what its members pushed - no more. When the
     // step's push did not reach the raised cap (media priority in the
     // scheduler), the excess it raised is still an ask the wire never
@@ -1714,6 +1884,8 @@ void PathController::EvaluateGroupProbe(Timestamp now) {
                       << (carried ? " carried" : " failed")
                       << " sent=" << sent_rise
                       << " delivered=" << static_cast<int64_t>(delivered_rise)
+                      << " peak=" << peak
+                      << " ask=" << probe.ask_kbps
                       << " padding=" << padding_sent
                       << " asked=" << probe.padding_asked_bytes
                       << " cap_before=" << probe.cap_before_kbps
@@ -1738,6 +1910,16 @@ void PathController::EvaluateGroupProbe(Timestamp now) {
             BackoffFloorKbps(), config_.path_rate_ceiling_kbps);
         owned->known_capacity_kbps = owned->capacity_kbps;
       }
+    }
+    // A demand limited group nobody is asking for more room from re-asks
+    // at the recheck period, not back to back: its step proved the room
+    // was real, and there is no next rung to buy with it. A group the
+    // quality policy is looking through (`bandwidth_limited`) keeps the
+    // back to back cadence - that chain is what climbs to the next rung's
+    // requirement inside the switch budget.
+    if (probe.demand_limited && !quality_.bandwidth_limited()) {
+      next_group_probe_not_before_ =
+          MsAfter(now, config_.demand_cap_recheck_ms);
     }
     return;  // The link took the step; the raised cap stays.
   }
