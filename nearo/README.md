@@ -151,3 +151,15 @@ The shaper holds no kernel state; stopping it is the whole cleanup.
    abnormal.
 4. `GET /v1/stats` is the operator's view: sessions, leases, and per path
    byte and loss counters.
+
+## Link changes (round 5)
+
+- The shared-bottleneck cap is now maintained by asking: a bounded probe
+  ask either fits the link ("carried", the raise stays) or the link
+  queues it and the verdict writes the cap from the link's peak delivery
+  (`refused-reask` in the verbose trace, `cap_writes_refused_reask` in
+  `estimate_counters`). A link that shrinks is corrected without waiting
+  for a loss window.
+- When every path goes silent at once (a blink), the death verdict waits
+  `feedback_lost_grace_ms` (1 s) longer; the paths keep their capacities
+  and come back without a handshake when the echoes return.

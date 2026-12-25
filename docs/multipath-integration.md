@@ -430,3 +430,26 @@ session->Stop();           // 停掉全部周期工作，之后不再收包
 | `LeaseRequest`、`LeaseResponse`、`LeasedPath`、`LeasePathKind`、`LeaseEndpointRole`、`LeaseValidity`、`ValidateLeaseResponse`、`UsageReport`、`UsagePathReport`、`UsageCounters`、`EvictionCause`、`EvictionCauseToString`、`EvictionCauseFromString` | `lease_types.h` |
 | `UsageTracker` | `usage_tracker.h` |
 | `FakeLeaseServer`（仅测试） | `testing/fake_lease_server.h` |
+
+## 11. 链路变化时的行为（M8 轮）
+
+**估计侧：先问再动。** 共享瓶颈组的 cap 由组探测的判决维护。探测的要价有界
+（抬升后的 cap 与「约 2×当前推送 + 10 Mbps」取小），所以一次探测在健康链路上
+是「carried」（cap 保留抬升），在缩水的链路上是「queued」——链路把要价拒绝了，
+判决读探测窗口内链路的峰值送达（`PeakDeliveredKbps`，50 ms 滑窗、跳过报告间隔
+污染的窗口），按共享瓶颈的余量系数（1.10，与 saturated sighting 同语义）写回
+cap。`estimate_counters.cap_writes_refused_reask` / `group_probes_refused`
+是它的证据链；verbose 日志里是 `refused-reask` 行。已收敛的钉点（写入重复原值）
+回到 `demand_cap_recheck_ms`（500 ms）的复问节奏；纠正中的组按探测冷却轮转。
+需求受限的组停在安全天花板（`kMaxGroupCapKbps`）上时继续按 500 ms 复问——
+天花板是对要价的界，不是链路的证据。租约天花板照旧封嘴。
+
+**会话侧：全集合静默得宽限。** 全部路径在同一窗口内失去反馈是网络闪断，不是
+路径死亡：判死等待 `feedback_lost_grace_ms`（默认 1000 ms）在常规定时之上。
+宽限期间路径保留相位、容量估计和组 cap，ping 以空闲间隔继续发；回声一回来，
+下一个控制拍重新选中，不握手。超过宽限的断连走完整的驱逐 + 重握手路径。
+
+**质量侧不变。** 阶梯、health hold、fps 保护都保持 r4 的行为。链路收缩的纠正
+现在是探测判决直接写 cap（不丢包也纠正），预算环跟在后面降档；链路扩张时
+carried 判决保留抬升、峰值送达按余量写入，升档时间在诚实 cap 下约为
+1.0-1.4 s（1500 ms 门槛内）。
