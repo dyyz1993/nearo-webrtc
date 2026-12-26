@@ -2575,6 +2575,228 @@ TEST(QualityControllerTest, ReceiveHealthRecoveryNeedsTheLongDwell) {
   EXPECT_EQ(target.resolution, VideoResolution::k1440p);
 }
 
+// Two episodes of a 4k death. The budget that was on the wire when the
+// picture died paid for 4k; once the budget itself has fallen under the 4k
+// need, the bandwidth ladder is the gate that keeps the rung unclimbed, and
+// the hold releases early instead of sitting out the full dwell. This is
+// what keeps a startup collapse (a rich startup estimate that dies on the
+// shared link it summed over) from pinning the ladder for 8 s.
+TEST(QualityControllerTest, HealthHoldYieldsToABudgetThatExplainsIt) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  // Climb to 4k healthy, then let the picture die twice: 4k -> 1440p ->
+  // 1080p, hold on, the lost rung of the episode is 4k.
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 5; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (const VideoResolution expected :
+       {VideoResolution::k1440p, VideoResolution::k1080p}) {
+    for (int i = 0; i < 4; ++i) {
+      controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+      now += TimeDelta::Millis(100);
+    }
+    now += TimeDelta::Millis(100);
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+    ASSERT_EQ(controller.target().resolution, expected);
+  }
+  EXPECT_TRUE(controller.health_hold());
+
+  // Healthy again, but the budget collapsed with the picture: 10000 of
+  // usable is 8000 of media budget, far under the 25000 the 4k rung needs.
+  // The hold releases after its short release dwell, not anywhere near
+  // the 8 s.
+  int ticks_to_release = 0;
+  while (controller.health_hold() && ticks_to_release < 80) {
+    controller.Update(10000, 0, now, HealthAt(1.0, 0, 1.0));
+    ++ticks_to_release;
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_FALSE(controller.health_hold()) << "hold never released";
+  // First tick starts the count, the release dwell is 500 ms: six ticks.
+  EXPECT_LE(ticks_to_release, 7) << "released late";
+  EXPECT_LE(ticks_to_release * 100, 8000);
+
+  // The budget cannot pay for what was lost, so the ladder stays where it
+  // is: 8000 is 1080p room (4500), not 1440p room (12000), and no 4k.
+  for (int i = 0; i < 10; ++i) {
+    controller.Update(10000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+    EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  }
+  // The wire widens again and the ladder climbs on its own dwell: the
+  // hold is really gone, not merely quiet.
+  for (int i = 0; i < 6; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+}
+
+// The mirror case: the budget still pays for the rung the episode lost.
+// Nothing has changed about the wire the rung died on, so the hold sits
+// for the full recovery dwell - the early release must not loosen the
+// protection exactly where it matters.
+TEST(QualityControllerTest, HoldStaysWhileTheBudgetStillPaysTheLostRung) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 5; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (int i = 0; i < 4; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+  }
+  now += TimeDelta::Millis(100);
+  controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+  now += TimeDelta::Millis(100);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  EXPECT_TRUE(controller.health_hold());
+
+  // Healthy again at the same rich budget (32000 of media budget against
+  // the 25000 the lost 4k rung needs): the hold releases only when the
+  // 8 s dwell completes - 80 ticks of health is 7.9 s, one short.
+  for (int i = 0; i < 80; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    EXPECT_TRUE(controller.health_hold()) << "released early at "
+                                          << now.ms();
+    now += TimeDelta::Millis(100);
+  }
+  controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+  EXPECT_FALSE(controller.health_hold());
+}
+
+// The early release needs health AND budget continuously; either one
+// failing for a tick restarts the count.
+TEST(QualityControllerTest, ReleaseNeedsContinuousHealthAndBudget) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 5; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (const VideoResolution expected :
+       {VideoResolution::k1440p, VideoResolution::k1080p}) {
+    for (int i = 0; i < 4; ++i) {
+      controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+      now += TimeDelta::Millis(100);
+    }
+    now += TimeDelta::Millis(100);
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+    ASSERT_EQ(controller.target().resolution, expected);
+  }
+  EXPECT_TRUE(controller.health_hold());
+
+  // Four clean ticks at the collapsed budget, then one sick tick: the
+  // release count restarts, so the next four clean ticks must not release
+  // (they only reach 400 ms of the 500).
+  const auto clean = [&]() {
+    controller.Update(10000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  };
+  for (int i = 0; i < 4; ++i) {
+    clean();
+  }
+  controller.Update(10000, 0, now, HealthAt(1.0, 0, 0.2));  // Sick.
+  now += TimeDelta::Millis(100);
+  for (int i = 0; i < 4; ++i) {
+    clean();
+    EXPECT_TRUE(controller.health_hold()) << "released after an "
+                                             "interrupted run";
+  }
+  // The budget pays for the lost rung again: rich ticks push the filtered
+  // budget over the 4k need (25000) within a few ticks, and while it pays,
+  // the release count stays reset. A single rich tick cannot - the filter
+  // gets there over ~3 ticks - so start this segment from a fresh count.
+  controller.Update(10000, 0, now, HealthAt(1.0, 0, 0.2));  // Sick: resets.
+  now += TimeDelta::Millis(100);
+  for (int i = 0; i < 6 && controller.filtered_budget_kbps() < 25000; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_GE(controller.filtered_budget_kbps(), 25000);
+  controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+  now += TimeDelta::Millis(100);
+  for (int i = 0; i < 4; ++i) {
+    clean();
+    EXPECT_TRUE(controller.health_hold()) << "released while the budget "
+                                             "paid for the lost rung";
+  }
+  // Continuous from here: the first clean tick is back under the need
+  // (the filter answers within one tick) and starts the count; the six
+  // clean ticks of this tail - the four above are part of the same count
+  // - reach the 500 ms release dwell at the sixth.
+  clean();
+  EXPECT_TRUE(controller.health_hold()) << "released early at "
+                                        << now.ms();
+  clean();
+  EXPECT_FALSE(controller.health_hold());
+}
+
+// The release prices the budget against the highest rung of the episode,
+// not the one it landed on: a budget between the 1440p need and the 4k
+// need releases the hold only because the rung it lost was 4k.
+TEST(QualityControllerTest, LostRungIsTheTopOfTheEpisode) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 5; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (const VideoResolution expected :
+       {VideoResolution::k1440p, VideoResolution::k1080p}) {
+    for (int i = 0; i < 4; ++i) {
+      controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+      now += TimeDelta::Millis(100);
+    }
+    now += TimeDelta::Millis(100);
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+    ASSERT_EQ(controller.target().resolution, expected);
+  }
+  EXPECT_TRUE(controller.health_hold());
+
+  // 16000 of media budget: under the 4k need (25000), over the 1440p need
+  // (12000) and over the 1080p need (4500). The hold releases because the
+  // episode's top rung was 4k - against the rung it landed on the budget
+  // would pay and the hold would stay.
+  int ticks_to_release = 0;
+  while (controller.health_hold() && ticks_to_release < 80) {
+    controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+    ++ticks_to_release;
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_FALSE(controller.health_hold()) << "hold never released";
+  EXPECT_LE(ticks_to_release, 7) << "released late";
+
+  // The budget pays for 1440p: the ladder climbs there, on its own dwell,
+  // and stops under the 4k the budget cannot pay for.
+  for (int i = 0; i < 4; ++i) {
+    controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+}
+
 TEST(QualityControllerTest, HealthyStreamNeverDowngrades) {
   QualityController controller;
   Timestamp now = Timestamp::Millis(0);
@@ -3193,6 +3415,86 @@ TEST(PathReassemblerTest, ReceiveHealthShareTracksWindowRunAndSlide) {
   EXPECT_EQ(health.window_incomplete, 0u);
   EXPECT_DOUBLE_EQ(health.health_share, 1.0);
   EXPECT_EQ(health.incomplete_run, 2u);
+}
+
+// The dead gap watchdog: a released gap that RTX has not filled within the
+// timeout asks for a key frame - once per gap, not while the frames behind
+// it keep coming out with the same hole. A gap that fills in time never
+// fires.
+TEST(PathReassemblerTest, DeadGapAsksForAKeyFrame) {
+  ReassemblerConfig config;
+  config.frame_hold_ms = 60;
+  config.dead_gap_timeout_ms = 300;
+  ReassemblyRig rig(config);
+  std::vector<std::pair<uint32_t, int64_t>> fired;
+  rig.reassembler().set_dead_gap_callback(
+      [&fired](uint32_t sequence, Timestamp now) {
+        fired.emplace_back(sequence, now.ms());
+      });
+
+  // Frame 1 complete, so the release point starts ahead of the gap frame.
+  {
+    const uint32_t ts = 1000;
+    rig.reassembler().OnMediaPacket(MakeRtpPacket(0, ts, false, 1200),
+                                    Timestamp::Millis(800));
+    rig.reassembler().OnMediaPacket(MakeRtpPacket(1, ts, false, 1200),
+                                    Timestamp::Millis(801));
+    rig.reassembler().OnMediaPacket(MakeRtpPacket(2, ts, true, 700),
+                                    Timestamp::Millis(802));
+  }
+
+  // Frame 2: its middle packet is lost, no parity. The hold releases the
+  // frame with a hole at 1061; the gap is sequence 4.
+  const uint32_t ts2 = 4000;
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(3, ts2, false, 1200),
+                                  Timestamp::Millis(1000));
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(5, ts2, true, 700),
+                                  Timestamp::Millis(1002));
+  rig.reassembler().Pump(Timestamp::Millis(1061));
+  ASSERT_EQ(rig.reassembler().stats().frames_incomplete, 1u);
+  EXPECT_EQ(rig.reassembler().stats().open_gaps, 1u);
+
+  // A pump inside the timeout (the gap was released at 1061, the window
+  // runs to 1361): nothing fires yet.
+  rig.reassembler().Pump(Timestamp::Millis(1300));
+  EXPECT_TRUE(fired.empty());
+
+  // The timeout passes: one fire for the one gap, and it does not repeat -
+  // not on the next pump, and not while the later frames keep coming out.
+  rig.reassembler().Pump(Timestamp::Millis(1400));
+  ASSERT_EQ(fired.size(), 1u);
+  EXPECT_EQ(fired[0].first, 4u);
+  EXPECT_EQ(fired[0].second, 1400);
+  rig.reassembler().Pump(Timestamp::Millis(1500));
+  EXPECT_EQ(fired.size(), 1u);
+  EXPECT_EQ(rig.reassembler().stats().dead_gaps, 1u);
+
+  // RTX fills the (already fired) hole inside a later gap's window: a
+  // second gap that fills in time never fires.
+  const uint32_t ts3 = 7000;
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(6, ts3, false, 1200),
+                                  Timestamp::Millis(3000));
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(8, ts3, true, 700),
+                                  Timestamp::Millis(3002));
+  rig.reassembler().Pump(Timestamp::Millis(3061));  // Releases with a gap (7).
+  EXPECT_EQ(rig.reassembler().stats().open_gaps, 1u);
+  rig.reassembler().OnRtxFilled(7);
+  EXPECT_EQ(rig.reassembler().stats().open_gaps, 0u);
+  rig.reassembler().Pump(Timestamp::Millis(3500));
+  EXPECT_EQ(fired.size(), 1u);
+
+  // A very late original of a dead gap closes it the same way.
+  const uint32_t ts4 = 10000;
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(9, ts4, false, 1200),
+                                  Timestamp::Millis(4000));
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(11, ts4, true, 700),
+                                  Timestamp::Millis(4002));
+  rig.reassembler().Pump(Timestamp::Millis(4061));  // Releases with a gap (10).
+  EXPECT_EQ(rig.reassembler().stats().open_gaps, 1u);
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(10, ts4, false, 1200),
+                                  Timestamp::Millis(4100));
+  EXPECT_EQ(rig.reassembler().stats().open_gaps, 0u);
+  EXPECT_EQ(fired.size(), 1u);
 }
 
 // ---------------------------------------------------------------------------
@@ -4133,6 +4435,48 @@ TEST(PathControllerSharedOverloadTest, DeliveryLossCutsAQuietGroupsCap) {
 
 // A group probe whose padding never goes out has no verdict: the cap is
 // restored, the group stays, and nothing counts as a failure.
+// The first shared overload of an unproven cap, overdriven: the members
+// push far more than the wire carries (the startup that sums ten honest
+// per path estimates over one shared uplink). The quiet merge would keep
+// the shaped sum - a bound nothing ever tested - and the overload pools
+// in a queue the cap never sees. The overdrive sighting writes the cap
+// from what came through instead.
+TEST(PathControllerSharedOverloadTest,
+     OverdrivenFirstSightingWritesTheDelivery) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 9700);
+  h.AddCandidate("b", false, 9700);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  // Push 6000 per member, deliver 1500 (the fixture feeds both paths
+  // from shared counters, so the windows read a push of 12000 against a
+  // delivery of 6000 - twice over the 1.5x ratio). Delay only - a lossy
+  // first sighting is the delivery-loss sighting's business, and its
+  // counter is a different one. The media flows for 600 ms before the
+  // overload starts, which is what the real startup looks like too: the
+  // sighting windows are full when the first shared congestion fires.
+  h.sent_kbps_ = 6000;
+  h.data_kbps_ = 1500;
+  h.Advance(h.now_ms() + 600);
+  // The first joint congested tick reads full windows: the overdrive
+  // sighting writes the delivery instead of the quiet merge keeping the
+  // shaped sum.
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 300);
+  // The cap is 1.1x of what came through (2 x 3000 x 1.1 = 6600), not
+  // the shaped 19400 and not 1.1x of the pushed 12000.
+  EXPECT_NEAR(GroupRateSum(h), 6600, 350)
+      << "the overdriven sighting kept the shaped sum or wrote the push";
+  EXPECT_EQ(h.controller().estimate_counters().cap_writes_overdrive, 1u);
+  // The cap is proven now: more overload sightings do not rewrite it
+  // (and the counter does not grow).
+  DelayEcho(h, {"a", "b"}, 300);
+  h.Advance(h.now_ms() + 300);
+  EXPECT_EQ(h.controller().estimate_counters().cap_writes_overdrive, 1u);
+}
+
 TEST(PathControllerSharedOverloadTest, UnissuedStepIsInconclusive) {
   ControllerHarness h(PathControllerConfig{});
   h.AddCandidate("a");

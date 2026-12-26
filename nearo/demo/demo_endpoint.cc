@@ -519,6 +519,9 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
   session_config.queue = queue.get();
   session_config.field_trials = &env.field_trials();
   session_config.rtp_extensions = &rtp_extensions;
+  // The receive stream does not exist yet; the dead gap rescue reads this
+  // pointer on the session queue, which is also where it gets set.
+  VideoReceiveStreamInterface* recv_stream = nullptr;
   if (sender) {
     session_config.send_media_ssrc = kMediaSsrc;
     session_config.send_media_payload_type = kMediaPayloadType;
@@ -530,6 +533,14 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
   } else {
     session_config.receive_media_ssrc = kMediaSsrc;
     session_config.receive_media_payload_type = kMediaPayloadType;
+    // Dead gap rescue: a released gap the RTX path never filled asks the
+    // sender for a key frame (rate limited inside the session). The PLI
+    // this produces goes out through the deferred RTCP transport below.
+    session_config.request_key_frame = [&recv_stream]() {
+      if (recv_stream != nullptr) {
+        recv_stream->GenerateKeyFrame();
+      }
+    };
   }
   session_config.link = network.link();
   auto session =
@@ -620,7 +631,6 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
   std::unique_ptr<StatsSink> display;
   std::unique_ptr<DeferredRtcpTransport> rtcp_transport;
   VideoSendStream* send_stream = nullptr;
-  VideoReceiveStreamInterface* recv_stream = nullptr;
   RepeatingTaskHandle capture_task_;
   int applied_width = 1280;
   int applied_height = 720;

@@ -171,6 +171,17 @@ struct PathControllerConfig {
   // writes the cap from the delivery even when the group was not
   // pushing at its cap.
   double group_delivery_loss = 0.15;
+  // Overdrive sighting (first shared overload of an unproven cap): when
+  // the group pushed this many times what came through over the sighting
+  // windows, the members are pushing into a queue the link cannot drain -
+  // the per path estimates were never tested against the shared link -
+  // and the cap is written from the delivery instead of keeping what the
+  // members were shaped to. Without it a startup that sums ten honest
+  // per path estimates over one 9 Mbps uplink merges with a quiet first
+  // sighting (no loss yet, the queue takes the overload), keeps a 36
+  // Mbps cap, walks the ladder into 4k, and the collapse that follows
+  // costs the picture and then the health hold's whole recovery dwell.
+  double group_overdrive_ratio = 1.5;
   // A group probe that could not emit this share of the padding it
   // asked for never reached the link: the step is inconclusive, the cap
   // is restored and the probe retries after its cooldown. This is the
@@ -188,7 +199,9 @@ struct PathControllerConfig {
   // again at the probe cooldown (sixteen steps a second, each a burst at
   // the raised rate) only floods the shared link the steps ride on. One
   // step per recheck keeps the climb within the switch budget and lets
-  // the wire between the steps drain.
+  // the wire between the steps drain. The recheck applies only while the
+  // quality policy is not asking for more bandwidth - a session that
+  // needs the next rung asks at the normal pacing below.
   int demand_cap_recheck_ms = 500;
 
   // Erasure code sizing. The margin prices the gap between the smoothed
@@ -278,6 +291,10 @@ struct EstimateCounters {
   uint64_t cap_writes_saturated = 0;
   uint64_t cap_writes_delivery = 0;
   uint64_t cap_keeps_quiet_merge = 0;
+  // First shared overload of a quiet-merge cap where the push window
+  // overdrove the delivery window: the cap written from what came
+  // through instead of what the members were shaped to.
+  uint64_t cap_writes_overdrive = 0;
   // Group probe verdicts: the step was carried, it was sent and failed,
   // or it never reached the wire (no conclusion: the cap is restored).
   uint64_t group_probes_carried = 0;
@@ -398,6 +415,9 @@ class PathController {
   // Quiet time the receiver should allow before a missing packet of a
   // protection group counts as lost: the delay spread of the active set.
   int StragglerGraceMs() const;
+  // Smallest round trip of the active set (0 when none is active): the
+  // scale of the receiver's dead gap watchdog window.
+  int MinActiveRttMs() const;
   double ErasureLoss() const { return erasure_loss_; }
   // Parity + retransmission + control the media budget of this tick was
   // priced against (`quality()` decisions derive from usable - this).
@@ -688,6 +708,11 @@ class PathController {
   // from what got through.
   int LatestAckedKbps(const PathRuntime& path, int window_ms) const;
   int SentKbps(const PathRuntime& path, int window_ms, Timestamp now) const;
+  // Data rate (probes excluded) the path pushed over `[end_ms - window_ms,
+  // end_ms]` of sender time. The sighting windows end where the evidence
+  // does: pushes at the newest report minus half the round trip, when what
+  // was pushed in the window had the time to arrive.
+  int SentKbpsAt(const PathRuntime& path, int window_ms, int64_t end_ms) const;
   void UpdateLoss(PathRuntime& path, Timestamp now);
   // Appends a data-sent sample (probe bytes excluded) to `path`.
   void RecordSent(PathRuntime* path, size_t wire_bytes, Timestamp now);
@@ -733,6 +758,10 @@ class PathController {
   std::map<std::pair<size_t, size_t>, int> co_overuse_count_;
   std::map<std::pair<size_t, size_t>, Timestamp> co_overuse_last_;
   std::map<int, int> group_cap_kbps_;
+  // Roots whose cap came out of a quiet merge and has not been proven by
+  // what the wire delivered since (a delivery sighting, a probe verdict,
+  // or an overdrive write): the population the overdrive sighting reads.
+  std::map<int, bool> group_cap_unproven_;
   std::map<int, Timestamp> group_last_shared_overload_;
   std::vector<size_t> overusing_now_;
   // Paths with congestion evidence this tick: the delay detector says the

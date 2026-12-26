@@ -54,6 +54,7 @@ Timestamp Earliest(Timestamp a, Timestamp b) {
 
 PathReassembler::PathReassembler(ReassemblerConfig config, DeliverRtp deliver)
     : config_(config), straggler_grace_ms_(config.straggler_grace_ms),
+      dead_gap_timeout_ms_(config.dead_gap_timeout_ms),
       deliver_(std::move(deliver)) {}
 
 PathReassembler::~PathReassembler() = default;
@@ -98,6 +99,8 @@ void PathReassembler::OnMediaPacket(std::span<const uint8_t> rtp,
       // dedupes it, and a gap fill past the release point is how RTX
       // completes a frame the deadline already released with a hole.
       ++stats_.stragglers_passed;
+      // If this closes a released gap, the watchdog stops counting it.
+      open_gaps_.erase(sequence);
       deliver_(rtp, arrival, false);
       return;
     }
@@ -268,9 +271,15 @@ void PathReassembler::ReleaseRange(uint32_t begin,
   bool any_recovered = false;
   bool have_first_arrival = false;
   Timestamp first_arrival = now;
+  // The gaps have to be recorded while the packets are still in
+  // `pending_`: the delivery pass below erases them, and a second look
+  // would call every sequence of the range a gap - delivered packets
+  // included.
+  std::vector<uint32_t> missing;
   for (uint32_t sequence = begin; sequence <= end; ++sequence) {
     auto it = pending_.find(sequence);
     if (it == pending_.end()) {
+      missing.push_back(sequence);
       continue;
     }
     ++present;
@@ -285,11 +294,12 @@ void PathReassembler::ReleaseRange(uint32_t begin,
     pending_.erase(it);
   }
   next_release_ = end + 1;
-  for (uint32_t sequence = begin; sequence <= end; ++sequence) {
-    auto it = pending_.find(sequence);
-    if (it == pending_.end()) {
-      released_gaps_.insert(sequence);
-    }
+  for (const uint32_t sequence : missing) {
+    released_gaps_.insert(sequence);
+    // The watchdog: from here the gap has `dead_gap_timeout_ms_` to be
+    // filled by RTX (or a very late original), or the receiver is stuck
+    // behind an unrecoverable hole and needs a key frame.
+    open_gaps_.insert_or_assign(sequence, now);
   }
   ++stats_.frames_released;
   const bool complete = present == expected;
@@ -335,6 +345,23 @@ Timestamp PathReassembler::ReleaseReadyFrames(Timestamp now) {
   // The deadline of the frame the scan stopped on. When every earlier wake
   // has already passed, this is the next event worth waking for.
   Timestamp deferred_deadline = Timestamp::PlusInfinity();
+
+  // The dead gap watchdog: a released gap the RTX path has not filled
+  // within the timeout never fills - the packet is gone, and every frame
+  // behind it stays undecodable until the next key frame. One fire per
+  // gap; the session decides what to do about it (rate limited key frame
+  // request).
+  for (auto it = open_gaps_.begin(); it != open_gaps_.end();) {
+    if (it->second + TimeDelta::Millis(dead_gap_timeout_ms_) <= now) {
+      ++stats_.dead_gaps;
+      if (dead_gap_callback_) {
+        dead_gap_callback_(it->first, now);
+      }
+      it = open_gaps_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 
   for (;;) {
     // Groups of frames that were released are of no further use.
@@ -529,6 +556,12 @@ Timestamp PathReassembler::ReleaseReadyFrames(Timestamp now) {
     deferred_deadline = deadline;
     break;
   }
+  // The watchdog's own deadline rides in the wake, so an unfilled gap
+  // wakes the pump even when the media is quiet.
+  for (const auto& [sequence, released_at] : open_gaps_) {
+    wake = Earliest(wake,
+                    released_at + TimeDelta::Millis(dead_gap_timeout_ms_));
+  }
   // `wake` collects every deadline the scan saw, including ones that have
   // already passed while a group still holds the frame. Do not let a stale
   // wake hide the frame deadline: return the earliest event that is still
@@ -561,9 +594,25 @@ bool PathReassembler::RtxStillNeeded(uint16_t sequence_number) const {
   return released_gaps_.count(extended) > 0;
 }
 
+void PathReassembler::OnRtxFilled(uint16_t sequence_number) {
+  if (!started_) {
+    return;
+  }
+  const int16_t distance =
+      static_cast<int16_t>(static_cast<uint16_t>(
+          sequence_number - static_cast<uint16_t>(next_release_ & 0xFFFF)));
+  if (distance >= 0) {
+    return;  // Not released yet: nothing to unwatch.
+  }
+  const uint32_t extended =
+      static_cast<uint32_t>(static_cast<int64_t>(next_release_) + distance);
+  open_gaps_.erase(extended);
+}
+
 ReassemblerStats PathReassembler::stats() const {
   ReassemblerStats result = stats_;
   result.pending_packets = pending_.size();
+  result.open_gaps = open_gaps_.size();
   return result;
 }
 

@@ -58,6 +58,10 @@ constexpr TimeDelta kCoOveruseMemory = TimeDelta::Seconds(2);
 constexpr double kRttEwmaGain = 0.2;
 constexpr double kJitterGain = 1.0 / 16.0;
 constexpr int kAckedShortMs = 60;
+// The window pair of the overdrive sighting: what the group pushed over
+// 300 ms against what came through over the same 300 ms, aligned for the
+// round trip.
+constexpr int kOverdriveWindowMs = 300;
 // The queue growth a group probe step may leave behind and still count
 // as a capacity measurement: past this the step measured the buffer
 // behind the link, and its verdict is a non-answer.
@@ -821,21 +825,39 @@ int PathController::LatestAckedKbps(const PathRuntime& path,
 int PathController::SentKbps(const PathRuntime& path,
                              int window_ms,
                              Timestamp now) const {
+  return SentKbpsAt(path, window_ms, now.ms());
+}
+
+int PathController::SentKbpsAt(const PathRuntime& path,
+                               int window_ms,
+                               int64_t end_ms) const {
   if (path.sent_bytes.empty()) {
     return 0;
   }
-  const int64_t since_ms = now.ms() - window_ms;
+  const int64_t since_ms = end_ms - window_ms;
+  // The cumulative counters at the two window edges: the deque holds
+  // (time, cumulative data bytes) samples, so the value at an edge is the
+  // newest sample at or before it. An edge before the first sample has no
+  // reading - the rate is unknown, not zero.
   uint64_t before = 0;
+  uint64_t at_end = 0;
+  bool have_end = false;
   for (const auto& sample : path.sent_bytes) {
     if (sample.first <= since_ms) {
       before = sample.second;
+    }
+    if (sample.first <= end_ms) {
+      at_end = sample.second;
+      have_end = true;
     } else {
       break;
     }
   }
-  const uint64_t data_sent = path.total_sent_bytes - path.total_probe_bytes;
+  if (!have_end) {
+    return 0;
+  }
   return static_cast<int>(
-      std::max<double>(0, static_cast<double>(data_sent - before)) * 8 /
+      std::max<double>(0, static_cast<double>(at_end - before)) * 8 /
       window_ms);
 }
 
@@ -1681,6 +1703,12 @@ void PathController::EvaluateGroupProbe(Timestamp now) {
   if (carried) {
     ++estimate_counters_.group_probes_carried;
     group_probe_failures_[probe.root] = 0;
+    // A carried step proves what its members pushed - no more. When the
+    // step's push did not reach the raised cap (media priority in the
+    // scheduler), the excess it raised is still an ask the wire never
+    // answered, and the overdrive sighting keeps its license to correct
+    // it. A failed step's write below is a delivery measurement and
+    // counts as proof.
   }
   RTC_LOG(LS_VERBOSE) << "GPROBE root " << probe.root
                       << (carried ? " carried" : " failed")
@@ -1896,12 +1924,45 @@ void PathController::UpdateBottlenecks(Timestamp now) {
           pushed_kbps <= 0 ||
           pushed_kbps >= static_cast<int64_t>(
               0.90 * static_cast<double>(standing_kbps));
+      // Overdrive sighting: a cap that came out of a quiet merge has never
+      // been tested against the link. The members' push window against the
+      // delivery window says whether the wire is carrying what they push:
+      // a push far over the delivery means the overload is pooling in a
+      // queue the cap never saw, and the delivery is the only honest bound.
+      // The push window sits half a round trip before the delivery window,
+      // so what is compared had the time to arrive. A demand limited group
+      // (push == delivery, media fills the paths below the link) never
+      // trips this - that is the case the quiet merge exists for.
+      const bool unproven = first || group_cap_unproven_.count(root) > 0;
+      int64_t overdrive_pushed_kbps = 0;
+      int64_t overdrive_delivered_kbps = 0;
+      bool overdrive_writes = false;
+      if (unproven) {
+        for (PathRuntime* member : members) {
+          const double loss_compensation =
+              1.0 / (1.0 - std::clamp(member->random_loss_floor, 0.0, 0.5));
+          const int64_t half_rtt = RttMs(*member) / 2;
+          overdrive_pushed_kbps +=
+              SentKbpsAt(*member, kOverdriveWindowMs, now.ms() - half_rtt);
+          overdrive_delivered_kbps +=
+              static_cast<int64_t>(
+                  LatestAckedKbps(*member, kOverdriveWindowMs) *
+                  loss_compensation);
+        }
+        overdrive_writes =
+            overdrive_delivered_kbps > 0 &&
+            overdrive_pushed_kbps >
+                static_cast<int64_t>(
+                    config_.group_overdrive_ratio *
+                    static_cast<double>(overdrive_delivered_kbps));
+      }
       if (loses_delivery || pushes_cap || (first && members_losing)) {
         const int before = first ? 0 : existing->second;
         group_cap_kbps_[root] = std::max(
             BackoffFloorKbps(),
             static_cast<int>(config_.bottleneck_cap_headroom * delivered_kbps));
         group_cap_written_at_.insert_or_assign(root, now);
+        group_cap_unproven_.erase(root);
         if (loses_delivery && !pushes_cap) {
           ++estimate_counters_.cap_writes_delivery;
         } else {
@@ -1912,6 +1973,19 @@ void PathController::UpdateBottlenecks(Timestamp now) {
                             << " sighting pushed=" << pushed_kbps
                             << " delivered=" << delivered_kbps
                             << (loses_delivery ? " delivery-loss" : "");
+      } else if (unproven && overdrive_writes) {
+        const int before = first ? 0 : existing->second;
+        group_cap_kbps_[root] = std::max(
+            BackoffFloorKbps(),
+            static_cast<int>(config_.bottleneck_cap_headroom *
+                             overdrive_delivered_kbps));
+        group_cap_written_at_.insert_or_assign(root, now);
+        group_cap_unproven_.erase(root);
+        ++estimate_counters_.cap_writes_overdrive;
+        RTC_LOG(LS_VERBOSE) << "EST group " << root << " cap " << before
+                            << "->" << group_cap_kbps_[root]
+                            << " overdrive pushed=" << overdrive_pushed_kbps
+                            << " delivered=" << overdrive_delivered_kbps;
       } else if (first) {
         // A quiet first merge: the members were not pushing against
         // anything yet. Their shaped rates sum to what the set was
@@ -1922,6 +1996,7 @@ void PathController::UpdateBottlenecks(Timestamp now) {
             static_cast<int>(shaped_kbps), BackoffFloorKbps(),
             static_cast<int>(kMaxGroupCapKbps));
         group_cap_written_at_.insert_or_assign(root, now);
+        group_cap_unproven_.insert_or_assign(root, true);
         ++estimate_counters_.cap_keeps_quiet_merge;
         RTC_LOG(LS_VERBOSE) << "EST group " << root << " cap "
                             << "->" << group_cap_kbps_[root]
@@ -2356,6 +2431,20 @@ int PathController::StragglerGraceMs() const {
   constexpr int kMaxGraceMs = 120;
   return std::clamp(max_rtt - min_rtt + kSpreadMarginMs,
                     config_.reassembler_straggler_grace_ms, kMaxGraceMs);
+}
+
+int PathController::MinActiveRttMs() const {
+  int min_rtt = 0;
+  for (const auto& owned : paths_) {
+    if (!owned->active) {
+      continue;
+    }
+    const int rtt = RttMs(*owned);
+    if (min_rtt == 0 || rtt < min_rtt) {
+      min_rtt = rtt;
+    }
+  }
+  return min_rtt;
 }
 
 std::vector<SchedulerPath> PathController::SchedulerPaths(

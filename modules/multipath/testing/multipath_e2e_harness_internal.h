@@ -89,21 +89,6 @@ class TrafficBuckets {
   std::deque<std::pair<int64_t, size_t>> buckets_;
 };
 
-// Encoder and decoder counters, four times a second.
-struct StreamStatsSample {
-  int64_t time_ms = 0;
-  uint32_t frames_encoded = 0;
-  uint64_t total_encode_time_ms = 0;
-  int media_bitrate_bps = 0;
-  uint32_t frames_decoded = 0;
-  uint32_t frames_dropped = 0;
-  uint32_t key_frames_decoded = 0;
-  uint32_t frame_width = 0;
-  uint32_t frame_height = 0;
-  uint32_t freeze_count = 0;
-  int32_t jitter_buffer_ms = 0;
-};
-
 // The controller's display: records every frame it is handed and can write
 // a small Y4M of them.
 class DisplaySink : public VideoSinkInterface<VideoFrame> {

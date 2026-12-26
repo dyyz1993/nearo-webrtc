@@ -99,6 +99,22 @@ struct NetworkChange {
   std::string label;
 };
 
+// Encoder and decoder counters, four times a second. Sampled from the send
+// and receive stream stats; the JSON export lists them as `stream_stats`.
+struct StreamStatsSample {
+  int64_t time_ms = 0;
+  uint32_t frames_encoded = 0;
+  uint64_t total_encode_time_ms = 0;
+  int media_bitrate_bps = 0;
+  uint32_t frames_decoded = 0;
+  uint32_t frames_dropped = 0;
+  uint32_t key_frames_decoded = 0;
+  uint32_t frame_width = 0;
+  uint32_t frame_height = 0;
+  uint32_t freeze_count = 0;
+  int32_t jitter_buffer_ms = 0;
+};
+
 // One line of the session timeline, every 100 ms.
 struct TimelineSample {
   int64_t time_ms = 0;
@@ -141,6 +157,10 @@ struct TimelineSample {
   uint32_t receive_window_frames = 0;
   uint32_t receive_incomplete = 0;
   double receive_decode_ratio = -1.0;
+  // True while the quality policy's health hold is on: the resolution
+  // ladder may not climb. Upgrade latency attribution reads the stretches
+  // where this bars the ladder.
+  bool policy_health_hold = false;
   // The receiving endpoint's own reassembler frame transport delay level
   // (release time minus wire RTP timestamp): minimum, average and maximum
   // of its window. The level carries the queueing; only its rise above the
@@ -171,8 +191,27 @@ struct PathSample {
   int rate_kbps = 0;
   // Bits this endpoint really sent on the path in the last second.
   int wire_send_kbps = 0;
+  // What the controller measured and shaped on the path: the acked send
+  // rate (peer reports), the rate it pushed (probes excluded) and the
+  // shared bottleneck group the path belongs to (-1: none).
+  int acked_kbps = 0;
+  int sent_kbps = 0;
+  int bottleneck_group = -1;
   int evictions = 0;
   std::string last_evict_reason;
+};
+
+// What the simulated wire did to one path, over the whole session: the
+// ground truth under every lost-packet number the endpoints report. The
+// queue dropped column is the tail drop the endpoints never see directly.
+struct WirePathStats {
+  std::string id;
+  uint64_t a_to_b_sent = 0;
+  uint64_t a_to_b_delivered = 0;
+  uint64_t a_to_b_lost = 0;
+  uint64_t a_to_b_queue_dropped = 0;
+  uint64_t b_to_a_lost = 0;
+  int64_t max_queue_delay_ms = 0;
 };
 
 struct DisplayedFrame {
@@ -239,6 +278,20 @@ struct FpsRungChange {
   int delivered_fps = -1;
 };
 
+// One resolution rung move of the quality policy, with the budget evidence
+// behind it (see `QualityChange`). Exported as `quality_changes` so the
+// attribution can line the estimate loop, the budget loop, the verdict and
+// the display up per switch.
+struct QualityRungChange {
+  int64_t at_ms = 0;
+  std::string from;
+  std::string to;
+  int usable_kbps = 0;
+  int budget_kbps = 0;
+  const char* reason = "";
+  int delivered_fps = -1;
+};
+
 struct Check {
   std::string name;
   bool passed = false;
@@ -297,8 +350,26 @@ struct HarnessReport {
   std::vector<DisplayedFrame> frames;
   std::vector<ResolutionSwitch> switches;
   std::vector<FpsRungChange> fps_changes;
+  std::vector<QualityRungChange> quality_changes;
   std::vector<PhaseStats> phases;
   std::vector<SwitchCheck> switch_checks;
+  // The wire's own accounting per path (see `WirePathStats`); "sim" wire
+  // only.
+  std::vector<WirePathStats> wire_stats;
+  // Encoder/decoder counters every 250 ms (see `StreamStatsSample`).
+  std::vector<StreamStatsSample> stream_stats;
+  // What the estimator did to itself and to the set (see `EstimateCounters`
+  // in path_controller.h), cumulative since connect.
+  EstimateCounters estimate_counters;
+  // Repair traffic the two endpoints saw: NACKs and PLIs the media sender
+  // received from the peer, and the PLIs the receiver's decoder asked for.
+  uint64_t nack_received_controlled = 0;
+  uint64_t pli_received_controlled = 0;
+  uint64_t pli_requested_controller = 0;
+  // The receiver's dead gap watchdog: released gaps it gave up on, and the
+  // rate limited key frame rescues they produced.
+  uint64_t dead_gaps_receiver = 0;
+  uint64_t keyframe_requests_receiver = 0;
 
   int64_t input_sent = 0;
   int64_t input_received = 0;

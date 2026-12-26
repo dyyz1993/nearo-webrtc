@@ -178,6 +178,15 @@ LeaseClient client(client_config, &server /*你的 LeaseServer*/, &pool);
 | 成长探测 | 有空闲带宽迹象时再探一档 | `probe_growth_percent`、`probe_duration_ms` |
 | 组探测 | 多条路径疑似共享瓶颈时整组一起探 | `group_probe_step_percent` |
 
+共享瓶颈的组 cap 有一个来源值得知道：多条路径第一次同时拥塞时，cap
+先保守地取成员整形速率之和（"安静合并"）。这份 cap 从未经过链路检验，
+所以紧随其后的过驱 sighting 会用 300 ms 窗口对齐比较"推出去的"和
+"到达的"（`group_overdrive_ratio`，默认 1.5 倍）——推送远超送达说明
+各路自己的估计加起来根本不是这条链路的容量，cap 直接按 1.1×送达写
+（计数 `EstimateCounters::cap_writes_overdrive`）。没有它，一个把十条
+各自诚实的路径估计加总到一条 9 Mbps 上游上的启动会把阶梯送进链路
+扛不住的档，直到真正的丢包来纠正。
+
 **结果从 `MultipathSession::GetStats()` 读。** 它返回 `SessionStats`（可从
 任意线程调用），带宽相关字段：
 
@@ -258,6 +267,14 @@ kCollapse / kSurplus）；分辨率档的每次变化记录在 `SessionStats::
 quality_changes`（含 `budget_kbps` 与 `reason`：kBudgetUp / kBudgetDown /
 kHealth / kFpsProtection）：降档在线上不可见，报告里必须能查到它为什么降。
 
+健康降档会置一个 hold（`health_hold()`），它在位时分辨率阶梯不得爬升，
+直到接收端证据连续 `health_recovery_dwell_ms`（默认 8 s）达标。有一个
+提前解除：恢复达标、且**过滤预算已经低于本次生病放弃的最高档的需求**
+（`FpsNeedKbps(被放弃档, start_fps)`）连续 `health_hold_release_ms`
+（默认 500 ms）时，hold 提前解除——预算付不起死掉的那一档时，带宽阶梯
+本身就是闸门，升档本来就回不去；预算仍然付得起时 8 s 照旧，那正是 hold
+存在的场景。任一拍不满足（生病、证据未知、预算回到需求之上）计数清零。
+
 ### 5.2 纠错（FEC）
 
 跨路径纠删码由模块内部决定：`PathController` 按测得的丢包给
@@ -274,6 +291,19 @@ kHealth / kFpsProtection）：降档在线上不可见，报告里必须能查�
 （`cumulative_rendered` 是解码器累计已渲染帧数）。session 把它与自身
 释放出去的帧数对比，经 `kHealth` 消息发给对端，画质策略据此强制降档或
 解锁升档。这是接收端调用方**唯一**必须提供的媒体侧输入。
+
+接收端还有一个模块自己兜底、调用方可选加强的环节：**死洞看门狗**。
+一帧带着洞被释放（校验和 RTX 都没补上）后，RTX 路径有
+`2×最小活动 RTT + 200 ms` 的窗口把它补齐；超时的洞意味着这个包没了，
+洞之后的所有帧在下一个关键帧之前都无法解码——标准 WebRTC 的
+"3 s 无可解码帧"超时会让接收端一次丢掉积压的整段画面（实测一次停顿
+3.2 s、帧缓冲一次丢 90 帧）。看门狗按 `dead_gap_timeout_ms`
+（`ReassemblerConfig`，session 每 control pass 按
+`2×MinActiveRttMs + 200` 跟随）检测这种洞，限频（一个窗口最多一次）地调
+`MultipathSessionConfig::request_key_frame`。接收端调用方应把它接到
+`VideoReceiveStreamInterface::GenerateKeyFrame()`（在 session 的队列上
+调，即接收流的包序；产生的 PLI 经 transport 发出，deferred 发送即可，
+不要在回调里同步发包）。不接也能跑——只是纠不回来的洞退化为标准超时。
 
 ## 6. 浏览器操控端的兼容约束
 

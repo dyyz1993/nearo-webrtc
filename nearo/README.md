@@ -111,6 +111,14 @@ of 10 paths carried media, contributions 6-20% per path summing to
 fps mean 49 in the steady window (dips during policy rung switches;
 see the M3 note in the production report).
 
+The receiving endpoint also wires the module's dead gap rescue
+(`MultipathSessionConfig::request_key_frame` ->
+`VideoReceiveStreamInterface::GenerateKeyFrame()`, called on the session
+queue): a frame released with a hole the RTX path never filled asks the
+sender for a key frame instead of waiting out the standard 3 s
+no-decodable-frame timeout. The session rate limits it to one request
+per watchdog window (`2x min active RTT + 200 ms`).
+
 ## The link shaper (real link runs)
 
 The kernel this is developed on has no `sch_netem` (the module is not
