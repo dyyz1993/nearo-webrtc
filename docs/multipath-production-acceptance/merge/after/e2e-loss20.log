@@ -1,0 +1,26 @@
+running loss20 ...
+=== loss20 (VP9, simulated time, 24.4 s session, 20.5 s wall clock) ===
+connect: first path ready   345 ms, first frame   579 ms (0.58 s) on 'direct'
+candidates: 20 relays, rtt 40-201 ms, capacity 3147-9634 kbps, usable rtt span 163 ms, direct rtt 28 ms
+selection: up to 10 active (7 in the first second), active rtt 29-53 ms (median 45, span 24 ms), loss median 0.205 of 0.205 candidates
+evictions: 0 (0 for loss alone)
+   720p    0.6-   1.0 s:  26.7 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 8797 kbps
+  1080p    1.0-   1.4 s:  28.9 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 14331 kbps
+  1440p    1.4-  21.2 s:  30.0 fps (steady  29.9), hitches 0, freezes 0, max gap 41 ms, latency avg 621 p95 625 ms, peak 18393 kbps
+     4k   21.2-  24.4 s:  30.1 fps (steady  29.8), hitches 0, freezes 0, max gap 35 ms, latency avg 654 p95 655 ms, peak 20990 kbps
+quality: settled 4k @ 30 fps (start fps 30)
+input: sent 1465, received 1464, expired 0, latency p50 15 p99 34 max 48 ms
+wire: 4649 packets lost, 1783 recovered by parity, 660 frames repaired, 2 incomplete, 2 stale dropped
+queue: 0 packets left (0 ms), reassembler: 720 released, 718 complete, stragglers passed 15, hold max 150 ms
+decode: 713 decoded (4 key), 3 dropped by receiver, 0 freezes, jitter buffer 81 ms
+parity: 13672 packets sent, 665 groups went out short
+frames: 733 captured, 723 encoded, 713 displayed (10 dropped by sender)
+decode: 713 decoded (4 key), 3 dropped by receiver, 0 freezes, jitter buffer 81 ms
+parity: 13672 packets sent, 665 groups went out short
+checks: 5 of 5 passed
+
+  PASS first_frame: first displayed frame at 579 ms after connect on 'direct'
+  PASS path_ready: first path ready at 345 ms, up to 10 paths active
+  PASS control_input: sent 1465, received 1464 (90% bar), expired 0
+  PASS display_follows_encode: 713 of 723 encoded frames displayed (80% bar)
+  PASS no_loss_only_evictions: 0 of 0 evictions were for loss alone at a uniform 20%

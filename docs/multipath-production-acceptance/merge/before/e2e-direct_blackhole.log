@@ -1,0 +1,25 @@
+running direct_blackhole ...
+=== direct_blackhole (VP9, simulated time, 20.4 s session, 13.5 s wall clock) ===
+connect: first path ready   345 ms, first frame   203 ms (0.20 s) on 'relay-6'
+candidates: 20 relays, rtt 40-201 ms, capacity 3147-9634 kbps, usable rtt span 164 ms, direct rtt 28 ms
+selection: up to 10 active (8 in the first second), active rtt 40-56 ms (median 46, span 16 ms), loss median 0.000 of 0.000 candidates
+evictions: 0 (0 for loss alone)
+   720p    0.2-   1.0 s:  16.0 fps (steady  19.2), hitches 1, freezes 0, max gap 59 ms, latency avg 66 p95 71 ms, peak 5382 kbps
+  1080p    1.0-   1.5 s:  29.5 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 9051 kbps
+  1440p    1.5-  20.4 s:  30.0 fps (steady  29.9), hitches 1, freezes 0, max gap 60 ms, latency avg 92 p95 106 ms, peak 10616 kbps
+quality: settled 1440p @ 30 fps (start fps 30)
+input: sent 1225, received 1223, expired 0, latency p50 21 p99 22 max 93 ms
+wire: 84 packets lost, 66 recovered by parity, 60 frames repaired, 0 incomplete, 2 stale dropped
+queue: 0 packets left (0 ms), reassembler: 596 released, 596 complete, stragglers passed 5, hold max 84 ms
+decode: 594 decoded (3 key), 0 dropped by receiver, 0 freezes, jitter buffer 74 ms
+parity: 2406 packets sent, 0 groups went out short
+frames: 604 captured, 598 encoded, 594 displayed (6 dropped by sender)
+decode: 594 decoded (3 key), 0 dropped by receiver, 0 freezes, jitter buffer 74 ms
+parity: 2406 packets sent, 0 groups went out short
+checks: 5 of 5 passed
+
+  PASS first_frame: first displayed frame at 203 ms after connect on 'relay-6'
+  PASS path_ready: first path ready at 345 ms, up to 10 paths active
+  PASS control_input: sent 1225, received 1223 (90% bar), expired 0
+  PASS display_follows_encode: 594 of 598 encoded frames displayed (80% bar)
+  PASS relay_takeover: first frame came via 'relay-6', direct path is down

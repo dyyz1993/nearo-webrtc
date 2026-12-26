@@ -1,0 +1,48 @@
+[12-26 02:36:17] start  02:36:17 up 4 days,  9:14,  0 user,  load average: 0.04, 0.24, 0.47
+[12-26 02:36:17] build at 4cf11e407e: multipath_unittests multipath_e2e_harness 
+[12/14] CXX obj/modules/multipath/multipath_unittests/multipath_unittest.o
+[13/14] LINK ./multipath_unittests
+[12-26 02:36:29] build at 4cf11e407e rc=0
+[12-26 02:36:29] before multipath_unittests rc=0
+[12-26 02:36:51] before scenario sweep rc=0
+[12-26 02:37:09] before scenario loss20 rc=0
+[12-26 02:37:23] before scenario direct_blackhole rc=0
+[12-26 02:37:36] before scenario shared_uplink rc=0
+[12-26 02:37:45] before scenario manual_1080p rc=0
+[12-26 02:38:02] before scenario vp8 rc=0
+[12-26 02:38:20] before scenario av1 rc=0
+[12-26 02:38:29] before scenario real_time rc=0
+[12-26 02:38:29] before matrix f60-l0.20-s7 rc=2
+[12-26 02:38:29] before matrix f60-l0.0-s7 rc=2
+[12-26 02:38:29] before matrix f60-l0.20-s42 rc=2
+[12-26 02:38:29] before matrix f60-l0.0-s42 rc=2
+[12-26 02:38:29] before matrix f60-l0.20-s1234 rc=2
+[12-26 02:38:29] before matrix f60-l0.0-s1234 rc=2
+[12-26 02:38:29] build at 47a510ad30: multipath_unittests multipath_e2e_harness nearo_lease_server_unittest
+[25/27] CXX obj/modules/multipath/multipath_unittests/multipath_unittest.o
+[26/27] LINK ./multipath_unittests
+[12-26 02:38:44] build at 47a510ad30 rc=0
+[12-26 02:38:45] after multipath_unittests rc=0
+[12-26 02:38:45] after nearo_lease_server_unittest rc=0
+[12-26 02:39:08] after scenario sweep rc=0
+[12-26 02:39:28] after scenario loss20 rc=0
+[12-26 02:39:45] after scenario direct_blackhole rc=0
+[12-26 02:39:59] after scenario shared_uplink rc=0
+[12-26 02:40:07] after scenario manual_1080p rc=0
+[12-26 02:40:32] after scenario vp8 rc=0
+[12-26 02:40:53] after scenario av1 rc=0
+[12-26 02:41:02] after scenario real_time rc=0
+[12-26 02:41:02] after matrix f60-l0.20-s7 rc=2
+[12-26 02:41:02] after matrix f60-l0.0-s7 rc=2
+[12-26 02:41:02] after matrix f60-l0.20-s42 rc=2
+[12-26 02:41:02] after matrix f60-l0.0-s42 rc=2
+[12-26 02:41:02] after matrix f60-l0.20-s1234 rc=2
+[12-26 02:41:02] after matrix f60-l0.0-s1234 rc=2
+[12-26 02:41:02] putting /workspace back on cursor/nearo-production-5336
+[12-26 02:41:02] build at 1ecadb7f09: multipath_unittests multipath_e2e_harness 
+ninja: Entering directory `out/Default'
+ninja: no work to do.
+[12-26 02:41:02] build at 1ecadb7f09 rc=0
+[12-26 02:41:02] RESTORED head=cursor/nearo-production-5336@1ecadb7f09 build_rc=0 dirty=0
+[12-26 02:41:02] END
+COMPARE_DONE

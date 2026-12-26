@@ -1,0 +1,25 @@
+running loss20 ...
+=== loss20 (VP9, simulated time, 30.4 s session, 31.6 s wall clock) ===
+connect: first path ready  1170 ms, first frame  1856 ms (1.86 s) on 'relay-4'
+candidates: 20 relays, rtt 204-293 ms, capacity 2298-9376 kbps, usable rtt span 91 ms
+selection: up to 10 active (0 in the first second), active rtt 264-296 ms (median 274, span 32 ms), loss median 0.201 of 0.201 candidates
+evictions: 0 (0 for loss alone)
+   720p    1.9-   2.6 s:  22.5 fps (steady  23.5), hitches 1, freezes 0, max gap 78 ms, latency avg 1800 p95 1813 ms, peak 11386 kbps
+  1080p    2.6-   7.9 s:  53.2 fps (steady  55.9), hitches 0, freezes 0, max gap 34 ms, latency avg 1833 p95 1968 ms, peak 26376 kbps
+  1440p    7.9-  30.4 s:  30.1 fps (steady  30.0), hitches 2, freezes 0, max gap 79 ms, latency avg 1772 p95 1778 ms, peak 17780 kbps
+quality: settled 1440p @ 30 fps (start fps 60)
+input: sent 1825, received 1818, expired 1763, latency p50 103 p99 124 max 147 ms
+wire: 5889 packets lost, 2401 recovered by parity, 882 frames repaired, 0 incomplete, 9 stale dropped
+queue: 0 packets left (0 ms), reassembler: 983 released, 983 complete, stragglers passed 0, hold max 150 ms
+decode: 975 decoded (4 key), 0 dropped by receiver, 0 freezes, jitter buffer 67 ms
+parity: 17540 packets sent, 914 groups went out short
+frames: 1016 captured, 991 encoded, 975 displayed (24 dropped by sender)
+decode: 975 decoded (4 key), 0 dropped by receiver, 0 freezes, jitter buffer 67 ms
+parity: 17540 packets sent, 914 groups went out short
+checks: 5 of 5 passed
+
+  PASS first_frame: first displayed frame at 1856 ms after connect on 'relay-4'
+  PASS path_ready: first path ready at 1170 ms, up to 10 paths active
+  PASS control_input: sent 1825, received 1818 (90% bar), expired 1763
+  PASS display_follows_encode: 975 of 991 encoded frames displayed (80% bar)
+  PASS no_loss_only_evictions: 0 of 0 evictions were for loss alone at a uniform 20%

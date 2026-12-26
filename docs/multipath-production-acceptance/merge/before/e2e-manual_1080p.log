@@ -1,0 +1,23 @@
+running manual_1080p ...
+=== manual_1080p (VP9, simulated time, 16.4 s session, 8.8 s wall clock) ===
+connect: first path ready   295 ms, first frame   511 ms (0.51 s) on 'direct'
+candidates: 20 relays, rtt 40-201 ms, capacity 3147-9634 kbps, usable rtt span 126 ms, direct rtt 28 ms
+selection: up to 10 active (7 in the first second), active rtt 35-99 ms (median 96, span 64 ms), loss median 0.000 of 0.000 candidates
+evictions: 0 (0 for loss alone)
+  1080p    0.5-  16.4 s:  30.1 fps (steady  29.9), hitches 1, freezes 1, max gap 105 ms, latency avg 150 p95 169 ms, peak 12869 kbps
+quality: settled 1080p @ 30 fps (start fps 30)
+input: sent 985, received 984, expired 0, latency p50 15 p99 21 max 22 ms
+wire: 94 packets lost, 88 recovered by parity, 80 frames repaired, 1 incomplete, 1 stale dropped
+queue: 22 packets left (22 ms), reassembler: 480 released, 479 complete, stragglers passed 13, hold max 150 ms
+decode: 479 decoded (2 key), 0 dropped by receiver, 0 freezes, jitter buffer 64 ms
+parity: 2320 packets sent, 0 groups went out short
+frames: 493 captured, 484 encoded, 479 displayed (9 dropped by sender)
+decode: 479 decoded (2 key), 0 dropped by receiver, 0 freezes, jitter buffer 64 ms
+parity: 2320 packets sent, 0 groups went out short
+checks: 5 of 5 passed
+
+  PASS first_frame: first displayed frame at 511 ms after connect on 'direct'
+  PASS path_ready: first path ready at 295 ms, up to 10 paths active
+  PASS control_input: sent 985, received 984 (90% bar), expired 0
+  PASS display_follows_encode: 479 of 484 encoded frames displayed (80% bar)
+  PASS resolution_pinned: 0 resolution switches in manual 1080p mode

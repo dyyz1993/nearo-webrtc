@@ -1,0 +1,20 @@
+[12-26 02:42:18] start  02:42:18 up 4 days,  9:20,  0 user,  load average: 0.50, 0.89, 0.75
+[12-26 02:42:25] build at 4cf11e407e rc=0
+[12-26 02:42:52] before matrix f60-l0.20-s7 rc=0
+[12-26 02:43:22] before matrix f60-l0.0-s7 rc=0
+[12-26 02:43:52] before matrix f60-l0.20-s42 rc=0
+[12-26 02:44:22] before matrix f60-l0.0-s42 rc=0
+[12-26 02:44:53] before matrix f60-l0.20-s1234 rc=0
+[12-26 02:45:23] before matrix f60-l0.0-s1234 rc=0
+[12-26 02:45:32] build at 47a510ad30 rc=0
+[12-26 02:47:06] after matrix f60-l0.20-s7 rc=0
+[12-26 02:47:48] after matrix f60-l0.0-s7 rc=0
+[12-26 02:49:07] after matrix f60-l0.20-s42 rc=0
+[12-26 02:49:52] after matrix f60-l0.0-s42 rc=0
+[12-26 02:50:24] after matrix f60-l0.20-s1234 rc=0
+[12-26 02:51:06] after matrix f60-l0.0-s1234 rc=0
+[12-26 02:51:06] putting /workspace back on cursor/nearo-production-5336
+[12-26 02:51:06] build at 1ecadb7f09 rc=0
+[12-26 02:51:06] RESTORED head=cursor/nearo-production-5336@1ecadb7f09 build_rc=0 dirty=0
+[12-26 02:51:06] END
+MATRIX_DONE

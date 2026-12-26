@@ -1,0 +1,7 @@
+f60-l0.0-s1234: {"fps_mean":59.95,"rung_min":60,"below50":0,"n":201,"usable_mean":42883,"res":"1440p"}
+f60-l0.0-s42: {"fps_mean":60.2,"rung_min":60,"below50":0,"n":201,"usable_mean":37864,"res":"1440p"}
+f60-l0.0-s7: {"fps_mean":60.09,"rung_min":60,"below50":0,"n":201,"usable_mean":37712,"res":"1440p"}
+f60-l0.20-s1234: {"fps_mean":50.81,"rung_min":50,"below50":0,"n":201,"usable_mean":32924,"res":"1080p"}
+f60-l0.20-s42: {"fps_mean":60,"rung_min":60,"below50":0,"n":201,"usable_mean":27636,"res":"1080p"}
+f60-l0.20-s7: {"fps_mean":60,"rung_min":60,"below50":0,"n":201,"usable_mean":39744,"res":"1440p"}
+timeline sample keys: ["active_paths","aggregate_rate_kbps","display_fps_1s","encoder_bitrate_kbps","encoder_target_kbps","erasure_design_loss","frame_latency_ms","media_kbps_1s","media_rate_cap_kbps","parity_kbps_1s","path_loss","policy_bitrate_kbps","policy_budget_kbps","policy_fps","policy_health_hold","policy_overhead_kbps","policy_usable_kbps","probe_kbps_1s","receive_decode_ratio","receive_delay_spread_ms","receive_health","receive_health_run","receive_incomplete","receive_plis","receive_window_frames","recv_delay_avg_ms","recv_delay_max_ms","recv_delay_min_ms","resolution","retransmission_kbps_1s","send_kbps_100ms","send_kbps_1s","time_ms"]
