@@ -1685,9 +1685,32 @@ void PathController::StartGroupProbe(Timestamp now) {
   // the verdict's conclusiveness is judged on - media has priority over
   // padding in the scheduler, so a demand limited group emits only the
   // share of this its media left over.
-  const int64_t ask_kbps = std::min<int64_t>(
+  int64_t ask_kbps = std::min<int64_t>(
       cap->second, std::max<int64_t>(10000,
                                      2 * probe.delivered_kbps_before + 10000));
+  // When the ladder is bandwidth limited the question is not "is there a
+  // bit more room" but "does the link carry the rung the policy wants".
+  // The ask is then that rung's own price - the usable the rung needs
+  // plus the overhead the wire has to carry around it - instead of a
+  // fraction of what the group happens to deliver. A fraction of the
+  // delivery can only ever confirm the demand: the verdict reads the
+  // push, the push is the demand, and the climb to the next rung crawls
+  // one demand-sized step per probe. A link the rung's ask fits answers
+  // carried in one step; a link it does not fit queues, and the refused
+  // or failed verdict still writes what got through - one step, one
+  // answer, whichever way.
+  if (quality_.bandwidth_limited()) {
+    const VideoResolution target = quality_.target().resolution;
+    if (target != VideoResolution::k4k) {
+      const auto next = static_cast<VideoResolution>(
+          static_cast<int>(target) + 1);
+      const int64_t rung_ask = static_cast<int64_t>(MinUsableKbpsFor(next)) +
+                               PricedOverheadKbps();
+      if (rung_ask > ask_kbps && rung_ask <= ceiling) {
+        ask_kbps = rung_ask;
+      }
+    }
+  }
   probe.padding_asked_bytes =
       std::max<int64_t>(0, ask_kbps - probe.delivered_kbps_before) *
       duration_ms / 8;
@@ -1979,6 +2002,35 @@ void PathController::EvaluateGroupProbe(Timestamp now) {
   }
   const int64_t justified = static_cast<int64_t>(
       config_.bottleneck_cap_headroom * delivered_kbps);
+  // A step can fail its ask and still be the best measurement of the link
+  // the set has: the ask is a rung's price, and a link that delivers 90%
+  // of a step priced above it has proven, at its peak, more than the cap
+  // claimed when the step went out. Writing such a step down to the
+  // settled delivery average throws the peak away and pins the cap below
+  // the link - the climb back then waits for the next refused re-ask or a
+  // sighting to crawl. The peak the step itself produced outranks the
+  // average; the cap follows it, bounded by the cap it questioned and the
+  // group bound. A step whose peak stayed under the cap keeps the plain
+  // delivery write - that link really did shrink under the claim.
+  const int64_t proven_up = static_cast<int64_t>(
+      config_.bottleneck_cap_headroom * static_cast<double>(peak));
+  if (peak > probe.cap_before_kbps && proven_up > justified) {
+    cap->second = static_cast<int>(std::clamp<int64_t>(
+        std::min<int64_t>(probe.cap_before_kbps * 2, proven_up),
+        BackoffFloorKbps(), kMaxGroupCapKbps));
+    group_cap_written_at_.insert_or_assign(probe.root, now);
+    group_cap_unproven_.erase(probe.root);
+    ++estimate_counters_.cap_writes_probe_up;
+    // The step answered with a measurement, not a shrug: the group owns
+    // its bottleneck and the cap was wrong, not the grouping.
+    group_probe_failures_[probe.root] = 0;
+    RTC_LOG(LS_VERBOSE) << "EST group " << probe.root << " cap "
+                        << probe.cap_before_kbps << "->" << cap->second
+                        << " probe-up peak=" << peak
+                        << " pushed=" << sent_rise
+                        << " delivered=" << static_cast<int64_t>(delivered_rise);
+    return;
+  }
   if (justified < BackoffFloorKbps()) {
     // The group cannot even justify the band floor: its shared overload
     // evidence was spurious. Let the paths count separately again.
@@ -2525,8 +2577,27 @@ void PathController::UpdateAggregate(Timestamp now) {
   if (blackout) {
     ++estimate_counters_.blackout_holds;
   }
+  // The connect ramp: while the set is still climbing toward its wanted
+  // size the usable reads a fraction of the link, and a fps ladder fed
+  // that fraction walks down two rungs in the first seconds - rungs the
+  // ladder then has to buy back one confirmed window set at a time once
+  // the links are up. Until the set is complete or the grace is out, the
+  // fps ladder holds; the resolution ladder and the bitrate keep reading
+  // the budget, so a genuinely starved start still sheds resolution.
+  if (!fps_ladder_armed_ && media_ready_) {
+    const bool set_complete =
+        wanted_path_count_ > 0 &&
+        active_count_ >= static_cast<size_t>(wanted_path_count_);
+    if (set_complete ||
+        now - first_path_ready_at_ >=
+            Ms(config_.fps_ramp_grace_ms)) {
+      fps_ladder_armed_ = true;
+    } else {
+      ++estimate_counters_.ramp_holds;
+    }
+  }
   quality_.Update(drain_kbps_, overhead_kbps, now, ReceiveHealth(now),
-                  media_ready_, DeliveredFps(now),
+                  media_ready_ && fps_ladder_armed_, DeliveredFps(now),
                   /*budget_known=*/!blackout);
 }
 

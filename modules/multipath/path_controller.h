@@ -150,6 +150,12 @@ struct PathControllerConfig {
   // famine: the display is gone either way, and a ladder that walked
   // down during the gap would cost seconds of climbing to undo.
   int blackout_hold_ms = 1500;
+  // How long the fps ladder holds while the path set is still completing
+  // its connect ramp after the first path came up. The set's usable
+  // reads a fraction of the links until the last path is active; the
+  // ladder fed that fraction walks down two rungs and then has to buy
+  // them back one confirmed window set at a time. 0 turns the grace off.
+  int fps_ramp_grace_ms = 2500;
   // Ticks in a row a path has to fail the stability rules before it is
   // evicted. Loss measured over a short window is noisy; a path must not
   // be thrown out for one unlucky window.
@@ -317,6 +323,10 @@ struct EstimateCounters {
   // the ones whose delivery was unambiguous enough to write.
   uint64_t cap_writes_refused_reask = 0;
   uint64_t group_probes_refused = 0;
+  // Failed group probe steps whose delivery nonetheless peaked above the
+  // cap the step questioned: the write follows the peak the step proved
+  // instead of folding the cap back to the settled delivery average.
+  uint64_t cap_writes_probe_up = 0;
   // Shared bottleneck groups taken apart.
   uint64_t dissolves = 0;
   // Last-live-path load verdicts demoted instead of evicted, and soft
@@ -326,6 +336,8 @@ struct EstimateCounters {
   // Control ticks that held the quality ladders during a momentary
   // blackout of the path set (usable == 0 inside the hold window).
   uint64_t blackout_holds = 0;
+  // Control ticks the fps ladder spent held by the connect ramp grace.
+  uint64_t ramp_holds = 0;
 };
 
 // Control plane of one endpoint of a multipath session.
@@ -790,6 +802,9 @@ class PathController {
   bool direct_failed_ = false;
   Timestamp direct_stable_since_ = Timestamp::MinusInfinity();
   bool media_ready_ = false;
+  // Set once the connect ramp is over (the set is complete or the grace
+  // ran out); gates the fps ladder the same way `media_ready_` does.
+  bool fps_ladder_armed_ = false;
   Timestamp first_path_ready_at_ = Timestamp::MinusInfinity();
   size_t active_count_ = 0;
   std::vector<std::string> active_ids_;

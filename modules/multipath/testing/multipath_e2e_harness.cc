@@ -2376,6 +2376,8 @@ std::string HarnessReport::ToJson() const {
                     estimate_counters.cap_writes_refused_reask);
     AppendJsonField(&item, "group_probes_refused",
                     estimate_counters.group_probes_refused);
+    AppendJsonField(&item, "ramp_holds",
+                    estimate_counters.ramp_holds);
     AppendJsonField(&item, "dissolves", estimate_counters.dissolves);
     AppendJsonField(&item, "demotions", estimate_counters.demotions);
     AppendJsonField(&item, "readmissions", estimate_counters.readmissions);
