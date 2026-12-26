@@ -15,9 +15,7 @@
 #include <cstring>
 #include <string>
 
-#include "nearo/client/http_lease_server.h"
 #include "nearo/demo/demo_endpoint.h"
-#include "rtc_base/logging.h"
 
 int main(int argc, char* argv[]) {
   const std::span<char*> args(argv, static_cast<size_t>(argc));
@@ -62,22 +60,21 @@ int main(int argc, char* argv[]) {
   number_of("local_port_base", &local_port_base);
   number_of("want", &want);
   number_of("stats_interval_ms", &stats_interval_ms);
-  if (getenv("NEARO_DEBUG") != nullptr) {
-    webrtc::LogMessage::LogToDebug(::getenv("NEARO_TRACE") != nullptr ? webrtc::LS_VERBOSE : webrtc::LS_INFO);
-    webrtc::LogMessage::LogTimestamps();
-    // Direct probe of the HTTP binding: is a lease obtainable from this
-    // process at all?
-    webrtc::nearo::HttpLeaseServer probe("127.0.0.1", server_port, token);
-    auto result = probe.RequestLease({"probe-direct",
-                                      webrtc::multipath::LeaseEndpointRole::kControlled,
-                                      2, ""});
-    std::fprintf(stderr, "DBG probe lease code=%d id=%s paths=%zu\n",
-                 static_cast<int>(result.code),
-                 result.lease.lease_id.c_str(), result.lease.paths.size());
+  std::string log_level, log_file;
+  text_of("log", &log_level);
+  text_of("log_file", &log_file);
+  {
+    std::string log_error;
+    if (!webrtc::nearo::ApplyDemoLogOptions(log_level, log_file,
+                                            &log_error)) {
+      std::fprintf(stderr, "%s\n", log_error.c_str());
+      return 2;
+    }
   }
   if (source.empty()) {
     std::fprintf(stderr, "usage: nearo_sender --source=video.y4m "
-                         "--token=T --session=ID [options]\n");
+                         "--token=T --session=ID [options]\n"
+                         "  --log=off|info|verbose --log_file=<path>\n");
     return 2;
   }
   config.session_id = session;

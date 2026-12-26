@@ -314,6 +314,41 @@ TEST_F(LeaseStoreTest, UsageAccumulatesPerPathAndDiesWithTheLease) {
   EXPECT_FALSE(store_.ReportUsage(lease.lease_id, usage, NowMs()));
 }
 
+TEST_F(LeaseStoreTest, CountersTrackTheLeaseLifecycle) {
+  const auto stats_of = [this] { return store_.GetStats(); };
+  EXPECT_EQ(stats_of().leases_granted, 0);
+  EXPECT_EQ(stats_of().lease_requests_ok, 0);
+
+  // One session, both roles asking: one grant, two answered requests.
+  LeaseStore::Lease lease;
+  ASSERT_EQ(store_.RequestLease("s1", "controlled", 2, "", 1000, &lease),
+            LeaseStore::CallResult::kOk);
+  ASSERT_EQ(store_.RequestLease("s1", "controller", 2, "", 1001, &lease),
+            LeaseStore::CallResult::kOk);
+  EXPECT_EQ(stats_of().leases_granted, 1);
+  EXPECT_EQ(stats_of().lease_requests_ok, 2);
+  EXPECT_EQ(stats_of().leases_released, 0);
+
+  // A renewal and a usage window each count once.
+  EXPECT_EQ(store_.RenewLease(lease.lease_id, 2000, &lease),
+            LeaseStore::CallResult::kOk);
+  EXPECT_EQ(stats_of().renewals_ok, 1);
+  EXPECT_EQ(store_.ReportUsage(lease.lease_id, {}, 2100), true);
+  EXPECT_EQ(stats_of().usage_reports_ok, 1);
+
+  // An explicit release counts once; a second one is idempotent silence.
+  EXPECT_TRUE(store_.ReleaseLease(lease.lease_id));
+  EXPECT_FALSE(store_.ReleaseLease(lease.lease_id));
+  EXPECT_EQ(stats_of().leases_released, 1);
+
+  // A lease nobody releases ends in the expiry counter.
+  ASSERT_EQ(store_.RequestLease("s2", "controlled", 2, "", 3000, &lease),
+            LeaseStore::CallResult::kOk);
+  store_.SweepExpired(3000 + 6000);
+  EXPECT_EQ(stats_of().leases_expired, 1);
+  EXPECT_EQ(stats_of().leases_released, 1);
+}
+
 TEST_F(LeaseStoreTest, BadRequestsAndCapacity) {
   LeaseStore::Lease lease;
   EXPECT_EQ(store_.RequestLease("", "controlled", 2, "", NowMs(), &lease),
@@ -673,6 +708,13 @@ TEST_F(ControlPlaneHttpTest, LeaseRoundTripOverHttp) {
       HttpCall(port_, "GET", "/v1/stats", "", auth).body,
       empty_stats));
   EXPECT_EQ(empty_stats["sessions"].asInt(), 0);
+  // The lifecycle the summary and the operators read: both roles asked
+  // once (2), one grant, one renewal, one usage window, one release.
+  EXPECT_EQ(empty_stats["lease_requests_ok"].asInt64(), 2);
+  EXPECT_EQ(empty_stats["leases_granted"].asInt64(), 1);
+  EXPECT_EQ(empty_stats["renewals_ok"].asInt64(), 1);
+  EXPECT_EQ(empty_stats["usage_reports_ok"].asInt64(), 1);
+  EXPECT_EQ(empty_stats["leases_released"].asInt64(), 1);
 }
 
 TEST_F(ControlPlaneHttpTest, MalformedRequestsAre400) {
@@ -1008,6 +1050,16 @@ TEST_F(LeaseClientOverHttpTest, RequestRenewUsageReleaseOverLoopbackHttp) {
   client.Stop(start + TimeDelta::Millis(2400));
   EXPECT_FALSE(store_->HasLease(lease_id));
   EXPECT_EQ(store_->GetStats().paths_allocated, 0);
+
+  // The lifecycle, as an operator reads it off /v1/stats: one lease that
+  // both ends of the demo share, answered requests, renewals, usage
+  // windows, one release.
+  const LeaseStore::Stats counters = store_->GetStats();
+  EXPECT_EQ(counters.leases_granted, 1);
+  EXPECT_GE(counters.lease_requests_ok, 1);
+  EXPECT_GE(counters.renewals_ok, 1);
+  EXPECT_GE(counters.usage_reports_ok, 2);
+  EXPECT_EQ(counters.leases_released, 1);
 }
 
 TEST_F(LeaseClientOverHttpTest, BadTokenDegradesWithoutALease) {

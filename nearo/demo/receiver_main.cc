@@ -59,6 +59,17 @@ int main(int argc, char* argv[]) {
   number_of("local_port_base", &local_port_base);
   number_of("want", &want);
   number_of("stats_interval_ms", &stats_interval_ms);
+  std::string log_level, log_file;
+  text_of("log", &log_level);
+  text_of("log_file", &log_file);
+  {
+    std::string log_error;
+    if (!webrtc::nearo::ApplyDemoLogOptions(log_level, log_file,
+                                            &log_error)) {
+      std::fprintf(stderr, "%s\n", log_error.c_str());
+      return 2;
+    }
+  }
   config.session_id = session;
   config.server_host = server_host;
   config.server_port = server_port;

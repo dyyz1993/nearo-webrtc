@@ -408,11 +408,12 @@ void PathController::EvaluateProbeStep(PathRuntime& path, Timestamp now) {
       static_cast<uint64_t>(path.probe_rate_kbps) *
       std::max<int64_t>(0, asked_window_ms) / 8;
   if (emitted_bytes * 5 < asked_bytes * 4) {
-    fprintf(stderr, "SKIP t=%lldms %s step=%zu emitted=%llu asked=%llu rate=%d connect=%d\n",
-            static_cast<long long>(now.ms()), path.id.c_str(), path.probe_step,
-            static_cast<unsigned long long>(emitted_bytes),
-            static_cast<unsigned long long>(asked_bytes),
-            path.probe_rate_kbps, path.connect_probe ? 1 : 0);
+    RTC_LOG(LS_VERBOSE) << "PROBE skip t=" << now.ms() << "ms " << path.id
+                        << " step=" << path.probe_step
+                        << " emitted=" << emitted_bytes
+                        << " asked=" << asked_bytes
+                        << " rate=" << path.probe_rate_kbps
+                        << " connect=" << (path.connect_probe ? 1 : 0);
     ++path.probe_step;
     if (path.probe_step >= path.probe_steps.size()) {
       FinishProbe(path, now);
@@ -1171,7 +1172,14 @@ void PathController::RunRateControl(Timestamp now) {
           config_.path_rate_ceiling_kbps,
           static_cast<int>(path.capacity_kbps * step + 0.5));
       if (grown > path.capacity_kbps) {
-        TraceEstimate(path.id, "ambient", path.capacity_kbps, grown, now, path.queue_delay_ms, path.loss_ratio);
+        // One line per path every 400 ms: the ambient growth writes every
+        // control tick while the path is saturated.
+        if (path.last_ambient_trace.IsMinusInfinity() ||
+            now - path.last_ambient_trace >= TimeDelta::Millis(400)) {
+          path.last_ambient_trace = now;
+          TraceEstimate(path.id, "ambient", path.capacity_kbps, grown, now,
+                        path.queue_delay_ms, path.loss_ratio);
+        }
         path.capacity_kbps = grown;
       }
     }
@@ -1259,23 +1267,34 @@ void PathController::StartGroupProbe(Timestamp now) {
   // media, its cap is what the quality decision is reading, and no member
   // is congested right now.
   std::map<int, int> group_sizes;
+  // The groups' quota sums, accumulated before the queue delay check so
+  // no active member is missed, and whether any member carries no quota
+  // at all (0 = unlimited): one unlimited member leaves the group
+  // unbounded.
+  std::map<int, int64_t> group_quota_sum;
+  std::set<int> unlimited_groups;
   std::set<int> congested_groups;
   for (const auto& owned : paths_) {
     if (owned->phase != PathPhase::kActive || owned->probing) {
       continue;
     }
     const int root = GroupRoot(group_parent_, static_cast<int>(IndexOf(*owned)));
+    // The quota binds a group only when the cap already sits at what
+    // every member is paid for together. One member at its own ceiling
+    // clamps its share (`EffectiveRateKbps`) and nothing else: gating
+    // the probe on a single quota-bound member turned a leased
+    // session's estimate into a ratchet that could only fall - the cap
+    // reset sat just above what the demand limited members carried, and
+    // the probe that would have justified more never ran again.
+    if (owned->quota_kbps > 0) {
+      group_quota_sum[root] += owned->quota_kbps;
+    } else {
+      unlimited_groups.insert(root);
+    }
     if (owned->queue_delay_ms > kGrowthProbeQueueDelayMs) {
       // One member with a full queue is enough: the group's delivery over
       // the step would then include that queue draining, which reads as
       // room that is not there.
-      congested_groups.insert(root);
-      continue;
-    }
-    if (QuotaBound(*owned)) {
-      // One member whose quota binds is enough: the group step would push
-      // the shared link past what the lease pays for, and the group's
-      // own capacity estimate is capped by that quota anyway.
       congested_groups.insert(root);
       continue;
     }
@@ -1287,6 +1306,16 @@ void PathController::StartGroupProbe(Timestamp now) {
     if (group_cap_kbps_.count(candidate_root) == 0 ||
         congested_groups.count(candidate_root) > 0) {
       continue;
+    }
+    if (unlimited_groups.count(candidate_root) == 0) {
+      const auto quota = group_quota_sum.find(candidate_root);
+      const auto cap = group_cap_kbps_.find(candidate_root);
+      if (quota != group_quota_sum.end() && quota->second > 0 &&
+          cap != group_cap_kbps_.end() && cap->second >= quota->second) {
+        // The cap already uses the group's whole quota: a step past it
+        // would push the shared link past what the lease pays for.
+        continue;
+      }
     }
     if (size > members) {
       root = candidate_root;
@@ -1538,9 +1567,35 @@ void PathController::UpdateBottlenecks(Timestamp now) {
       // limit, not the sum of what each path can do alone. The headroom
       // pays for the encoder target's own margin, so the group runs just
       // under the link once the target is priced.
-      group_cap_kbps_[root] = std::max(
-          BackoffFloorKbps(),
-          static_cast<int>(config_.bottleneck_cap_headroom * delivered_kbps));
+      //
+      // A group that is not pushing against its cap is not proving the
+      // cap too high, though: a sighting at a fraction of the cap says
+      // "the probes' padding queued up", not "the link shrank" - and
+      // writing the cap there turns a demand limited group's estimate
+      // into a ratchet. The reset sits just above what the demand
+      // happens to be, the ladder follows it down, the demand falls with
+      // it, and the next reset cuts again. The cap is written only when
+      // the group was pushing at least 90% of what it stood at (or had
+      // no cap yet, or nothing measurable on the wire); the sighting
+      // itself is always recorded, so the merge and the decay semantics
+      // are unchanged. A shrunken link is not discovered here but by the
+      // quality input's carried bound: on a saturated link the delivery
+      // collapses, and the ladder reads the collapse whatever the cap
+      // says.
+      int64_t pushed_kbps = 0;
+      for (PathRuntime* member : members) {
+        pushed_kbps += member->sent_kbps;
+      }
+      const auto existing = group_cap_kbps_.find(root);
+      const bool saturated =
+          existing == group_cap_kbps_.end() || pushed_kbps <= 0 ||
+          pushed_kbps >=
+              static_cast<int64_t>(0.90 * static_cast<double>(existing->second));
+      if (saturated) {
+        group_cap_kbps_[root] = std::max(
+            BackoffFloorKbps(),
+            static_cast<int>(config_.bottleneck_cap_headroom * delivered_kbps));
+      }
       group_last_shared_overload_.insert_or_assign(root, now);
     } else {
       // The cap itself only grows on the word of a probe
@@ -1802,7 +1857,9 @@ void PathController::UpdateAggregate(Timestamp now) {
   // thresholds every time a path looks for spare capacity.
   const int overhead_kbps =
       parity_kbps_ + rtx_kbps_ + config_.control_overhead_kbps;
-  quality_.Update(drain_kbps_, overhead_kbps, now, ReceiveHealth(now));
+  priced_overhead_kbps_ = overhead_kbps;
+  quality_.Update(drain_kbps_, overhead_kbps, now, ReceiveHealth(now),
+                  media_ready_);
 }
 
 int PathController::EffectiveRateKbps(const PathRuntime& path) const {

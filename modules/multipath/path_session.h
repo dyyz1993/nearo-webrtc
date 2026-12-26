@@ -115,6 +115,11 @@ struct SessionStats {
   int encoder_target_kbps = 0;
   int media_rate_cap_kbps = 0;
   QualityTarget quality;
+  // The budget the quality policy's switch decisions read this tick
+  // (filtered), and the parity + rtx + control it priced the budget
+  // against. Evidence for every rung the ladder moved.
+  int policy_budget_kbps = 0;
+  int policy_overhead_kbps = 0;
   std::vector<QualityChange> quality_changes;
   // Every rung the fps ladder gave up or climbed, with the budget that
   // decided it, cumulative since connect.

@@ -1031,6 +1031,8 @@ void MultipathSession::UpdateSnapshot() {
   snapshot.encoder_target_kbps = EncoderTargetKbps();
   snapshot.media_rate_cap_kbps = controller_.MediaRateCapKbps();
   snapshot.quality = controller_.quality().target();
+  snapshot.policy_budget_kbps = controller_.quality().filtered_budget_kbps();
+  snapshot.policy_overhead_kbps = controller_.PricedOverheadKbps();
   snapshot.quality_changes = controller_.quality().changes();
   snapshot.fps_changes = controller_.quality().fps_changes();
   const std::optional<ReceiveHealthInput> policy_health =

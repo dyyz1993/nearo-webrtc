@@ -43,6 +43,7 @@
 #include "modules/multipath/quality_policy.h"
 #include "rtc_base/event.h"
 #include "modules/rtp_rtcp/include/rtp_header_extension_map.h"
+#include "rtc_base/logging.h"
 #include "nearo/client/http_lease_server.h"
 #include "json/json.h"
 #include "nearo/transport/udp_path_link.h"
@@ -250,10 +251,6 @@ class Y4mSource : public VideoSourceInterface<VideoFrame> {
     const int64_t render_ms =
         static_cast<int64_t>(1735500000000LL) +
         static_cast<int64_t>(frame_timestamp_us_ / 1000u);
-    if (emit_calls_ < 3 || emit_calls_ == 100) {
-      RTC_LOG(LS_WARNING) << "DEMO emit " << emit_calls_ << " render_ms="
-                          << render_ms << " us=" << frame_timestamp_us_;
-    }
     // The NTP stamp is set explicitly: the encoder compares it against
     // previous frames and drops anything that moves backwards, and the
     // render-time fallback path adds an internal offset that a stream
@@ -306,6 +303,18 @@ class StatsSink : public VideoSinkInterface<VideoFrame> {
     ++frames_;
     last_width_ = frame.width();
     last_height_ = frame.height();
+    if (first_frame_ms_ < 0) {
+      first_frame_ms_ = now;
+    } else {
+      // A display gap of more than 150 ms is a stall: the report keeps
+      // the list so the judge script can see whether the pipeline, not
+      // the policy, ate the framerate.
+      const int64_t gap = now - last_frame_ms_;
+      if (gap > 150) {
+        stalls_.emplace_back(now - first_frame_ms_, gap);
+      }
+    }
+    last_frame_ms_ = now;
     if (now - second_start_ms_ >= 1000) {
       const double fps = (frames_ - second_frames_) * 1000.0 /
                          std::max<int64_t>(1, now - second_start_ms_);
@@ -338,6 +347,11 @@ class StatsSink : public VideoSinkInterface<VideoFrame> {
   std::vector<double> fps_per_second() const {
     MutexLock lock(&lock_);
     return fps_per_second_;
+  }
+  // Display stalls (gaps above 150 ms): <time since the first frame, gap>.
+  std::vector<std::pair<int64_t, int64_t>> stalls() const {
+    MutexLock lock(&lock_);
+    return stalls_;
   }
   int width() const {
     MutexLock lock(&lock_);
@@ -387,6 +401,9 @@ class StatsSink : public VideoSinkInterface<VideoFrame> {
   int64_t second_start_ms_ RTC_GUARDED_BY(&lock_) = 0;
   int last_width_ RTC_GUARDED_BY(&lock_) = 0;
   int last_height_ RTC_GUARDED_BY(&lock_) = 0;
+  int64_t first_frame_ms_ RTC_GUARDED_BY(&lock_) = -1;
+  int64_t last_frame_ms_ RTC_GUARDED_BY(&lock_) = -1;
+  std::vector<std::pair<int64_t, int64_t>> stalls_ RTC_GUARDED_BY(&lock_);
   std::vector<double> fps_per_second_ RTC_GUARDED_BY(&lock_);
   std::string dump_path_;
   std::ofstream dump_stream_;
@@ -405,6 +422,68 @@ int64_t RunNowMs() {
       .count();
 }
 }  // namespace
+
+namespace {
+
+// Log lines go to the file as they are produced: a demo run that gets
+// killed hard still leaves its estimate traces behind. A few lines a
+// second make the per line flush cost a rounding error.
+class FileLogSink : public webrtc::LogSink {
+ public:
+  explicit FileLogSink(const std::string& path) : stream_(path, std::ios::app) {}
+  ~FileLogSink() override { stream_.close(); }
+  FileLogSink(const FileLogSink&) = delete;
+  FileLogSink& operator=(const FileLogSink&) = delete;
+
+  bool good() const { return stream_.good(); }
+  void OnLogMessage(const std::string& message) override {
+    stream_ << message << "\n";
+    stream_.flush();
+  }
+
+ private:
+  std::ofstream stream_;
+};
+
+}  // namespace
+
+bool ApplyDemoLogOptions(const std::string& level_name,
+                         const std::string& file_path,
+                         std::string* error) {
+  // "off" keeps the build default (warnings on stderr). The environment
+  // reads NEARO_TRACE=1 as "verbose": same switch the previous demo used,
+  // without the side effects it had.
+  std::string name = level_name;
+  const char* trace = ::getenv("NEARO_TRACE");
+  if (trace != nullptr && std::string(trace) == "1" &&
+      (name.empty() || name == "off")) {
+    name = "verbose";
+  }
+  webrtc::LoggingSeverity severity = webrtc::LS_WARNING;
+  if (name == "info") {
+    severity = webrtc::LS_INFO;
+  } else if (name == "verbose") {
+    severity = webrtc::LS_VERBOSE;
+  } else if (!name.empty() && name != "off") {
+    *error = "--log must be off, info or verbose, not '" + name + "'";
+    return false;
+  }
+  webrtc::LogMessage::LogToDebug(severity);
+  webrtc::LogMessage::LogTimestamps();
+  static FileLogSink* file_sink = nullptr;
+  if (!file_path.empty()) {
+    file_sink = new FileLogSink(file_path);
+    if (!file_sink->good()) {
+      *error = "cannot open log file '" + file_path + "'";
+      delete file_sink;
+      file_sink = nullptr;
+      return false;
+    }
+    // Warnings and up stay on stderr as well: the operator's live view.
+    webrtc::LogMessage::AddLogToStream(file_sink, severity);
+  }
+  return true;
+}
 
 bool RunDemoEndpoint(const DemoEndpointConfig& config,
                      std::string* report_json,
@@ -661,6 +740,20 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
   std::vector<std::string> per_second;
   std::vector<multipath::SessionStats> last_stats;
   int64_t last_tick_ms = 0;
+  // Evidence timelines. The sender samples the policy and the scheduler
+  // every 100 ms (paths every 500 ms), the receiver its display every
+  // 1 s: the judge script reads them instead of the per second stdout
+  // lines, whose windows close only when a frame arrives.
+  Json::Value sender_timeline(Json::arrayValue);
+  Json::Value path_timeline(Json::arrayValue);
+  Json::Value resolution_changes(Json::arrayValue);
+  Json::Value receiver_timeline(Json::arrayValue);
+  int64_t timeline_base_ms = -1;
+  int64_t last_path_sample_ms = -1;
+  int64_t last_receiver_sample_ms = -1;
+  multipath::SchedulerStats last_scheduler;
+  int64_t last_scheduler_ms = -1;
+  multipath::VideoResolution applied_resolution = multipath::VideoResolution::k720p;
   while (RunNowMs() < end_ms) {
     ::usleep(100 * 1000);
     SendTaskOnQueue(queue.get(), [&] {
@@ -677,14 +770,27 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
           last_frames_encoded = send.frames_encoded;
         }
         // Apply the quality policy's decision to the capture and the
-        // encoder (fps moves reconfigure; resolution moves are taken by
-        // the next scaled frame).
+        // encoder. An fps move only re-rates the capture loop (the
+        // encoder's max framerate is not reconfigured); a resolution move
+        // is taken by the next scaled frame, whose new size restarts the
+        // encoder - that cost is why the policy holds a rung before
+        // giving it up.
         const int width = ResolutionWidth(stats.quality.resolution);
         const int height = ResolutionHeight(stats.quality.resolution);
         const int fps = stats.quality.fps;
         if (width != applied_width || height != applied_height ||
             fps != applied_fps) {
           const bool fps_changed = fps != applied_fps;
+          if (stats.quality.resolution != applied_resolution) {
+            Json::Value item(Json::objectValue);
+            item["t_ms"] = Json::Int64(timeline_base_ms < 0
+                                           ? 0
+                                           : now.ms() - timeline_base_ms);
+            item["from"] = ResolutionName(applied_resolution);
+            item["to"] = ResolutionName(stats.quality.resolution);
+            resolution_changes.append(item);
+            applied_resolution = stats.quality.resolution;
+          }
           applied_width = width;
           applied_height = height;
           applied_fps = fps;
@@ -693,12 +799,90 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
             source->SetFps(fps);
           }
         }
+        // The 100 ms policy/scheduler trace.
+        if (timeline_base_ms < 0) {
+          timeline_base_ms = now.ms();
+          last_scheduler = stats.scheduler;
+          last_scheduler_ms = now.ms();
+        }
+        {
+          Json::Value item(Json::objectValue);
+          item["t_ms"] = Json::Int64(now.ms() - timeline_base_ms);
+          item["resolution"] = ResolutionName(stats.quality.resolution);
+          item["policy_fps"] = stats.quality.fps;
+          item["policy_usable_kbps"] = stats.quality.usable_bandwidth_kbps;
+          item["policy_budget_kbps"] = stats.policy_budget_kbps;
+          item["policy_overhead_kbps"] = stats.policy_overhead_kbps;
+          item["encoder_target_kbps"] = stats.encoder_target_kbps;
+          item["media_rate_cap_kbps"] = stats.media_rate_cap_kbps;
+          item["aggregate_rate_kbps"] = stats.aggregate_rate_kbps;
+          item["active_paths"] = Json::UInt64(stats.active_count);
+          item["frames_encoded"] = Json::UInt64(last_frames_encoded);
+          item["picture_loss_requests"] = Json::UInt64(stats.pli_received);
+          // Scheduler rate counters over the window since the previous
+          // sample, in kbps.
+          const int64_t dt_ms =
+              std::max<int64_t>(1, now.ms() - last_scheduler_ms);
+          auto kbps_of = [dt_ms](uint64_t now_bytes, uint64_t before_bytes) {
+            const int64_t delta = static_cast<int64_t>(now_bytes) -
+                                  static_cast<int64_t>(before_bytes);
+            return delta > 0
+                       ? static_cast<Json::Int64>(delta * 8 / dt_ms)
+                       : Json::Int64(0);
+          };
+          item["media_kbps_1s"] = kbps_of(stats.scheduler.media_bytes,
+                                          last_scheduler.media_bytes);
+          item["parity_kbps_1s"] = kbps_of(stats.scheduler.parity_bytes,
+                                           last_scheduler.parity_bytes);
+          item["rtx_kbps_1s"] = kbps_of(stats.scheduler.rtx_bytes,
+                                        last_scheduler.rtx_bytes);
+          item["padding_kbps_1s"] = kbps_of(stats.scheduler.padding_bytes,
+                                            last_scheduler.padding_bytes);
+          sender_timeline.append(item);
+          last_scheduler = stats.scheduler;
+          last_scheduler_ms = now.ms();
+        }
+        // The 500 ms per path trace: the estimate, the shaping rate and
+        // the queue delay of every path, for the estimate side of the
+        // story.
+        if (last_path_sample_ms < 0 ||
+            now.ms() - last_path_sample_ms >= 500) {
+          last_path_sample_ms = now.ms();
+          for (const auto& path : stats.paths) {
+            Json::Value item(Json::objectValue);
+            item["t_ms"] = Json::Int64(now.ms() - timeline_base_ms);
+            item["path_id"] = path.id;
+            item["active"] = path.active;
+            item["bandwidth_kbps"] = path.bandwidth_kbps;
+            item["rate_kbps"] = path.rate_kbps;
+            item["queue_delay_ms"] = path.queue_delay_ms;
+            item["bottleneck_group"] = path.bottleneck_group;
+            item["probing"] = path.probing;
+            path_timeline.append(item);
+          }
+        }
       } else if (recv_stream != nullptr) {
         const VideoReceiveStreamInterface::Stats recv =
             recv_stream->GetStats();
         session->OnRenderedFrames(recv.frames_rendered, now);
         if (display != nullptr && display->frames() > 0 && !decode_ok) {
           decode_ok = true;
+        }
+        // The 1 s display trace: the window the display fps is judged
+        // over, from cumulative counters, not from arrival paced windows.
+        if (last_receiver_sample_ms < 0 ||
+            now.ms() - last_receiver_sample_ms >= 1000) {
+          if (last_receiver_sample_ms < 0) {
+            timeline_base_ms = now.ms();
+          }
+          last_receiver_sample_ms = now.ms();
+          Json::Value item(Json::objectValue);
+          item["t_ms"] = Json::Int64(now.ms() - timeline_base_ms);
+          item["frames_displayed"] =
+              Json::UInt64(display != nullptr ? display->frames() : 0);
+          item["frames_decoded"] = Json::UInt64(recv.frames_decoded);
+          item["frames_dropped"] = Json::UInt64(recv.frames_dropped);
+          receiver_timeline.append(item);
         }
       }
     });
@@ -716,6 +900,8 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
                   ResolutionName(stats.quality.resolution) + " fps " +
                   std::to_string(stats.quality.fps) + " usable " +
                   std::to_string(stats.quality.usable_bandwidth_kbps) +
+                  " budget " + std::to_string(stats.policy_budget_kbps) +
+                  " ovh " + std::to_string(stats.policy_overhead_kbps) +
                   " kbps, paths " + std::to_string(stats.active_count) + "/" +
                   std::to_string(stats.paths.size());
           uint64_t tx = 0;
@@ -801,6 +987,11 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
     for (const multipath::FpsChange& change : stats.fps_changes) {
       Json::Value item(Json::objectValue);
       item["at_ms"] = Json::Int64(change.at.ms());
+      // t_ms is relative to the session's first timeline sample; the raw
+      // clock value stays in at_ms.
+      item["t_ms"] = Json::Int64(timeline_base_ms < 0
+                                     ? 0
+                                     : change.at.ms() - timeline_base_ms);
       item["from"] = change.from;
       item["to"] = change.to;
       item["usable_kbps"] = change.usable_kbps;
@@ -808,6 +999,9 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
       rungs.append(item);
     }
     report["fps_changes"] = rungs;
+    report["timeline"] = sender_timeline;
+    report["path_timeline"] = path_timeline;
+    report["resolution_changes"] = resolution_changes;
   } else {
     frames_displayed = display->frames();
     report["frames_displayed"] = Json::UInt64(frames_displayed);
@@ -827,6 +1021,15 @@ bool RunDemoEndpoint(const DemoEndpointConfig& config,
     report["frames_dropped"] = Json::UInt64(last_recv_stats.frames_dropped);
     report["freeze_count"] = last_recv_stats.freeze_count;
     report["jitter_buffer_ms"] = last_recv_stats.jitter_buffer_ms;
+    report["frames_timeline"] = receiver_timeline;
+    Json::Value stall_values(Json::arrayValue);
+    for (const auto& [at_ms, gap_ms] : display->stalls()) {
+      Json::Value item(Json::objectValue);
+      item["t_ms"] = Json::Int64(at_ms);
+      item["gap_ms"] = Json::Int64(gap_ms);
+      stall_values.append(item);
+    }
+    report["stalls"] = stall_values;
   }
 
   // Per path: what this endpoint sent or received, the measured RTT, and

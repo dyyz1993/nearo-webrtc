@@ -137,7 +137,7 @@ The shaper holds no kernel state; stopping it is the whole cleanup.
 1. The endpoint's `LeaseClient` posts `/v1/leases` with its session uuid
    and role; the answer's `endpoint` fields feed `UdpPathNetwork::AddPath`.
 2. Media flows through the relay ports; usage windows go to `/v1/usage`
-   every 10 s.
+   every `usage_interval_ms` (5 s for the demo endpoints).
 3. Renewal happens inside the TTL (the client renews at 80% of it);
    release is `DELETE /v1/leases/{id}` on normal teardown, TTL sweep on
    abnormal.

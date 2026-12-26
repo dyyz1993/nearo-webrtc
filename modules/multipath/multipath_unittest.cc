@@ -1451,10 +1451,15 @@ TEST(QualityControllerTest, FpsWalksDownOneRungPerUpdateAndBackUpOnDwell) {
   QualityControllerConfig config;
   config.start_fps = 60;
   config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  config.fps_protected_resolution_confirm_ms = 0;
+  config.fps_up_window_ms = 200;
+  config.fps_up_confirm_windows = 1;
   QualityController controller(config);
 
-  // Starved: 720p, and the fps ladder steps 60 -> 50 -> 40 -> 30 -> 25 -> 20
-  // one rung per update.
+  // Starved: the first update takes the resolution to its floor (the
+  // budget is under the 1080p margin by far) and the fps ladder steps
+  // 60 -> 50 -> 40 -> 30 -> 25 -> 20 one rung per update.
   const int starved_update_ms = 100;
   for (int fps = 50; fps >= 20; fps -= (fps > 30 ? 10 : 5)) {
     controller.Update(1000, 0,
@@ -1466,20 +1471,22 @@ TEST(QualityControllerTest, FpsWalksDownOneRungPerUpdateAndBackUpOnDwell) {
   controller.Update(1000, 0, Timestamp::Millis(5000));
   EXPECT_EQ(controller.target().fps, 20);
 
-  // A rich budget: the rungs come back, but only after the dwell.
-  controller.Update(100000, 0, Timestamp::Millis(5100));
+  // A rich budget: the rungs come back, one per filled surplus window.
+  // 40000 usable is a 32000 media budget - over 1.1x of every 720p rung's
+  // need up to 60 fps, but not of the 4k one.
+  controller.Update(40000, 0, Timestamp::Millis(5100));
   EXPECT_EQ(controller.target().fps, 20);
-  controller.Update(100000, 0, Timestamp::Millis(5300));
+  controller.Update(40000, 0, Timestamp::Millis(5300));
   EXPECT_EQ(controller.target().fps, 25);
-  controller.Update(100000, 0, Timestamp::Millis(5500));
+  controller.Update(40000, 0, Timestamp::Millis(5500));
   EXPECT_EQ(controller.target().fps, 30);
-  controller.Update(100000, 0, Timestamp::Millis(5700));
+  controller.Update(40000, 0, Timestamp::Millis(5700));
   EXPECT_EQ(controller.target().fps, 40);
-  controller.Update(100000, 0, Timestamp::Millis(5900));
+  controller.Update(40000, 0, Timestamp::Millis(5900));
   EXPECT_EQ(controller.target().fps, 50);
-  controller.Update(100000, 0, Timestamp::Millis(6100));
+  controller.Update(40000, 0, Timestamp::Millis(6100));
   EXPECT_EQ(controller.target().fps, 60);
-  // Even a 100000 kbps budget cannot take the 4k step at a 60 fps start:
+  // Even a 40000 kbps budget cannot take the 4k step at a 60 fps start:
   // the transmitted peak of 40 Mbps prices the 4k media budget at 32000,
   // and 4k at 60 fps needs 50000. The stream holds 1440p at the full 60.
   EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
@@ -1532,6 +1539,8 @@ TEST(QualityControllerTest, StaysBelowWhenTheStepCannotPayTheStartFps) {
   QualityControllerConfig config;
   config.start_fps = 60;
   config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  config.fps_protected_resolution_confirm_ms = 0;
   QualityController controller(config);
   // 26000 usable, a 20800 budget: 1440p is above its threshold but 1440p
   // at 60 fps needs 24000. The stream holds 1080p@60 (1080p@60 needs 9000).
@@ -1541,12 +1550,23 @@ TEST(QualityControllerTest, StaysBelowWhenTheStepCannotPayTheStartFps) {
   EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
   EXPECT_EQ(controller.target().fps, 60);
   EXPECT_EQ(controller.bandwidth_limited(), true);
-  // A real famine still prices the framerate at the resolution it holds:
-  // 6000 usable is a 4800 budget, 1080p@60 needs 9000, 1080p@30 needs 4500
-  // - the fps ladder steps down inside 1080p.
+  // A real famine prices the resolution first while the framerate is
+  // above the protected floor: 6000 usable is a 4800 budget, under the
+  // 1080p@60 margin (7200) - the fps protection gives up the 1080p rung
+  // and keeps the 60.
   controller.Update(6000, 0, Timestamp::Millis(1000));
-  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
-  EXPECT_LT(controller.target().fps, 60);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.target().fps, 60);
+  ASSERT_FALSE(controller.changes().empty());
+  EXPECT_EQ(controller.changes().back().reason,
+            QualityChangeReason::kFpsProtection);
+  // With the resolution at its floor, the next famine update takes the
+  // framerate: a deeper famine (4000 usable is a 3200 budget, under the
+  // 720p@60 margin of 4800 - the 6000 usable one converges to 4800 from
+  // above and never crosses) sheds the rung.
+  controller.Update(4000, 0, Timestamp::Millis(2000));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.target().fps, 50);
 }
 
 // Every rung the ladder gives up or climbs is recorded with the budget
@@ -1576,18 +1596,37 @@ TEST(QualityControllerTest, FpsDownStepWaitsForTheDownDwell) {
   controller.Update(11250, 0, Timestamp::Millis(300));
   controller.Update(11250, 0, Timestamp::Millis(400));
   EXPECT_EQ(controller.target().fps, 60);
-  // A famine that outlasts the dwell gives the rung up: the timer starts
-  // at 1400 and the 250 ms dwell is outlived at 1651.
+  // A famine that outlasts the dwell starts the confirms: at 1651 the
+  // dwell (250 ms) is outlived but neither the fps confirm (dwell + 500)
+  // nor the fps protection's own longer one has run, so no rung moves.
   controller.Update(6000, 0, Timestamp::Millis(1400));
   controller.Update(6000, 0, Timestamp::Millis(1450));
   controller.Update(6000, 0, Timestamp::Millis(1651));
-  EXPECT_EQ(controller.target().fps, 50);
+  EXPECT_EQ(controller.target().fps, 60);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  controller.Update(6000, 0, Timestamp::Millis(2000));
+  EXPECT_EQ(controller.target().fps, 60)
+      << "the fps confirm is dwell + 500, which ends at 2150";
+  // At 3450 the fps protection's confirm (dwell + 1750) is outlived: the
+  // 1080p rung goes, the 60 stays.
+  controller.Update(6000, 0, Timestamp::Millis(3450));
+  ASSERT_EQ(controller.changes().size(), 1u);
+  EXPECT_EQ(controller.changes().back().from, VideoResolution::k1080p);
+  EXPECT_EQ(controller.changes().back().to, VideoResolution::k720p);
+  EXPECT_EQ(controller.changes().back().reason,
+            QualityChangeReason::kFpsProtection);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.target().fps, 60);
 }
 
 TEST(QualityControllerTest, FpsChangesAreRecorded) {
   QualityControllerConfig config;
   config.start_fps = 60;
   config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  config.fps_protected_resolution_confirm_ms = 0;
+  config.fps_up_window_ms = 200;
+  config.fps_up_confirm_windows = 1;
   QualityController controller(config);
   // Walk down: 3750 usable is the 720p@30 budget, from a 60 fps start.
   controller.Update(3750, 0, Timestamp::Millis(0));
@@ -1598,22 +1637,347 @@ TEST(QualityControllerTest, FpsChangesAreRecorded) {
   for (const FpsChange& change : controller.fps_changes()) {
     EXPECT_LT(change.to, change.from);
     EXPECT_EQ(change.budget_kbps, 3000);
+    // Every recorded rung carries the numbers the decision compared.
+    EXPECT_EQ(change.need_kbps, FpsNeedKbps(VideoResolution::k720p,
+                                            change.from));
+    EXPECT_EQ(change.overhead_kbps, 0);
+    EXPECT_EQ(change.reason, FpsChangeReason::kFamine);
   }
   const size_t down_count = controller.fps_changes().size();
-  // Walk back up on the dwell, one rung per update: 8000 usable is a 6400
-  // budget, which pays for 720p at 60 fps (6000).
-  controller.Update(8000, 0, Timestamp::Millis(5000));
-  controller.Update(8000, 0, Timestamp::Millis(5200));
-  controller.Update(8000, 0, Timestamp::Millis(5400));
-  controller.Update(8000, 0, Timestamp::Millis(5600));
-  controller.Update(8000, 0, Timestamp::Millis(5800));
-  controller.Update(8000, 0, Timestamp::Millis(6000));
+  // Walk back up, one rung per filled surplus window: 9000 usable is a
+  // 7200 budget, over 1.1x of the 720p@60 need (6600).
+  controller.Update(9000, 0, Timestamp::Millis(5000));
+  controller.Update(9000, 0, Timestamp::Millis(5200));
+  controller.Update(9000, 0, Timestamp::Millis(5400));
+  controller.Update(9000, 0, Timestamp::Millis(5600));
+  controller.Update(9000, 0, Timestamp::Millis(5800));
+  controller.Update(9000, 0, Timestamp::Millis(6000));
   EXPECT_EQ(controller.target().fps, 60);
   ASSERT_GT(controller.fps_changes().size(), down_count);
   for (size_t i = down_count; i < controller.fps_changes().size(); ++i) {
     EXPECT_GT(controller.fps_changes()[i].to,
               controller.fps_changes()[i].from);
     EXPECT_LE(controller.fps_changes()[i].to, 60);
+    EXPECT_EQ(controller.fps_changes()[i].reason, FpsChangeReason::kSurplus);
+    EXPECT_EQ(controller.fps_changes()[i].need_kbps,
+              FpsNeedKbps(VideoResolution::k720p,
+                          controller.fps_changes()[i].to));
+  }
+}
+
+// The climb needs three consecutive 500 ms windows of surplus: 1.5 s of
+// it moves one rung, anything shorter moves nothing - an estimate swing
+// across the rung's need lasts well under a second, and every swing
+// bought climb used to be paid back on the way down.
+TEST(QualityControllerTest, FpsUpStepNeedsConsecutiveSurplusWindows) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  // Off so the famine below walks the framerate, not the resolution.
+  config.fps_hold_floor = 0;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  QualityController controller(config);
+  // Settle at 1080p@50: 8000 usable is a 6400 budget, under the 60 rung's
+  // margin (7200) but above the 50 rung's (4000).
+  controller.Update(8000, 0, Timestamp::Millis(0));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_EQ(controller.target().fps, 50);
+
+  // Surplus from here on: 14000 usable is a 11200 budget, over 1.1x of
+  // the 60 rung's need (9900). 1400 ms of it fills two windows and part
+  // of the third - no rung.
+  for (int64_t t = 1000; t <= 2400; t += 100) {
+    controller.Update(14000, 0, Timestamp::Millis(t));
+    ASSERT_EQ(controller.target().fps, 50) << "t=" << t;
+  }
+  // The third window fills at 2500: one rung.
+  controller.Update(14000, 0, Timestamp::Millis(2500));
+  EXPECT_EQ(controller.target().fps, 60);
+  ASSERT_EQ(controller.fps_changes().size(), 2u);  // the settle + the climb
+  EXPECT_EQ(controller.fps_changes().back().reason, FpsChangeReason::kSurplus);
+  EXPECT_GT(controller.fps_changes().back().budget_kbps, 0);
+  EXPECT_EQ(controller.fps_changes().back().need_kbps,
+            FpsNeedKbps(VideoResolution::k1080p, 60));
+}
+
+// One update without the surplus restarts the count from zero: the rung
+// waits for three whole windows again.
+TEST(QualityControllerTest, FpsUpWindowsRestartOnADip) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_hold_floor = 0;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  QualityController controller(config);
+  controller.Update(8000, 0, Timestamp::Millis(0));
+  EXPECT_EQ(controller.target().fps, 50);
+
+  // 900 ms of surplus (two windows' worth and a bit), then one dip.
+  for (int64_t t = 1000; t <= 1900; t += 100) {
+    controller.Update(14000, 0, Timestamp::Millis(t));
+  }
+  controller.Update(8000, 0, Timestamp::Millis(2000));
+  EXPECT_EQ(controller.target().fps, 50);
+  // Surplus again from 2100: the full 1500 ms is owed from scratch.
+  for (int64_t t = 2100; t <= 3500; t += 100) {
+    controller.Update(14000, 0, Timestamp::Millis(t));
+    ASSERT_EQ(controller.target().fps, 50) << "t=" << t;
+  }
+  controller.Update(14000, 0, Timestamp::Millis(3600));
+  EXPECT_EQ(controller.target().fps, 60);
+}
+
+// A budget at the rung's need but under the surplus margin never climbs:
+// the margin is what the windows are asked for.
+TEST(QualityControllerTest, FpsUpStepNeedsTheSurplusMargin) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_hold_floor = 0;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  QualityController controller(config);
+  controller.Update(8000, 0, Timestamp::Millis(0));
+  EXPECT_EQ(controller.target().fps, 50);
+
+  // 11250 usable is a 9000 budget - exactly the 1080p@60 need, under the
+  // 1.1x margin. Three seconds of it move nothing beyond the settle rung
+  // the test started with.
+  for (int64_t t = 1000; t <= 4000; t += 200) {
+    controller.Update(11250, 0, Timestamp::Millis(t));
+    ASSERT_EQ(controller.target().fps, 50) << "t=" << t;
+  }
+  ASSERT_EQ(controller.fps_changes().size(), 1u);
+  EXPECT_EQ(controller.fps_changes()[0].reason, FpsChangeReason::kFamine);
+}
+
+// The confirm on top of the dwell: the first rung of a famine waits
+// dwell + confirm (750 ms here), the next ones only the dwell - the
+// famine is latched until the budget holds above the margin again.
+TEST(QualityControllerTest, FpsDownStepWaitsForTheConfirm) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_hold_floor = 0;
+  QualityController controller(config);
+  // Settle at 1080p@60: 11250 usable is a 9000 budget, exactly the rung's
+  // need and above its margin.
+  controller.Update(11250, 0, Timestamp::Millis(0));
+  controller.Update(11250, 0, Timestamp::Millis(200));
+  EXPECT_EQ(controller.target().fps, 60);
+
+  // The famine starts at 1000: the first rung goes at 1750 (750 ms of
+  // famine), the second 250 ms later (latched). 5000 usable keeps the
+  // filter above the resolution's own margin, so only fps rungs move.
+  controller.Update(5000, 0, Timestamp::Millis(1000));
+  controller.Update(5000, 0, Timestamp::Millis(1749));
+  EXPECT_EQ(controller.target().fps, 60);
+  controller.Update(5000, 0, Timestamp::Millis(1750));
+  EXPECT_EQ(controller.target().fps, 50);
+  ASSERT_EQ(controller.fps_changes().size(), 1u);
+  EXPECT_EQ(controller.fps_changes().back().reason, FpsChangeReason::kFamine);
+  EXPECT_GT(controller.fps_changes().back().budget_kbps, 0);
+  EXPECT_EQ(controller.fps_changes().back().need_kbps,
+            FpsNeedKbps(VideoResolution::k1080p, 60));
+  controller.Update(5000, 0, Timestamp::Millis(1999));
+  EXPECT_EQ(controller.target().fps, 50);
+  controller.Update(5000, 0, Timestamp::Millis(2000));
+  EXPECT_EQ(controller.target().fps, 40);
+  EXPECT_EQ(controller.fps_changes().back().reason, FpsChangeReason::kFamine);
+}
+
+// Before the media flows the usable bandwidth is not a measurement: the
+// fps ladder holds its rung and its timers, however long the zeros last.
+TEST(QualityControllerTest, FpsLadderHoldsUntilMediaIsReady) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  config.fps_protected_resolution_confirm_ms = 0;
+  QualityController controller(config);
+  for (int64_t t = 0; t <= 3000; t += 500) {
+    controller.Update(1000, 0, Timestamp::Millis(t), std::nullopt,
+                      /*fps_ladder_ready=*/false);
+    EXPECT_EQ(controller.target().fps, 60) << "t=" << t;
+    EXPECT_TRUE(controller.fps_changes().empty()) << "t=" << t;
+  }
+  // The resolution ladder still ran (its evidence is the resolution
+  // margin, which a zero budget is under); the first ready update moves
+  // the framerate, one rung.
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  controller.Update(1000, 0, Timestamp::Millis(3500), std::nullopt,
+                    /*fps_ladder_ready=*/true);
+  EXPECT_EQ(controller.target().fps, 50);
+  ASSERT_EQ(controller.fps_changes().size(), 1u);
+}
+
+// The fps protection's evidence trail: a famine above the floor gives up
+// resolution rungs, and each is recorded with its reason - the budget
+// down step from the resolution's own margin, the protection step, and
+// the famine step the framerate finally pays with.
+TEST(QualityControllerTest, FpsChangeCarriesItsEvidence) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_hold_floor = 0;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  QualityController controller(config);
+  // A famine priced with overhead: 5000 usable minus 1000 of parity and
+  // retransmission is a 3200 budget. The first update drops the
+  // resolution to its floor and sheds a rung; the rung's record carries
+  // the budget it read, the need it gave up and the overhead the budget
+  // was priced against.
+  controller.Update(5000, 1000, Timestamp::Millis(0));
+  ASSERT_EQ(controller.fps_changes().size(), 1u);
+  const FpsChange& famine = controller.fps_changes()[0];
+  EXPECT_EQ(famine.reason, FpsChangeReason::kFamine);
+  EXPECT_EQ(famine.budget_kbps, 3200);
+  EXPECT_EQ(famine.need_kbps, FpsNeedKbps(VideoResolution::k720p, 60));
+  EXPECT_EQ(famine.overhead_kbps, 1000);
+
+  // A collapse: climb to 1440p on a rich budget, then crash so deep that
+  // the fps rung goes under the resolution's own margin in the same
+  // update the resolution shed (1440p -> 1080p): the fps record says
+  // kCollapse.
+  for (int64_t t = 500; t <= 1000; t += 100) {
+    controller.Update(40000, 0, Timestamp::Millis(t));
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  controller.Update(2000, 0, Timestamp::Millis(2000));
+  ASSERT_GE(controller.fps_changes().size(), 2u);
+  EXPECT_EQ(controller.fps_changes().back().reason,
+            FpsChangeReason::kCollapse);
+  EXPECT_GT(controller.fps_changes().back().budget_kbps, 0);
+  EXPECT_EQ(controller.changes().back().reason,
+            QualityChangeReason::kBudgetDown);
+
+  // And a surplus: recover, hold the windows, climb - the record names
+  // the rung taken.
+  for (int64_t t = 3000; t <= 5000; t += 100) {
+    controller.Update(40000, 0, Timestamp::Millis(t));
+  }
+  ASSERT_GE(controller.fps_changes().size(), 3u);
+  const FpsChange& climb = controller.fps_changes().back();
+  EXPECT_EQ(climb.reason, FpsChangeReason::kSurplus);
+  EXPECT_GT(climb.to, climb.from);
+  EXPECT_GT(climb.need_kbps, 0);
+}
+
+// The order the product gives way above the floor: famine at 1440p@60
+// first gives up resolution rungs (one confirm each), the framerate
+// stays at 60 until the resolution is at its floor.
+TEST(QualityControllerTest, FamineGivesUpResolutionBeforeTheProtectedFramerate) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  // Climb to 1440p: 40000 usable is a 32000 budget, over the 1440p@60
+  // need (24000).
+  controller.Update(40000, 0, Timestamp::Millis(0));
+  controller.Update(40000, 0, Timestamp::Millis(200));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  EXPECT_EQ(controller.target().fps, 60);
+  ASSERT_EQ(controller.changes().size(), 1u);
+  EXPECT_EQ(controller.changes()[0].reason, QualityChangeReason::kBudgetUp);
+
+  // Famine from 1000 on, fed every 100 ms so the confirms run on the
+  // design timings: 5000 usable is a 4000 budget - under the 1440p
+  // resolution margin, so the resolution sheds to 1080p at once (its own
+  // immediate rule), but above the 1080p one, so nothing fires twice.
+  controller.Update(5000, 0, Timestamp::Millis(1000));
+  ASSERT_EQ(controller.changes().size(), 2u);
+  EXPECT_EQ(controller.changes()[1].from, VideoResolution::k1440p);
+  EXPECT_EQ(controller.changes()[1].to, VideoResolution::k1080p);
+  EXPECT_EQ(controller.changes()[1].reason, QualityChangeReason::kBudgetDown);
+  for (int64_t t = 1100; t <= 3000; t += 100) {
+    controller.Update(5000, 0, Timestamp::Millis(t));
+    ASSERT_EQ(controller.target().fps, 60) << "t=" << t;
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+  }
+  // The fps protection's confirm (dwell 250 + 1750, from the famine
+  // start at 1000) is out at 3100: the 1080p rung goes, the 60 keeps.
+  controller.Update(5000, 0, Timestamp::Millis(3100));
+  ASSERT_EQ(controller.changes().size(), 3u);
+  EXPECT_EQ(controller.changes()[2].from, VideoResolution::k1080p);
+  EXPECT_EQ(controller.changes()[2].to, VideoResolution::k720p);
+  EXPECT_EQ(controller.changes()[2].reason,
+            QualityChangeReason::kFpsProtection);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.target().fps, 60);
+  // At the floor resolution the latched famine finally takes the
+  // framerate, the next update.
+  controller.Update(5000, 0, Timestamp::Millis(3200));
+  EXPECT_EQ(controller.target().fps, 50);
+  ASSERT_EQ(controller.fps_changes().size(), 1u);
+  EXPECT_EQ(controller.fps_changes()[0].reason, FpsChangeReason::kFamine);
+  EXPECT_GT(controller.fps_changes()[0].budget_kbps, 0);
+  EXPECT_GT(controller.fps_changes()[0].need_kbps, 0);
+}
+
+// The rung the protection gave up stays unclimbed for the reclaim hold:
+// the swing that follows the famine would otherwise price it straight
+// back into the next one.
+TEST(QualityControllerTest, ProtectedRungIsNotRetakenBeforeTheReclaimHold) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  controller.Update(40000, 0, Timestamp::Millis(0));
+  controller.Update(40000, 0, Timestamp::Millis(200));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+
+  // The famine of the previous test: the protection gives 1440p then
+  // 1080p up (immediate rule, then the confirm) and holds the rung for
+  // 10 s from 3100.
+  controller.Update(5000, 0, Timestamp::Millis(1000));
+  for (int64_t t = 1100; t <= 3000; t += 100) {
+    controller.Update(5000, 0, Timestamp::Millis(t));
+  }
+  controller.Update(5000, 0, Timestamp::Millis(3100));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  controller.Update(5000, 0, Timestamp::Millis(3200));
+  EXPECT_EQ(controller.target().fps, 50);
+
+  // Rich again from 4000, fed every 100 ms: the framerate climbs back
+  // after its own surplus windows, the resolution stays at its floor
+  // until the hold ends at 13100.
+  for (int64_t t = 4000; t <= 12000; t += 100) {
+    controller.Update(40000, 0, Timestamp::Millis(t));
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k720p)
+        << "t=" << t;
+  }
+  EXPECT_EQ(controller.target().fps, 60);
+  // The hold is over at 13100; the ladder climbs one rung per dwell:
+  // 1080p at 13300 and 1440p at 13500. The 4k step stays out of reach:
+  // the transmitted peak of 40 Mbps prices the 4k@60 media budget at
+  // 32000, under its 50000 need.
+  controller.Update(40000, 0, Timestamp::Millis(13100));
+  controller.Update(40000, 0, Timestamp::Millis(13300));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  controller.Update(40000, 0, Timestamp::Millis(13500));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+}
+
+// A session starting at or below the floor runs the old order: famine
+// sheds framerate rungs directly, the protection never fires.
+TEST(QualityControllerTest, FpsHoldFloorIsTheStartFramerateAtOrBelowFifty) {
+  // At 50 the famine sheds a rung directly (budget 3700 is under the 50
+  // rung's margin of 4000, above the resolution's own 3600 line), and at
+  // 30 it sheds the resolution and the rung in the same update - either
+  // way the protection never enters the story.
+  struct Case {
+    int start_fps;
+    int usable;
+  };
+  const Case cases[] = {{50, 4625}, {30, 2500}};
+  for (const Case& c : cases) {
+    QualityControllerConfig config;
+    config.start_fps = c.start_fps;
+    config.fps_down_dwell_ms = 0;
+    config.fps_down_confirm_ms = 0;
+    QualityController controller(config);
+    controller.Update(c.usable, 0, Timestamp::Millis(0));
+    EXPECT_LT(controller.target().fps, c.start_fps) << "start " << c.start_fps;
+    for (const QualityChange& change : controller.changes()) {
+      EXPECT_NE(change.reason, QualityChangeReason::kFpsProtection);
+    }
   }
 }
 
@@ -1635,40 +1999,45 @@ TEST(QualityControllerTest, ManualModeKeepsTheStartFramerate) {
 TEST(QualityControllerTest, FpsDownStepWaitsForTheDownMargin) {
   QualityControllerConfig config;
   config.start_fps = 60;
-  // The margin band is what this test exercises; the dwell has its own.
+  // The margin band is what this test exercises; the dwell and the
+  // confirm have their own tests.
   config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  config.fps_protected_resolution_confirm_ms = 0;
+  config.fps_up_window_ms = 200;
+  config.fps_up_confirm_windows = 1;
   QualityController controller(config);
   // Settle at 720p@30: 3750 of usable budget minus no overhead is 3000 of
-  // media budget, exactly the 720p@30 need. The ladder comes down from the
-  // 60 start to meet it, one rung per update.
+  // media budget, exactly the 720p@30 need. The first update also drops
+  // the resolution to its floor (3000 is far under the 1080p margin);
+  // the rungs then come down from the 60 start one per update.
   controller.Update(3750, 0, Timestamp::Millis(0));
-  controller.Update(3750, 0, Timestamp::Millis(100));
-  controller.Update(3750, 0, Timestamp::Millis(200));
+  EXPECT_EQ(controller.target().fps, 50);
+  controller.Update(3750, 0, Timestamp::Millis(500));
+  EXPECT_EQ(controller.target().fps, 40);
+  controller.Update(3750, 0, Timestamp::Millis(1000));
   EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
   EXPECT_EQ(controller.target().fps, 30);
-  // A probe dip into the margin band (2400..3000) must not start an encoder
-  // restart: the rung is given up only below 80% of its need.
-  controller.Update(3375, 0, Timestamp::Millis(300));  // Budget 2700.
+  // A probe dip into the margin band (2400..3000) gives the rung up for
+  // nothing: the rung only goes below 80% of its need.
+  controller.Update(3375, 0, Timestamp::Millis(1500));  // Budget 2700.
+  controller.Update(3375, 0, Timestamp::Millis(1600));
   EXPECT_EQ(controller.target().fps, 30);
-  // A sustained famine below the margin (budget 2240 < 2400) takes the
-  // filter and then the rung a few updates later, one rung.
-  controller.Update(2800, 0, Timestamp::Millis(400));
+  // A famine below the margin (budget 2240 < 2400) takes the rung:
+  // with the confirm at 0, the update that reads under the margin sheds
+  // it.
+  controller.Update(2800, 0, Timestamp::Millis(2000));
+  EXPECT_EQ(controller.target().fps, 25);
+  // And back up only once the surplus has held a window: 4400 usable is a
+  // 3520 budget, over 1.1x of the 720p@30 need (3300). The filter has to
+  // climb out of the famine first; the window that fills then takes the
+  // rung, and 1.1x of the 720p@40 need (4400) is not reached, so 30
+  // holds.
+  controller.Update(4400, 0, Timestamp::Millis(2500));
+  EXPECT_EQ(controller.target().fps, 25);
+  controller.Update(4400, 0, Timestamp::Millis(2700));
   EXPECT_EQ(controller.target().fps, 30);
-  controller.Update(2800, 0, Timestamp::Millis(500));
-  EXPECT_EQ(controller.target().fps, 30);
-  controller.Update(2800, 0, Timestamp::Millis(600));
-  EXPECT_EQ(controller.target().fps, 25);
-  // And back up only after the full need of 30 holds, filtered and then for
-  // the dwell: 4000 of usable is 3200 of budget, above the 3000 need.
-  controller.Update(4000, 0, Timestamp::Millis(700));
-  EXPECT_EQ(controller.target().fps, 25);
-  controller.Update(4000, 0, Timestamp::Millis(800));
-  EXPECT_EQ(controller.target().fps, 25);
-  controller.Update(4000, 0, Timestamp::Millis(900));
-  EXPECT_EQ(controller.target().fps, 25);
-  controller.Update(4000, 0, Timestamp::Millis(1000));
-  EXPECT_EQ(controller.target().fps, 25);
-  controller.Update(4000, 0, Timestamp::Millis(1100));
+  controller.Update(4400, 0, Timestamp::Millis(3000));
   EXPECT_EQ(controller.target().fps, 30);
 }
 
@@ -2753,11 +3122,21 @@ class ControllerHarness {
         controller_.OnPingEcho(id, echo, now);
         ModelProbe(id, now);
         FeedReport(id);
+        if (sent_kbps_ > 0) {
+          controller_.OnSent(id,
+                             static_cast<size_t>(sent_kbps_) * 125 * 5 / 1000,
+                             now);
+        }
       }
       controller_.FastTick(now);
       controller_.Tick(now);
     }
   }
+
+  // Data-sent accounting fed on every tick, kbps per path: what the
+  // shared overload check reads as the group's push. 0 (the default)
+  // feeds nothing, which keeps every other test's behavior untouched.
+  int sent_kbps_ = 0;
 
   // Brings `id` from a candidate to an active path at the capacity its
   // connect probe measured. The activation time sits between the end of
@@ -3069,14 +3448,17 @@ namespace {
 // Brings two paths up, congests them together for one stretch (which
 // merges them into a shared bottleneck group with a cap), lets the queue
 // calm down and reports whether any probe padding went out afterwards -
-// the observable of a group probe. With `with_quota` the first path is
-// quota bound below its capacity, which must suppress the probe.
-void RunGroupProbe(bool with_quota, bool* saw_probe) {
+// the observable of a group probe. A quota above 0 is applied to the
+// path of the same letter; 0 leaves it unquotaed.
+void RunGroupProbe(int quota_a, int quota_b, bool* saw_probe) {
   ControllerHarness h(PathControllerConfig{});
   h.AddCandidate("a");
   h.AddCandidate("b");
-  if (with_quota) {
-    h.controller().SetPathQuota("a", 1000);
+  if (quota_a > 0) {
+    h.controller().SetPathQuota("a", quota_a);
+  }
+  if (quota_b > 0) {
+    h.controller().SetPathQuota("b", quota_b);
   }
   h.Start();
   h.CompleteHandshake("a");
@@ -3124,18 +3506,148 @@ void RunGroupProbe(bool with_quota, bool* saw_probe) {
 
 }  // namespace
 
-TEST(PathControllerQuotaTest, GroupProbeSuppressedWhenAnyMemberQuotaBound) {
+TEST(PathControllerQuotaTest, GroupProbeSuppressedWhenTheCapUsesTheGroupsQuota) {
   // The control run shows the group probe really fires without a quota,
   // so the assertion below can detect it.
   bool control_probed = false;
-  RunGroupProbe(/*with_quota=*/false, &control_probed);
+  RunGroupProbe(/*quota_a=*/0, /*quota_b=*/0, &control_probed);
   EXPECT_TRUE(control_probed) << "control run never group probed";
 
+  // Both members quotaed: the shared cap (the congestion verdict lands it
+  // at the backoff floor here) is past what the group's quotas together
+  // pay for, so pushing further is past the lease and the probe stays
+  // silent. One quotaed member is not enough to silence the group any
+  // more - that gate was the leased session's estimate ratchet.
   bool quota_probed = false;
-  RunGroupProbe(/*with_quota=*/true, &quota_probed);
+  RunGroupProbe(/*quota_a=*/1000, /*quota_b=*/1000, &quota_probed);
   EXPECT_FALSE(quota_probed)
-      << "group probe ran while a member was quota bound";
+      << "group probe ran while the cap used the group's whole quota";
+
+  // One member at its own ceiling, the other unlimited: the group has
+  // room left, its probe runs, and the quota clamps the member's share
+  // where it always did.
+  bool half_quota_probed = false;
+  RunGroupProbe(/*quota_a=*/1000, /*quota_b=*/0, &half_quota_probed);
+  EXPECT_TRUE(half_quota_probed)
+      << "one quotaed member silenced the whole group's probe";
 }
+
+TEST(PathControllerQuotaTest, GroupProbeRunsWhenMembersSitAtTheirQuotaCeiling) {
+  // The demo's shape: every member leased at kMaxPathBandwidthKbps, the
+  // estimates grown up against that ceiling. The group's quota sum is
+  // far above the cap the congestion verdict wrote, so the probe - the
+  // only thing that can ever raise the cap - runs.
+  bool ceiling_probed = false;
+  RunGroupProbe(/*quota_a=*/kMaxPathBandwidthKbps,
+                /*quota_b=*/kMaxPathBandwidthKbps, &ceiling_probed);
+  EXPECT_TRUE(ceiling_probed)
+      << "members at their quota ceiling silenced the group probe";
+}
+
+namespace {
+
+// One shared-overload sighting: 250 ms of a 60 ms echo delay on both
+// paths at 20% extra loss - the recipe that flags congestion on both
+// members of a group in the same ticks (the RunGroupProbe fixture's).
+void CongestBoth(ControllerHarness& h) {
+  h.loss_ratio_ = 0.6;
+  const int64_t end = h.now_ms() + 250;
+  while (h.now_ms() < end) {
+    h.Advance(h.now_ms() + 5);
+    PingEchoMessage echo;
+    echo.seq = 1;
+    echo.send_time_us = (h.now_ms() - 60) * 1000;
+    echo.recv_time_us = h.now_ms() * 1000;
+    h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+    h.controller().OnPingEcho("b", echo, Timestamp::Millis(h.now_ms()));
+  }
+  h.loss_ratio_ = 0.0;
+}
+
+// The summed shaping rate of the group: with a cap written, the shares
+// sum to it no matter how the per path capacities moved.
+int64_t GroupRateSum(ControllerHarness& h) {
+  int64_t sum = 0;
+  for (const std::string& id : {"a", "b"}) {
+    sum += h.SnapshotOf(id).rate_kbps;
+  }
+  return sum;
+}
+
+TEST(PathControllerSharedOverloadTest,
+     SharedOverloadKeepsTheCapOfADemandLimitedGroup) {
+  ControllerHarness h(PathControllerConfig{});
+  // The same quiet window the group probe fixture congests in: both
+  // paths active, no probe in flight.
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+
+  // Saturated sighting: the group pushes 6000 kbps and both members
+  // flag congestion - the cap is written from the delivery (1.1x).
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 600);
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the sighting never merged the paths";
+  const int64_t cap_after_sighting = GroupRateSum(h);
+  ASSERT_GT(cap_after_sighting, 2 * kMinPathBandwidthKbps)
+      << "the sighting never wrote a cap";
+
+  // Demand limited sighting: the group now pushes 1000 kbps against a
+  // cap of ~6600. The congestion is the probes' padding queueing, not
+  // the link shrinking - the cap keeps.
+  h.sent_kbps_ = 500;
+  h.data_kbps_ = 500;
+  h.Advance(h.now_ms() + 600);
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 600);
+  EXPECT_EQ(GroupRateSum(h), cap_after_sighting)
+      << "a demand limited sighting cut the cap";
+}
+
+TEST(PathControllerSharedOverloadTest,
+     SharedOverloadCutsTheCapOfASaturatedGroup) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  // Small numbers on purpose: the shares the cap hands out clamp at the
+  // per path rate ceiling (10 Mbps), and a cap past 20000 would be
+  // invisible in the sum.
+  h.sent_kbps_ = 1500;
+  h.data_kbps_ = 1500;
+  CongestBoth(h);
+  // A short calm: on loopback every group probe succeeds, and a long
+  // calm walks the cap up to the per path ceilings the sum cannot see
+  // past.
+  h.Advance(h.now_ms() + 200);
+  const int64_t cap_before = GroupRateSum(h);
+  ASSERT_GT(cap_before, 2 * kMinPathBandwidthKbps);
+  ASSERT_LT(cap_before, 2 * kMaxPathBandwidthKbps)
+      << "the cap is already past the observable ceiling";
+
+  // Saturated sighting at a higher push: the group pushes 10000 - well
+  // past 90% of the cap it stands at - so the link really is the limit
+  // now and the cap is rewritten from the delivery.
+  h.sent_kbps_ = 5000;
+  h.data_kbps_ = 5000;
+  h.Advance(h.now_ms() + 200);
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 200);
+  EXPECT_GT(GroupRateSum(h), cap_before)
+      << "a saturated sighting did not rewrite the cap";
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Quota counters in the scheduler
@@ -4035,8 +4547,8 @@ class MultipathSessionTest : public ::testing::Test {
 
   // `link` defaults to the accepting link; the usage and control plane
   // tests pass a link that stands in for the network instead.
-  void CreateSession(PathLink* link = nullptr) {
-    queue_.SendTask([this, link] {
+  void CreateSession(PathLink* link = nullptr, int start_fps = 30) {
+    queue_.SendTask([this, link, start_fps] {
       MultipathSessionConfig config;
       config.name = "test";
       config.session_id = 1;
@@ -4044,6 +4556,7 @@ class MultipathSessionTest : public ::testing::Test {
       config.queue = queue_.Get();
       config.field_trials = &field_trials_;
       config.link = link != nullptr ? link : &link_;
+      config.controller.quality.start_fps = start_fps;
       // Media the tests push through `SendRtp` (the transport the Call
       // uses) has to match what the scheduler strips and protects.
       config.send_media_payload_type = kTestMediaPayloadType;
@@ -4551,6 +5064,26 @@ TEST_F(MultipathSessionTest, CollectUsageTxBytesMatchTheNetworkCount) {
           << "usage reported " << usage->paths[0].tx_bytes
           << " wire bytes, the network counted " << entered;
     }
+  });
+  DestroySession();
+}
+
+TEST_F(MultipathSessionTest, FpsLadderHoldsBeforeTheFirstPath) {
+  // Before the first path comes up the usable bandwidth reads zero - a
+  // famine that is not a measurement. A 60 fps session ticks without any
+  // candidate: the ladder holds its start rung and records nothing.
+  CreateSession(&network_link_, /*start_fps=*/60);
+  queue_.SendTask([this] {
+    for (int i = 0; i < 20; ++i) {
+      session->TickForTest();
+      DriveSession(clock_.CurrentTime().ms() + 50, {});
+    }
+    const SessionStats stats = session->GetStats();
+    EXPECT_FALSE(stats.media_ready);
+    EXPECT_EQ(stats.quality.fps, 60)
+        << "the startup famine moved the framerate";
+    EXPECT_TRUE(stats.fps_changes.empty())
+        << "the startup famine recorded a rung";
   });
   DestroySession();
 }

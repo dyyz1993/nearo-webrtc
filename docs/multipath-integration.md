@@ -210,15 +210,33 @@ LeaseClient client(client_config, &server /*你的 LeaseServer*/, &pool);
 `PathController` 内部持有 `QualityController`，按可用带宽在
 720p → 1080p → 1440p → 4K 的阶梯上选择分辨率，并在预算不足时沿
 60 → 50 → 40 → 30 → 25 → 20 fps 的阶梯降帧率（20 fps 是硬底），带迟滞。
-两条对称的规则约束升档：
+**起始帧率高于 50 时，帧率先受保护**（`fps_hold_floor`，默认 50）：
+显示帧率是产品目标，帧率降档只改采集节拍，分辨率降档却是编码器重启
+（关键帧突发）——所以帧率还在地板之上、分辨率还有得让（高于 720p）时，
+一次饥荒降的是分辨率档，帧率保持。`fps_protected_resolution_confirm_ms`
+（默认 1750，加 250 ms 停留合计 2 s）是这条路的确认时间。到 720p 或帧率
+已到地板，才按下面的规则降帧率。为保护帧率而放弃的分辨率档，
+`fps_protection_reclaim_ms`（默认 10 s）内不回升。起始帧率 ≤50 的会话
+地板等于起始帧率，这条保护不生效。三条规则约束换档：
 
 - **升分辨率要按 `start_fps` 定价**：预算付不起下一档在起始帧率下的需求
   （`FpsNeedKbps(下一档, start_fps)`）就不升档。否则一次升档会让帧率阶梯
   往下走——采集帧率在没有带宽问题的网络条件下下降。4K 档另按
   `transmitted_peak_kbps`（默认 40 Mbps 的发送峰值）定价。
-- **降帧率档带 250 ms 停留**（`fps_down_dwell_ms`）：码率立即跟随预算，
-  但换档是编码器重启（关键帧突发），探针抖动造成的瞬时低预算不该触发它。
-  当预算同时跌破分辨率档的 margin（真崩溃）时不等停留，立即降帧率。
+- **降帧率档带 250 ms 停留加 500 ms 确认**（`fps_down_dwell_ms` +
+  `fps_down_confirm_ms`）：码率立即跟随预算，但降档是需求收缩，
+  探针摆动造成的瞬时低预算不该触发它。同一场饥荒的第一档走完
+  停留 + 确认（750 ms）之后饥荒被锁定（`famine_confirmed`），后续各档
+  只等 250 ms；预算回到 margin 之上连续 250 ms 后锁定解除。当预算同时
+  跌破分辨率档的 margin（真崩溃）时只等停留。
+- **升帧率档要连续富余**：连续 3 个 500 ms 窗（`fps_up_window_ms` ×
+  `fps_up_confirm_windows`，合计 1.5 s ≈ 300 ms RTT 下的两个组探测周期）
+  里每一拍预算都 ≥ 下一档全需的 1.1 倍（`fps_up_margin`）才升一档；
+  任何一拍不富余，计数清零重来。不对称是故意的：降档是安全，升档是赌注。
+- **媒体就绪前帧率阶梯不动**：路径未就绪时 usable 读零，那不是测量。
+  分辨率阶梯照常（启动时的 margin 判断不依赖带宽）。
+
+媒体未就绪时帧率阶梯整体冻结（不计时、不记录）；
 
 调用方唯一能给的开关都在 `PathControllerConfig::quality`
 （`QualityControllerConfig`）里：
@@ -234,8 +252,11 @@ LeaseClient client(client_config, &server /*你的 LeaseServer*/, &pool);
 把它送进 `Call`。分辨率/高度换算用模块提供的 `ResolutionWidth` /
 `ResolutionHeight` / `ResolutionName`（`quality_policy.h`）。
 帧率档的每次变化都记录在 `SessionStats::fps_changes` 里
-（时间、from→to、当时的可用带宽与预算）：降帧率在线上不可见，报告里
-必须能查到它为什么降。
+（时间、from→to、当时的可用带宽、滤波预算、被放弃/采取档的需求
+`need_kbps`、该拍定价的 `overhead_kbps`、原因 `reason`：kFamine / 
+kCollapse / kSurplus）；分辨率档的每次变化记录在 `SessionStats::
+quality_changes`（含 `budget_kbps` 与 `reason`：kBudgetUp / kBudgetDown /
+kHealth / kFpsProtection）：降档在线上不可见，报告里必须能查到它为什么降。
 
 ### 5.2 纠错（FEC）
 

@@ -122,6 +122,18 @@ class LeaseStore {
     int leases = 0;
     int paths_total = 0;
     int paths_allocated = 0;
+    // Lifecycle counters, cumulative since the store was built. One
+    // session is one lease that both endpoint roles share: a request
+    // answered out of the existing lease raises `lease_requests_ok` but
+    // not `leases_granted`, a release counts once, and a swept expiry
+    // counts as expired (a release after it is idempotent and counts
+    // nothing).
+    int64_t lease_requests_ok = 0;
+    int64_t leases_granted = 0;
+    int64_t renewals_ok = 0;
+    int64_t usage_reports_ok = 0;
+    int64_t leases_released = 0;
+    int64_t leases_expired = 0;
     std::vector<PathStats> paths;
   };
   Stats GetStats() const;
@@ -164,6 +176,13 @@ class LeaseStore {
   std::map<std::string, SessionState> sessions_;   // by session id
   std::map<std::string, std::string> lease_index_;  // lease id -> session id
   std::mt19937 rng_;
+  // Lifecycle counters, mirrored out through `Stats`.
+  int64_t lease_requests_ok_ = 0;
+  int64_t leases_granted_ = 0;
+  int64_t renewals_ok_ = 0;
+  int64_t usage_reports_ok_ = 0;
+  int64_t leases_released_ = 0;
+  int64_t leases_expired_ = 0;
 };
 
 }  // namespace nearo

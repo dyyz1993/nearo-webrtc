@@ -11,6 +11,12 @@
 # reports into a summary (path count, per path contribution, fps, RTT,
 # loss) and prints it.
 #
+# A hard killed previous run leaves processes behind; before starting,
+# anything listening on this demo's ports whose executable is one of
+# this checkout's demo binaries (or the shaper built from it) is reaped
+# by pid. A port held by a foreign program stops the run instead - the
+# script never kills a process it cannot identify.
+#
 # The run leaves no kernel state behind: the shaper is a user space
 # process, and the script verifies lo carries no qdiscs on exit.
 set -u
@@ -20,6 +26,7 @@ FPS=60
 SESSION=demo
 RUN=/tmp/nearo-demo
 NO_NETEM=0
+NO_REAP=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --duration) DURATION="$2"; shift 2;;
@@ -27,12 +34,14 @@ while [ $# -gt 0 ]; do
     --fps) FPS="$2"; shift 2;;
     --session) SESSION="$2"; shift 2;;
     --no-netem) NO_NETEM=1; shift;;
+    --no-reap) NO_REAP=1; shift;;
     --run-dir) RUN="$2"; shift 2;;
     *) echo "unknown arg $1"; exit 2;;
   esac
 done
 
 cd "$(dirname "$0")/../.." || exit 1
+ROOT="$(pwd)"
 for bin in out/Default/nearo_lease_server out/Default/nearo_sender \
            out/Default/nearo_receiver /tmp/link_shaper; do
   if [ ! -x "$bin" ]; then
@@ -42,18 +51,121 @@ for bin in out/Default/nearo_lease_server out/Default/nearo_sender \
     exit 1
   fi
 done
-for port in 8787 41024 41088; do
-  if ss -uln 2>/dev/null | grep -q ":$port " || ss -tln 2>/dev/null | grep -q ":$port "; then
+
+# The pids listening on $1 (tcp when $2 is tcp, udp otherwise). ss -p
+# prints pids only for the caller's own processes; the /proc fallback in
+# repo_demo_pids covers the rest.
+port_pids() {
+  local port="$1" proto="${2:-udp}"
+  local flag=-uln
+  [ "$proto" = "tcp" ] && flag=-tln
+  ss "$flag" -p 2>/dev/null | grep -E "[:.]$port[[:space:]]" \
+    | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u
+}
+
+# Term, wait up to 2 s, then kill. Returns when the process is gone.
+stop_pid() {
+  local pid="$1"
+  kill -TERM "$pid" 2>/dev/null || return 0
+  for _ in $(seq 1 20); do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -KILL "$pid" 2>/dev/null
+}
+
+# Pids whose executable is one of this checkout's demo binaries or the
+# shaper built from it. ss -p cannot always name the owner; the exe
+# link never lies.
+repo_demo_pids() {
+  local pid exe
+  for pid in $(pgrep -f 'out/Default/nearo_(lease_server|sender|receiver)|/tmp/link_shaper' 2>/dev/null); do
+    exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null)" || continue
+    case "$exe" in
+      "$ROOT/out/Default/nearo_lease_server"|\
+      "$ROOT/out/Default/nearo_sender"|\
+      "$ROOT/out/Default/nearo_receiver") echo "$pid";;
+      /tmp/link_shaper) echo "$pid";;
+    esac
+  done
+}
+
+# Reaps the leftovers of a previous hard killed run: demo processes of
+# this checkout still bound to the demo's ports. Foreign holders of the
+# ports are reported and stop the run.
+reap_stale() {
+  local candidates ports pid
+  ports="8787 40000 41024 41088"
+  candidates="$( { port_pids 8787 tcp; port_pids 40000 udp; \
+                   port_pids 41024 udp; port_pids 41088 udp; } | sort -u)"
+  if [ -z "$candidates" ] && [ "$(repo_demo_pids)" = "" ]; then
+    return 0
+  fi
+  for pid in $candidates $(repo_demo_pids); do
+    local exe cmdline
+    exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null)" || continue
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" || continue
+    case "$exe" in
+      "$ROOT/out/Default/nearo_lease_server")
+        echo "reaping stale lease server pid $pid"
+        stop_pid "$pid";;
+      "$ROOT/out/Default/nearo_sender"|\
+      "$ROOT/out/Default/nearo_receiver")
+        # An endpoint of this checkout is only ours when it aims at this
+        # demo's port block; another checkout's demo uses its own.
+        case "$cmdline" in
+          *--local_port_base=41024*|*--local_port_base=41088*)
+            echo "reaping stale endpoint pid $pid ($exe)"
+            stop_pid "$pid";;
+          *)
+            if ss -tlnp 2>/dev/null | grep -q "pid=$pid,"; then
+              echo "port 8787 held by pid $pid ($exe), not ours: stop"
+              exit 1
+            fi;;
+        esac;;
+      /tmp/link_shaper)
+        case "$cmdline" in
+          *--relay_port_base=40000*)
+            echo "reaping stale link shaper pid $pid"
+            stop_pid "$pid";;
+        esac;;
+      *)
+        if ss -tlnp 2>/dev/null | grep -q "pid=$pid,"; then
+          echo "port 8787 held by pid $pid ($exe), not a demo binary: stop"
+          exit 1
+        fi;;
+    esac
+  done
+  sleep 0.3
+  return 0
+}
+
+if [ "$NO_REAP" = "0" ]; then
+  reap_stale
+fi
+
+# The full port block of the demo: the control port, the relay ports and
+# the two endpoint port blocks. Anything still listening after the reap
+# belongs to someone else.
+for port in 8787; do
+  if ss -tln 2>/dev/null | grep -q ":$port "; then
     echo "port $port is in use; stop the previous run first"
     exit 1
   fi
 done
+for port in $(seq 40000 40031) $(seq 41024 41063) $(seq 41088 41127); do
+  if ss -uln 2>/dev/null | grep -q ":$port "; then
+    echo "udp port $port is in use; stop the previous run first"
+    exit 1
+  fi
+done
 
+SRV=""; SH1=""; SH2=""; RCV=""; SND=""; CPU_SAMPLER=""
 cleanup() {
-  for pid in $SRV $SH1 $SH2 $RCV $SND; do
-    [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null
+  local pid
+  for pid in $SND $RCV $SH1 $SH2 $SRV $CPU_SAMPLER; do
+    [ -n "$pid" ] && stop_pid "$pid"
   done
-  sleep 0.5
   if tc qdisc show dev lo 2>/dev/null | grep -qE "netem|tbf|htb"; then
     echo "WARNING: a qdisc was left on lo; removing it"
     sudo tc qdisc del dev lo root 2>/dev/null
@@ -121,10 +233,47 @@ sleep 1
   --want=$WANT --fps=$FPS --report="$RUN/sender.json" \
   --stats_interval_ms=1000 >"$RUN/sender.out" 2>&1 &
 SND=$!
+echo "$SRV $SH1 $SH2 $RCV $SND" > "$RUN/pids"
 echo "running for ${DURATION}s (receiver=$RCV sender=$SND) ..."
+
+# The five processes' cpu time, one cumulative sample a second (plus the
+# load the machine carried), for the cpu ceiling question of the
+# acceptance: raw clock ticks of /proc/<pid>/stat fields 14+15.
+CLK=$(getconf CLK_TCK)
+(
+  echo "t_s,srv_ticks,sh1_ticks,sh2_ticks,rcv_ticks,snd_ticks,load1" \
+    > "$RUN/cpu.csv"
+  t=0
+  while kill -0 "$SRV" 2>/dev/null; do
+    read_cpu() {
+      awk '{print $14+$15}' "/proc/$1/stat" 2>/dev/null || echo "-1"
+    }
+    load1=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)
+    echo "$t,$(read_cpu $SRV),$(read_cpu $SH1),$(read_cpu $SH2),"\
+"$(read_cpu $RCV),$(read_cpu $SND),$load1" >> "$RUN/cpu.csv"
+    t=$((t + 1))
+    sleep 1
+  done
+) &
+CPU_SAMPLER=$!
+echo "nproc=$(nproc) clk_tck=$CLK" > "$RUN/host.txt"
+
 wait $RCV $SND 2>/dev/null
 
+# The control plane's own counters, read while the server can still
+# answer: the summary's lease counts come from here, not from scraping
+# the access log after the fact.
+curl -s -H "Authorization: Bearer $TOKEN" localhost:8787/v1/stats \
+  > "$RUN/server-stats.json"
+
+# Nothing of this run needs the server or the shapers any more; stop
+# them before the report so the report sees final state everywhere.
+for pid in $SH1 $SH2 $SRV; do
+  [ -n "$pid" ] && stop_pid "$pid"
+done
+SH1=""; SH2=""; SRV=""
+
 python3 nearo/deploy/make_demo_report.py \
-  --receiver "$RUN/receiver.json" --sender "$RUN/sender.json" \
-  --server "$RUN/log" || true
+  --run_dir "$RUN" --want "$WANT" \
+  --steady_from_s 10 --fps_floor 50 || true
 echo "reports: $RUN/receiver.json $RUN/sender.json"

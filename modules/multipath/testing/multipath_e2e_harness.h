@@ -112,6 +112,11 @@ struct TimelineSample {
   // timeline.
   int policy_usable_kbps = 0;
   int policy_bitrate_kbps = 0;
+  // The filtered media budget the policy's switch decisions read this
+  // tick, and the overhead (parity + retransmission + control) the budget
+  // was priced against. Evidence for the rung decisions.
+  int policy_budget_kbps = 0;
+  int policy_overhead_kbps = 0;
   int encoder_target_kbps = 0;
   int aggregate_rate_kbps = 0;
   int active_paths = 0;
