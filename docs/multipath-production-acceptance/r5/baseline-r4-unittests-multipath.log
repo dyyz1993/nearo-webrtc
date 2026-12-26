@@ -1,0 +1,624 @@
+[==========] Running 159 tests from 23 test suites.
+[----------] Global test environment set-up.
+[----------] 9 tests from PathSelectorTest
+[ RUN      ] PathSelectorTest.RejectsBandwidthOutsideSimulationBand
+[       OK ] PathSelectorTest.RejectsBandwidthOutsideSimulationBand (0 ms)
+[ RUN      ] PathSelectorTest.PrefersClosestRttWindowThenLowerLoss
+[       OK ] PathSelectorTest.PrefersClosestRttWindowThenLowerLoss (0 ms)
+[ RUN      ] PathSelectorTest.WithinSameRttWindowPrefersLowerLoss
+[       OK ] PathSelectorTest.WithinSameRttWindowPrefersLowerLoss (0 ms)
+[ RUN      ] PathSelectorTest.RejectsDeadAndOutOfRangePathsWithReasons
+[       OK ] PathSelectorTest.RejectsDeadAndOutOfRangePathsWithReasons (0 ms)
+[ RUN      ] PathSelectorTest.PreferredPathAnchorsTheWindow
+[       OK ] PathSelectorTest.PreferredPathAnchorsTheWindow (0 ms)
+[ RUN      ] PathSelectorTest.KeepsCurrentSetWithinStickinessMargin
+[       OK ] PathSelectorTest.KeepsCurrentSetWithinStickinessMargin (0 ms)
+[ RUN      ] PathSelectorTest.LimitAboveCandidateCountSelectsEverything
+[       OK ] PathSelectorTest.LimitAboveCandidateCountSelectsEverything (0 ms)
+[ RUN      ] PathSelectorTest.SingleSlotTakesLowestRttThenLowestLoss
+[       OK ] PathSelectorTest.SingleSlotTakesLowestRttThenLowestLoss (0 ms)
+[ RUN      ] PathSelectorTest.BandwidthBandBoundaries
+[       OK ] PathSelectorTest.BandwidthBandBoundaries (0 ms)
+[----------] 9 tests from PathSelectorTest (0 ms total)
+
+[----------] 6 tests from PathStabilityTest
+[ RUN      ] PathStabilityTest.KeepsUniformTwentyPercentLoss
+[       OK ] PathStabilityTest.KeepsUniformTwentyPercentLoss (0 ms)
+[ RUN      ] PathStabilityTest.EvictsDivergedAndDeadPaths
+[       OK ] PathStabilityTest.EvictsDivergedAndDeadPaths (0 ms)
+[ RUN      ] PathStabilityTest.EvictsRttDivergedPath
+[       OK ] PathStabilityTest.EvictsRttDivergedPath (0 ms)
+[ RUN      ] PathStabilityTest.EvictsLossDivergedPath
+[       OK ] PathStabilityTest.EvictsLossDivergedPath (0 ms)
+[ RUN      ] PathStabilityTest.EvictsPathThatLeftBandwidthBand
+[       OK ] PathStabilityTest.EvictsPathThatLeftBandwidthBand (0 ms)
+[ RUN      ] PathStabilityTest.LimitsAreExclusiveUpperBounds
+[       OK ] PathStabilityTest.LimitsAreExclusiveUpperBounds (0 ms)
+[----------] 6 tests from PathStabilityTest (0 ms total)
+
+[----------] 15 tests from QualityPolicyTest
+[ RUN      ] QualityPolicyTest.Caps4kPeakAt40Mbps
+[       OK ] QualityPolicyTest.Caps4kPeakAt40Mbps (0 ms)
+[ RUN      ] QualityPolicyTest.SharedBottleneckPreventsNaiveSum
+[       OK ] QualityPolicyTest.SharedBottleneckPreventsNaiveSum (0 ms)
+[ RUN      ] QualityPolicyTest.MovesFrom720pThrough1080pToward4k
+[       OK ] QualityPolicyTest.MovesFrom720pThrough1080pToward4k (0 ms)
+[ RUN      ] QualityPolicyTest.BandwidthThresholdsMatchStepMinimums
+[       OK ] QualityPolicyTest.BandwidthThresholdsMatchStepMinimums (0 ms)
+[ RUN      ] QualityPolicyTest.OverheadIsSubtractedBeforeThresholds
+[       OK ] QualityPolicyTest.OverheadIsSubtractedBeforeThresholds (0 ms)
+[ RUN      ] QualityPolicyTest.FourKCapAppliesToDirectBandwidthChoice
+[       OK ] QualityPolicyTest.FourKCapAppliesToDirectBandwidthChoice (0 ms)
+[ RUN      ] QualityPolicyTest.TransmittedPeakPricesOverheadIntoTheEncoderTarget
+[       OK ] QualityPolicyTest.TransmittedPeakPricesOverheadIntoTheEncoderTarget (0 ms)
+[ RUN      ] QualityPolicyTest.ChooseQualityHandlesDegenerateInputs
+[       OK ] QualityPolicyTest.ChooseQualityHandlesDegenerateInputs (0 ms)
+[ RUN      ] QualityPolicyTest.ResolutionMetadataIsConsistent
+[       OK ] QualityPolicyTest.ResolutionMetadataIsConsistent (0 ms)
+[ RUN      ] QualityPolicyTest.FpsNeedsScaleLinearlyFromTheThirtyFpsCalibration
+[       OK ] QualityPolicyTest.FpsNeedsScaleLinearlyFromTheThirtyFpsCalibration (0 ms)
+[ RUN      ] QualityPolicyTest.FpsLadderWalksOneRungAtATime
+[       OK ] QualityPolicyTest.FpsLadderWalksOneRungAtATime (0 ms)
+[ RUN      ] QualityPolicyTest.FpsNeverExceedsTheStartFramerate
+[       OK ] QualityPolicyTest.FpsNeverExceedsTheStartFramerate (0 ms)
+[ RUN      ] QualityPolicyTest.FpsGivesWayBeforeResolutionAboveTheFloor
+[       OK ] QualityPolicyTest.FpsGivesWayBeforeResolutionAboveTheFloor (0 ms)
+[ RUN      ] QualityPolicyTest.FpsDropsBelowThirtyOnlyWhen720p30CannotFit
+[       OK ] QualityPolicyTest.FpsDropsBelowThirtyOnlyWhen720p30CannotFit (0 ms)
+[ RUN      ] QualityPolicyTest.The720pStepCapsTheBitrate
+[       OK ] QualityPolicyTest.The720pStepCapsTheBitrate (0 ms)
+[----------] 15 tests from QualityPolicyTest (0 ms total)
+
+[----------] 5 tests from ReedSolomonCoderTest
+[ RUN      ] ReedSolomonCoderTest.ParityCountGrowsWithLossAndStaysInBounds
+[       OK ] ReedSolomonCoderTest.ParityCountGrowsWithLossAndStaysInBounds (0 ms)
+[ RUN      ] ReedSolomonCoderTest.RepairsAnyLossPatternUpToParityCount
+[       OK ] ReedSolomonCoderTest.RepairsAnyLossPatternUpToParityCount (16 ms)
+[ RUN      ] ReedSolomonCoderTest.RejectsMoreLossesThanParity
+[       OK ] ReedSolomonCoderTest.RejectsMoreLossesThanParity (0 ms)
+[ RUN      ] ReedSolomonCoderTest.DetectsCorruptedRepair
+[       OK ] ReedSolomonCoderTest.DetectsCorruptedRepair (0 ms)
+[ RUN      ] ReedSolomonCoderTest.DecodeWithoutMediaLossNeedsNoParity
+[       OK ] ReedSolomonCoderTest.DecodeWithoutMediaLossNeedsNoParity (0 ms)
+[----------] 5 tests from ReedSolomonCoderTest (17 ms total)
+
+[----------] 7 tests from MultipathProtocolTest
+[ RUN      ] MultipathProtocolTest.FrameHeaderRoundTrip
+[       OK ] MultipathProtocolTest.FrameHeaderRoundTrip (0 ms)
+[ RUN      ] MultipathProtocolTest.MessageRoundTrips
+[       OK ] MultipathProtocolTest.MessageRoundTrips (0 ms)
+[ RUN      ] MultipathProtocolTest.FrameHeaderRejectsUnknownType
+[       OK ] MultipathProtocolTest.FrameHeaderRejectsUnknownType (0 ms)
+[ RUN      ] MultipathProtocolTest.FrameHeaderClearsBufferAndHandlesEmptyPayload
+[       OK ] MultipathProtocolTest.FrameHeaderClearsBufferAndHandlesEmptyPayload (0 ms)
+[ RUN      ] MultipathProtocolTest.ControlMessagesValidateSizeAndFields
+[       OK ] MultipathProtocolTest.ControlMessagesValidateSizeAndFields (0 ms)
+[ RUN      ] MultipathProtocolTest.FrameHealthRoundTripsAndValidates
+[       OK ] MultipathProtocolTest.FrameHealthRoundTripsAndValidates (0 ms)
+[ RUN      ] MultipathProtocolTest.ParityHeaderRejectsInvalidFields
+[       OK ] MultipathProtocolTest.ParityHeaderRejectsInvalidFields (0 ms)
+[----------] 7 tests from MultipathProtocolTest (0 ms total)
+
+[----------] 10 tests from PathTransportTest
+[ RUN      ] PathTransportTest.StripesMediaOverEveryPathProportionallyToRate
+[       OK ] PathTransportTest.StripesMediaOverEveryPathProportionallyToRate (11 ms)
+[ RUN      ] PathTransportTest.RepairsTwentyPercentLossWithoutRetransmission
+[       OK ] PathTransportTest.RepairsTwentyPercentLossWithoutRetransmission (131 ms)
+[ RUN      ] PathTransportTest.ControlTrafficBypassesAFullMediaQueueAndIsRedundant
+[       OK ] PathTransportTest.ControlTrafficBypassesAFullMediaQueueAndIsRedundant (2 ms)
+[ RUN      ] PathTransportTest.DropsStaleFramesInsteadOfDelayingNewOnes
+[       OK ] PathTransportTest.DropsStaleFramesInsteadOfDelayingNewOnes (1 ms)
+[ RUN      ] PathTransportTest.JitterReorderingAcrossPathsKeepsDeliveryInOrder
+[       OK ] PathTransportTest.JitterReorderingAcrossPathsKeepsDeliveryInOrder (0 ms)
+[ RUN      ] PathTransportTest.MediaRateCapBoundsSentBytesAndControlBypassesIt
+[       OK ] PathTransportTest.MediaRateCapBoundsSentBytesAndControlBypassesIt (0 ms)
+[ RUN      ] PathTransportTest.QuotaOverageIsNearlyZeroUnderSteadyRate
+[       OK ] PathTransportTest.QuotaOverageIsNearlyZeroUnderSteadyRate (11 ms)
+[ RUN      ] PathTransportTest.QuotaCutHaltsWireWithinOneTickAndCountsDrops
+[       OK ] PathTransportTest.QuotaCutHaltsWireWithinOneTickAndCountsDrops (1 ms)
+[ RUN      ] PathTransportTest.QuotaDropsAreNotCountedWhenAPathIsUnbound
+[       OK ] PathTransportTest.QuotaDropsAreNotCountedWhenAPathIsUnbound (2 ms)
+[ RUN      ] PathTransportTest.ControlBypassesQuota
+[       OK ] PathTransportTest.ControlBypassesQuota (2 ms)
+[----------] 10 tests from PathTransportTest (164 ms total)
+
+[----------] 4 tests from SimulatedPipelineTest
+[ RUN      ] SimulatedPipelineTest.SelectsTenFromTwentyAndEvictsUnstable
+[       OK ] SimulatedPipelineTest.SelectsTenFromTwentyAndEvictsUnstable (0 ms)
+[ RUN      ] SimulatedPipelineTest.FourKKeepsTheTransmittedPeakUnder40Mbps
+[       OK ] SimulatedPipelineTest.FourKKeepsTheTransmittedPeakUnder40Mbps (28 ms)
+[ RUN      ] SimulatedPipelineTest.AutoModeIsBoundedByTheTransmittedPeakToo
+[       OK ] SimulatedPipelineTest.AutoModeIsBoundedByTheTransmittedPeakToo (3 ms)
+[ RUN      ] SimulatedPipelineTest.LowerStepsKeepTheirEncoderCaps
+[       OK ] SimulatedPipelineTest.LowerStepsKeepTheirEncoderCaps (1 ms)
+[----------] 4 tests from SimulatedPipelineTest (32 ms total)
+
+[----------] 34 tests from QualityControllerTest
+[ RUN      ] QualityControllerTest.FpsWalksDownOneRungPerUpdateAndBackUpOnDwell
+[       OK ] QualityControllerTest.FpsWalksDownOneRungPerUpdateAndBackUpOnDwell (0 ms)
+[ RUN      ] QualityControllerTest.ResolutionUpgradeNeverCostsFramerate
+[       OK ] QualityControllerTest.ResolutionUpgradeNeverCostsFramerate (0 ms)
+[ RUN      ] QualityControllerTest.StaysBelowWhenTheStepCannotPayTheStartFps
+[       OK ] QualityControllerTest.StaysBelowWhenTheStepCannotPayTheStartFps (0 ms)
+[ RUN      ] QualityControllerTest.FpsDownStepWaitsForTheDownDwell
+[       OK ] QualityControllerTest.FpsDownStepWaitsForTheDownDwell (0 ms)
+[ RUN      ] QualityControllerTest.FpsChangesAreRecorded
+[       OK ] QualityControllerTest.FpsChangesAreRecorded (0 ms)
+[ RUN      ] QualityControllerTest.FpsUpStepNeedsConsecutiveSurplusWindows
+[       OK ] QualityControllerTest.FpsUpStepNeedsConsecutiveSurplusWindows (0 ms)
+[ RUN      ] QualityControllerTest.FpsUpWindowsRestartOnADip
+[       OK ] QualityControllerTest.FpsUpWindowsRestartOnADip (0 ms)
+[ RUN      ] QualityControllerTest.FpsUpStepNeedsTheSurplusMargin
+[       OK ] QualityControllerTest.FpsUpStepNeedsTheSurplusMargin (0 ms)
+[ RUN      ] QualityControllerTest.FpsDownStepWaitsForTheConfirm
+[       OK ] QualityControllerTest.FpsDownStepWaitsForTheConfirm (0 ms)
+[ RUN      ] QualityControllerTest.FpsLadderHoldsUntilMediaIsReady
+[       OK ] QualityControllerTest.FpsLadderHoldsUntilMediaIsReady (0 ms)
+[ RUN      ] QualityControllerTest.FpsChangeCarriesItsEvidence
+[       OK ] QualityControllerTest.FpsChangeCarriesItsEvidence (0 ms)
+[ RUN      ] QualityControllerTest.FamineGivesUpResolutionBeforeTheProtectedFramerate
+[       OK ] QualityControllerTest.FamineGivesUpResolutionBeforeTheProtectedFramerate (0 ms)
+[ RUN      ] QualityControllerTest.ProtectedRungIsNotRetakenBeforeTheReclaimHold
+[       OK ] QualityControllerTest.ProtectedRungIsNotRetakenBeforeTheReclaimHold (0 ms)
+[ RUN      ] QualityControllerTest.RealizedFrameRateOnlyEverStepsDown
+[       OK ] QualityControllerTest.RealizedFrameRateOnlyEverStepsDown (0 ms)
+[ RUN      ] QualityControllerTest.RealizedRateNeedsTheDwellAndTheSettle
+[       OK ] QualityControllerTest.RealizedRateNeedsTheDwellAndTheSettle (0 ms)
+[ RUN      ] QualityControllerTest.RealizedRateNeverBlocksAClimbAfterItsReclaim
+[       OK ] QualityControllerTest.RealizedRateNeverBlocksAClimbAfterItsReclaim (0 ms)
+[ RUN      ] QualityControllerTest.HealthOrCarriedDowngradeBarsTheRung
+[       OK ] QualityControllerTest.HealthOrCarriedDowngradeBarsTheRung (0 ms)
+[ RUN      ] QualityControllerTest.CarriedChangeCarriesItsEvidence
+[       OK ] QualityControllerTest.CarriedChangeCarriesItsEvidence (0 ms)
+[ RUN      ] QualityControllerTest.UnknownBudgetHoldsRungsAndTheFilter
+[       OK ] QualityControllerTest.UnknownBudgetHoldsRungsAndTheFilter (0 ms)
+[ RUN      ] QualityControllerTest.FpsHoldFloorIsTheStartFramerateAtOrBelowFifty
+[       OK ] QualityControllerTest.FpsHoldFloorIsTheStartFramerateAtOrBelowFifty (0 ms)
+[ RUN      ] QualityControllerTest.ManualModeKeepsTheStartFramerate
+[       OK ] QualityControllerTest.ManualModeKeepsTheStartFramerate (0 ms)
+[ RUN      ] QualityControllerTest.FpsDownStepWaitsForTheDownMargin
+[       OK ] QualityControllerTest.FpsDownStepWaitsForTheDownMargin (0 ms)
+[ RUN      ] QualityControllerTest.ClimbsOneStepPerDwell
+[       OK ] QualityControllerTest.ClimbsOneStepPerDwell (0 ms)
+[ RUN      ] QualityControllerTest.FourKTargetCapsBitrateAndStopsBeingBandwidthLimited
+[       OK ] QualityControllerTest.FourKTargetCapsBitrateAndStopsBeingBandwidthLimited (0 ms)
+[ RUN      ] QualityControllerTest.StepsDownQuicklyWithinMargin
+[       OK ] QualityControllerTest.StepsDownQuicklyWithinMargin (0 ms)
+[ RUN      ] QualityControllerTest.FixedResolutionOnlyAdaptsBitrate
+[       OK ] QualityControllerTest.FixedResolutionOnlyAdaptsBitrate (0 ms)
+[ RUN      ] QualityControllerTest.ReceiveHealthDowngradeWaitsForItsDwell
+[       OK ] QualityControllerTest.ReceiveHealthDowngradeWaitsForItsDwell (0 ms)
+[ RUN      ] QualityControllerTest.ReceiveHealthGapFramesNeedDecodeConfirmation
+[       OK ] QualityControllerTest.ReceiveHealthGapFramesNeedDecodeConfirmation (0 ms)
+[ RUN      ] QualityControllerTest.ReceiveHealthRecoveryNeedsTheLongDwell
+[       OK ] QualityControllerTest.ReceiveHealthRecoveryNeedsTheLongDwell (0 ms)
+[ RUN      ] QualityControllerTest.HealthHoldYieldsToABudgetThatExplainsIt
+[       OK ] QualityControllerTest.HealthHoldYieldsToABudgetThatExplainsIt (0 ms)
+[ RUN      ] QualityControllerTest.HoldStaysWhileTheBudgetStillPaysTheLostRung
+[       OK ] QualityControllerTest.HoldStaysWhileTheBudgetStillPaysTheLostRung (0 ms)
+[ RUN      ] QualityControllerTest.ReleaseNeedsContinuousHealthAndBudget
+[       OK ] QualityControllerTest.ReleaseNeedsContinuousHealthAndBudget (0 ms)
+[ RUN      ] QualityControllerTest.LostRungIsTheTopOfTheEpisode
+[       OK ] QualityControllerTest.LostRungIsTheTopOfTheEpisode (0 ms)
+[ RUN      ] QualityControllerTest.HealthyStreamNeverDowngrades
+[       OK ] QualityControllerTest.HealthyStreamNeverDowngrades (0 ms)
+[----------] 34 tests from QualityControllerTest (0 ms total)
+
+[----------] 7 tests from PathReassemblerTest
+[ RUN      ] PathReassemblerTest.ReleasesCompleteFrameFromOutOfOrderArrivals
+[       OK ] PathReassemblerTest.ReleasesCompleteFrameFromOutOfOrderArrivals (0 ms)
+[ RUN      ] PathReassemblerTest.RepairsLostLastPacketFromParity
+[       OK ] PathReassemblerTest.RepairsLostLastPacketFromParity (0 ms)
+[ RUN      ] PathReassemblerTest.HoldsDamagedFrameThenReleasesGapAndPassesLateStraggler
+[       OK ] PathReassemblerTest.HoldsDamagedFrameThenReleasesGapAndPassesLateStraggler (0 ms)
+[ RUN      ] PathReassemblerTest.CountsDuplicateMediaWithoutRedelivering
+[       OK ] PathReassemblerTest.CountsDuplicateMediaWithoutRedelivering (0 ms)
+[ RUN      ] PathReassemblerTest.OtherRtpPassesThroughAndInvalidMediaIsIgnored
+[       OK ] PathReassemblerTest.OtherRtpPassesThroughAndInvalidMediaIsIgnored (0 ms)
+[ RUN      ] PathReassemblerTest.ReceiveHealthShareTracksWindowRunAndSlide
+[       OK ] PathReassemblerTest.ReceiveHealthShareTracksWindowRunAndSlide (0 ms)
+[ RUN      ] PathReassemblerTest.DeadGapAsksForAKeyFrame
+[       OK ] PathReassemblerTest.DeadGapAsksForAKeyFrame (0 ms)
+[----------] 7 tests from PathReassemblerTest (0 ms total)
+
+[----------] 2 tests from PathControllerEstimateTest
+[ RUN      ] PathControllerEstimateTest.CounterRatesIgnoreSameMillisecondTicks
+[       OK ] PathControllerEstimateTest.CounterRatesIgnoreSameMillisecondTicks (0 ms)
+[ RUN      ] PathControllerEstimateTest.CounterRateIsTheWindowAverage
+[       OK ] PathControllerEstimateTest.CounterRateIsTheWindowAverage (0 ms)
+[----------] 2 tests from PathControllerEstimateTest (0 ms total)
+
+[----------] 9 tests from PathControllerQuotaTest
+[ RUN      ] PathControllerQuotaTest.QuotaCapsRateAndDrain
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerQuotaTest.QuotaCapsRateAndDrain (0 ms)
+[ RUN      ] PathControllerQuotaTest.ZeroQuotaMeansUnlimited
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerQuotaTest.ZeroQuotaMeansUnlimited (0 ms)
+[ RUN      ] PathControllerQuotaTest.QuotaAboveCapacityLeavesThePathAlone
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerQuotaTest.QuotaAboveCapacityLeavesThePathAlone (0 ms)
+[ RUN      ] PathControllerQuotaTest.ConnectProbeIgnoresQuota
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerQuotaTest.ConnectProbeIgnoresQuota (0 ms)
+[ RUN      ] PathControllerQuotaTest.QuotaBoundPathDoesNotGrowthProbe
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerQuotaTest.QuotaBoundPathDoesNotGrowthProbe (3 ms)
+[ RUN      ] PathControllerQuotaTest.RetiredPathIsNeverSelected
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerQuotaTest.RetiredPathIsNeverSelected (0 ms)
+[ RUN      ] PathControllerQuotaTest.RetiredPathStopsHandshakeChatter
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerQuotaTest.RetiredPathStopsHandshakeChatter (0 ms)
+[ RUN      ] PathControllerQuotaTest.GroupProbeSuppressedWhenTheCapUsesTheGroupsQuota
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerQuotaTest.GroupProbeSuppressedWhenTheCapUsesTheGroupsQuota (11 ms)
+[ RUN      ] PathControllerQuotaTest.GroupProbeRunsWhenMembersSitAtTheirQuotaCeiling
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerQuotaTest.GroupProbeRunsWhenMembersSitAtTheirQuotaCeiling (3 ms)
+[----------] 9 tests from PathControllerQuotaTest (19 ms total)
+
+[----------] 7 tests from PathControllerSharedOverloadTest
+[ RUN      ] PathControllerSharedOverloadTest.QuietMergeKeepsWhatMembersWereShapedTo
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerSharedOverloadTest.QuietMergeKeepsWhatMembersWereShapedTo (0 ms)
+[ RUN      ] PathControllerSharedOverloadTest.SharedOverloadKeepsTheCapOfADemandLimitedGroup
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerSharedOverloadTest.SharedOverloadKeepsTheCapOfADemandLimitedGroup (2 ms)
+[ RUN      ] PathControllerSharedOverloadTest.SharedOverloadCutsTheCapOfASaturatedGroup
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerSharedOverloadTest.SharedOverloadCutsTheCapOfASaturatedGroup (0 ms)
+[ RUN      ] PathControllerSharedOverloadTest.DeliveryLossCutsAQuietGroupsCap
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerSharedOverloadTest.DeliveryLossCutsAQuietGroupsCap (3 ms)
+[ RUN      ] PathControllerSharedOverloadTest.OverdrivenFirstSightingWritesTheDelivery
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerSharedOverloadTest.OverdrivenFirstSightingWritesTheDelivery (1 ms)
+[ RUN      ] PathControllerSharedOverloadTest.UnissuedStepIsInconclusive
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerSharedOverloadTest.UnissuedStepIsInconclusive (8 ms)
+[ RUN      ] PathControllerSharedOverloadTest.DisbandCarriesTheCapIntoThePaths
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerSharedOverloadTest.DisbandCarriesTheCapIntoThePaths (21 ms)
+[----------] 7 tests from PathControllerSharedOverloadTest (40 ms total)
+
+[----------] 2 tests from PathControllerProbeBurstTest
+[ RUN      ] PathControllerProbeBurstTest.GroupProbeBurstDoesNotFlagItsMembers
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerProbeBurstTest.GroupProbeBurstDoesNotFlagItsMembers (3 ms)
+[ RUN      ] PathControllerProbeBurstTest.DelayAfterTheBurstWindowStillFlags
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerProbeBurstTest.DelayAfterTheBurstWindowStillFlags (3 ms)
+[----------] 2 tests from PathControllerProbeBurstTest (6 ms total)
+
+[----------] 1 test from PathControllerGroupProbeTest
+[ RUN      ] PathControllerGroupProbeTest.NoProbeAtTheGroupsCeiling
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerGroupProbeTest.NoProbeAtTheGroupsCeiling (6 ms)
+[----------] 1 test from PathControllerGroupProbeTest (6 ms total)
+
+[----------] 4 tests from PathControllerBackoffTest
+[ RUN      ] PathControllerBackoffTest.QuietPathKeepsItsEstimateThroughAFlag
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerBackoffTest.QuietPathKeepsItsEstimateThroughAFlag (0 ms)
+[ RUN      ] PathControllerBackoffTest.SaturatedPathBacksOffToWhatItDelivers
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerBackoffTest.SaturatedPathBacksOffToWhatItDelivers (0 ms)
+[ RUN      ] PathControllerBackoffTest.LossMakesTheBackoffHard
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerBackoffTest.LossMakesTheBackoffHard (0 ms)
+[ RUN      ] PathControllerBackoffTest.SoftBackoffNeverCountsTowardEviction
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerBackoffTest.SoftBackoffNeverCountsTowardEviction (4 ms)
+[----------] 4 tests from PathControllerBackoffTest (4 ms total)
+
+[----------] 2 tests from PathControllerEvictionTest
+[ RUN      ] PathControllerEvictionTest.LastLivePathIsDemotedNotEvicted
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerEvictionTest.LastLivePathIsDemotedNotEvicted (1 ms)
+[ RUN      ] PathControllerEvictionTest.FeedbackLostPathStillTakesTheFullHandshake
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerEvictionTest.FeedbackLostPathStillTakesTheFullHandshake (0 ms)
+[----------] 2 tests from PathControllerEvictionTest (1 ms total)
+
+[----------] 1 test from PathControllerBlackoutTest
+[ RUN      ] PathControllerBlackoutTest.BlackoutHoldsTheLaddersForItsHold
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] PathControllerBlackoutTest.BlackoutHoldsTheLaddersForItsHold (0 ms)
+[----------] 1 test from PathControllerBlackoutTest (0 ms total)
+
+[----------] 2 tests from LeaseTypesTest
+[ RUN      ] LeaseTypesTest.RoundTripAndValidate
+[       OK ] LeaseTypesTest.RoundTripAndValidate (0 ms)
+[ RUN      ] LeaseTypesTest.EvictionReasonMapping
+[       OK ] LeaseTypesTest.EvictionReasonMapping (0 ms)
+[----------] 2 tests from LeaseTypesTest (0 ms total)
+
+[----------] 2 tests from FakeLeaseServerTest
+[ RUN      ] FakeLeaseServerTest.ScriptedFailures
+[       OK ] FakeLeaseServerTest.ScriptedFailures (0 ms)
+[ RUN      ] FakeLeaseServerTest.ScriptedOkOverridesTheDefaultLease
+[       OK ] FakeLeaseServerTest.ScriptedOkOverridesTheDefaultLease (0 ms)
+[----------] 2 tests from FakeLeaseServerTest (0 ms total)
+
+[----------] 8 tests from LeaseClientTest
+[ RUN      ] LeaseClientTest.RenewsAtEightyPercent
+[       OK ] LeaseClientTest.RenewsAtEightyPercent (0 ms)
+[ RUN      ] LeaseClientTest.BacksOffOnUnreachable
+[       OK ] LeaseClientTest.BacksOffOnUnreachable (0 ms)
+[ RUN      ] LeaseClientTest.CachesUsageOn500AndRetries
+[       OK ] LeaseClientTest.CachesUsageOn500AndRetries (0 ms)
+[ RUN      ] LeaseClientTest.UsageCacheIsBounded
+[       OK ] LeaseClientTest.UsageCacheIsBounded (0 ms)
+[ RUN      ] LeaseClientTest.ReRequestsAfter404
+[       OK ] LeaseClientTest.ReRequestsAfter404 (0 ms)
+[ RUN      ] LeaseClientTest.ExpiresAndRetiresAfterUnrenewedTtl
+[       OK ] LeaseClientTest.ExpiresAndRetiresAfterUnrenewedTtl (0 ms)
+[ RUN      ] LeaseClientTest.ReleasesOnStopWithoutBlocking
+[       OK ] LeaseClientTest.ReleasesOnStopWithoutBlocking (0 ms)
+[ RUN      ] LeaseClientTest.DegenerateLeaseDegradesWithoutQuota
+[       OK ] LeaseClientTest.DegenerateLeaseDegradesWithoutQuota (0 ms)
+[----------] 8 tests from LeaseClientTest (0 ms total)
+
+[----------] 8 tests from PathPoolTest
+[ RUN      ] PathPoolTest.AppliesLeaseAndInjectsCandidates
+[       OK ] PathPoolTest.AppliesLeaseAndInjectsCandidates (0 ms)
+[ RUN      ] PathPoolTest.RenewalAdjustsQuotasAndTotal
+[       OK ] PathPoolTest.RenewalAdjustsQuotasAndTotal (0 ms)
+[ RUN      ] PathPoolTest.RejectsDegenerateAndCollidingLeases
+[       OK ] PathPoolTest.RejectsDegenerateAndCollidingLeases (0 ms)
+[ RUN      ] PathPoolTest.UnbindableEndpointIsSkippedNotFatal
+[       OK ] PathPoolTest.UnbindableEndpointIsSkippedNotFatal (0 ms)
+[ RUN      ] PathPoolTest.LeaseShrinkMigratesWithinTtl
+[       OK ] PathPoolTest.LeaseShrinkMigratesWithinTtl (0 ms)
+[ RUN      ] PathPoolTest.LeaseExpiryRetiresEverythingItBrought
+[       OK ] PathPoolTest.LeaseExpiryRetiresEverythingItBrought (0 ms)
+[ RUN      ] PathPoolTest.RetiredPathComesBackInANewLease
+[       OK ] PathPoolTest.RetiredPathComesBackInANewLease (0 ms)
+[ RUN      ] PathPoolTest.UsageIsBuiltByTheSessionSink
+[       OK ] PathPoolTest.UsageIsBuiltByTheSessionSink (0 ms)
+[----------] 8 tests from PathPoolTest (0 ms total)
+
+[----------] 3 tests from UsageReportTest
+[ RUN      ] UsageReportTest.WindowsDiffCumulativeCounters
+[       OK ] UsageReportTest.WindowsDiffCumulativeCounters (0 ms)
+[ RUN      ] UsageReportTest.PeerRestartRebaselinesTheWindow
+[       OK ] UsageReportTest.PeerRestartRebaselinesTheWindow (0 ms)
+[ RUN      ] UsageReportTest.WindowsAreWellFormedWhileTheServerIsDown
+[       OK ] UsageReportTest.WindowsAreWellFormedWhileTheServerIsDown (0 ms)
+[----------] 3 tests from UsageReportTest (0 ms total)
+
+[----------] 11 tests from MultipathSessionTest
+[ RUN      ] MultipathSessionTest.SetPathQuotaForwardsToController
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] MultipathSessionTest.SetPathQuotaForwardsToController (0 ms)
+[ RUN      ] MultipathSessionTest.RetirePathMarksTheSnapshot
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] MultipathSessionTest.RetirePathMarksTheSnapshot (0 ms)
+[ RUN      ] MultipathSessionTest.AddLeasedCandidateStartsItsHandshake
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] MultipathSessionTest.AddLeasedCandidateStartsItsHandshake (0 ms)
+[ RUN      ] MultipathSessionTest.RetiredPathStopsControlChatter
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] MultipathSessionTest.RetiredPathStopsControlChatter (0 ms)
+[ RUN      ] MultipathSessionTest.CollectUsageWindowsMatchTheWire
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] MultipathSessionTest.CollectUsageWindowsMatchTheWire (0 ms)
+[ RUN      ] MultipathSessionTest.CollectUsageTxBytesMatchTheNetworkCount
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] MultipathSessionTest.CollectUsageTxBytesMatchTheNetworkCount (63 ms)
+[ RUN      ] MultipathSessionTest.FpsLadderHoldsBeforeTheFirstPath
+[       OK ] MultipathSessionTest.FpsLadderHoldsBeforeTheFirstPath (0 ms)
+[ RUN      ] MultipathSessionTest.TotalQuotaSettlesQualityAt720pAndHolds30Fps
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] MultipathSessionTest.TotalQuotaSettlesQualityAt720pAndHolds30Fps (39 ms)
+[ RUN      ] MultipathSessionTest.LeaseLoopRequestInjectTransportReportRelease
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] MultipathSessionTest.LeaseLoopRequestInjectTransportReportRelease (3 ms)
+[ RUN      ] MultipathSessionTest.LeaseServerOutageKeepsMediaAndRecoversTheLease
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] MultipathSessionTest.LeaseServerOutageKeepsMediaAndRecoversTheLease (12 ms)
+[ RUN      ] MultipathSessionTest.EvictedLeasedPathReportsTheWindowEvictionReason
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+(trendline_estimator.cc:185): Using Trendline filter for delay change estimation with settings sort:false,cap:false,beginning_packets:7,end_packets:7,cap_uncertainty:0,window_size:20 and no network state predictor
+[       OK ] MultipathSessionTest.EvictedLeasedPathReportsTheWindowEvictionReason (2 ms)
+[----------] 11 tests from MultipathSessionTest (123 ms total)
+
+[----------] Global test environment tear-down
+[==========] 159 tests from 23 test suites ran. (416 ms total)
+[  PASSED  ] 159 tests.
+RESULT: multipath_unittests / TotalTestCount= {mean=159, stddev=-} Count (BiggerIsBetter)
+RESULT: multipath_unittests / RunTestCount= {mean=159, stddev=-} Count (BiggerIsBetter)
+RESULT: multipath_unittests / DisabledTestCount= {mean=0, stddev=-} Count (SmallerIsBetter)
+RESULT: multipath_unittests / SkippedTestCount= {mean=0, stddev=-} Count (SmallerIsBetter)

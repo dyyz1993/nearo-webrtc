@@ -1,0 +1,36 @@
+ENV: OK (load1 0.38)
+running for 35s (receiver=844489 sender=844494) ...
+
+=== nearo demo summary (/tmp/nearo-demo) ===
+session            : demo
+sender lease       : True  receiver lease: True
+sender policy      : 720p @ 40 fps (frames encoded 1803)
+receiver display   : 1694 frames, decoded 1693, dropped 64, freezes 0
+display fps [10 s+]: mean 54.6, min 30.3, max 71.1 over 22 s
+measured RTT       : 214-336 ms
+wire loss          : 0.13-0.26 (mean 0.21)
+paths used         : 10 of 10 leased
+per path contribution of received bytes:
+  relay-40003:  20.4%  (12.2 MB rx, rtt 220 ms, loss 22.8%)
+  relay-40006:  17.1%  (10.2 MB rx, rtt 214 ms, loss 19.5%)
+  relay-40009:  12.3%  (7.3 MB rx, rtt 225 ms, loss 25.7%)
+  relay-40008:  12.0%  (7.2 MB rx, rtt 334 ms, loss 24.5%)
+  relay-40002:   9.0%  (5.4 MB rx, rtt 334 ms, loss 23.1%)
+  relay-40000:   7.0%  (4.2 MB rx, rtt 214 ms, loss 21.1%)
+  relay-40007:   6.3%  (3.7 MB rx, rtt 279 ms, loss 12.9%)
+  relay-40001:   5.8%  (3.5 MB rx, rtt 279 ms, loss 20.2%)
+  relay-40004:   5.3%  (3.2 MB rx, rtt 276 ms, loss 19.6%)
+  relay-40005:   4.8%  (2.9 MB rx, rtt 336 ms, loss 18.3%)
+estimate counters : backoffs_hard=149, backoffs_soft=48, blackout_holds=48, cap_writes_saturated=192, demand_cap_waits=24, dissolves=6, group_probes_carried=3, group_probes_failed=15, group_probes_unissued=7, probe_burst_exemptions=110
+
+per resolution phase:
+  resolution  from_s   to_s  dur_s  enc_fps  disp_fps  usable_median_kbps
+        720p  155785.4  155787.3    1.9      3.3       0.0                   0
+       1080p  155787.4  155789.3    1.9     48.7      40.4               32221
+       1440p  155789.4  155795.5    6.1     60.9      53.7               46541
+       1080p  155795.6  155808.4   12.8     62.2      60.6               32670
+        720p  155808.5  155820.3   11.8     43.4      45.1               11552
+note: policy fps >= 50 only 74.0% of the steady window
+note: usable fell to 0.41 of its median (collapse)
+VERDICT: PASS
+reports: /tmp/nearo-demo/receiver.json /tmp/nearo-demo/sender.json

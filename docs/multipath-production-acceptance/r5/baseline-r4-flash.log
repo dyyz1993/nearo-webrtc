@@ -1,0 +1,43 @@
+running flash_outage ...
+=== flash_outage (VP9, simulated time, 16.4 s session, 10.0 s wall clock) ===
+connect: first path ready   295 ms, first frame   446 ms (0.45 s) on 'direct'
+candidates: 20 relays, rtt 40-201 ms, capacity 3147-9634 kbps, usable rtt span 160 ms, direct rtt 28 ms
+selection: up to 10 active (8 in the first second), active rtt 49-80 ms (median 62, span 31 ms), loss median 0.000 of 0.000 candidates
+evictions: 21 (0 for loss alone) [feedback lost]
+   720p    0.4-   0.9 s:  32.3 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 5866 kbps
+  1080p    0.9-   1.3 s:  23.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 8997 kbps
+  1440p    1.3-   2.0 s:  29.1 fps (steady  16.0), hitches 0, freezes 0, max gap 35 ms, latency avg 193 p95 195 ms, peak 11411 kbps
+     4k    2.0-   2.4 s:   7.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 11815 kbps
+  1440p    2.4-   2.5 s:  65.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 11575 kbps
+  1080p    2.5-   9.4 s:  24.9 fps (steady  24.1), hitches 3, freezes 0, max gap 62 ms, latency avg 201 p95 213 ms, peak 13041 kbps
+   720p    9.4-   9.9 s:  26.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 4620 kbps
+  1080p    9.9-  10.1 s:  26.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 7105 kbps
+  1440p   10.1-  11.3 s:   0.8 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 16748 kbps
+     4k   11.3-  11.4 s:   9.9 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 14687 kbps
+  1440p   11.4-  11.7 s:  11.6 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 14298 kbps
+  1080p   11.7-  11.8 s:  24.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 12443 kbps
+   720p   11.8-  16.4 s:  30.4 fps (steady  30.0), hitches 0, freezes 0, max gap 35 ms, latency avg 254 p95 261 ms, peak 11044 kbps
+quality: settled 720p @ 30 fps (start fps 30)
+input: sent 985, received 936, expired 50, latency p50 15 p99 49 max 199 ms
+wire: 207 packets lost, 114 recovered by parity, 62 frames repaired, 26 incomplete, 95 stale dropped
+queue: 0 packets left (0 ms), reassembler: 435 released, 409 complete, stragglers passed 187, hold max 150 ms
+decode: 392 decoded (15 key), 30 dropped by receiver, 3 freezes, jitter buffer 122 ms
+parity: 2646 packets sent, 0 groups went out short
+frames: 493 captured, 455 encoded, 392 displayed (31 dropped by sender)
+decode: 392 decoded (15 key), 30 dropped by receiver, 3 freezes, jitter buffer 122 ms
+parity: 2646 packets sent, 0 groups went out short
+checks: 8 of 10 passed
+  FAIL resume_freezes: 2 freezes (>100 ms gaps) in the two seconds after the resume, max gap 1213 ms
+  FAIL resume_fps: display fps 19 in [resume+1000, resume+4000] vs 30.0802 in [resume+4000, resume+7000]
+
+  PASS first_frame: first displayed frame at 446 ms after connect on 'direct'
+  PASS path_ready: first path ready at 295 ms, up to 10 paths active
+  PASS control_input: sent 985, received 936 (90% bar), expired 50
+  PASS display_follows_encode: 392 of 455 encoded frames displayed (80% bar)
+  PASS outage_observed: 0 displayed frames carry a picture taken inside the outage [8400, 9000) ms
+  PASS resume_latency: first picture taken at >= 9000 ms displayed at 9419 ms (419 ms after the paths came back)
+  FAIL resume_freezes: 2 freezes (>100 ms gaps) in the two seconds after the resume, max gap 1213 ms
+  FAIL resume_fps: display fps 19 in [resume+1000, resume+4000] vs 30.0802 in [resume+4000, resume+7000]
+  PASS resume_no_blackout: 0 usable == 0 samples after 10419 ms
+  PASS flash_record: rung before 1080p, rung at end 720p, quality changes in [8000, 13000]: 7, blackout holds 41, keyframes requested by the receiver 2, dead gaps 179
+flash_outage: 2 of 10 checks failed

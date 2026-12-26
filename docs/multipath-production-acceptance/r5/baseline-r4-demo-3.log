@@ -1,0 +1,37 @@
+ENV: OK (load1 0.37)
+running for 35s (receiver=1285902 sender=1285907) ...
+
+=== nearo demo summary (/tmp/nearo-demo) ===
+session            : demo
+sender lease       : True  receiver lease: True
+sender policy      : 1080p @ 60 fps (frames encoded 2008)
+receiver display   : 1845 frames, decoded 1844, dropped 53, freezes 0
+display fps [10 s+]: mean 57.8, min 35.6, max 72.0 over 22 s
+measured RTT       : 217-341 ms
+wire loss          : 0.14-0.27 (mean 0.20)
+paths used         : 10 of 10 leased
+per path contribution of received bytes:
+  relay-40003:  15.8%  (11.2 MB rx, rtt 218 ms, loss 22.5%)
+  relay-40000:  15.8%  (11.2 MB rx, rtt 223 ms, loss 13.7%)
+  relay-40009:  11.8%  (8.3 MB rx, rtt 227 ms, loss 25.0%)
+  relay-40007:   9.7%  (6.9 MB rx, rtt 294 ms, loss 18.7%)
+  relay-40006:   9.1%  (6.5 MB rx, rtt 217 ms, loss 27.4%)
+  relay-40005:   8.8%  (6.2 MB rx, rtt 333 ms, loss 20.8%)
+  relay-40002:   7.8%  (5.5 MB rx, rtt 335 ms, loss 18.5%)
+  relay-40004:   7.3%  (5.2 MB rx, rtt 289 ms, loss 13.8%)
+  relay-40001:   7.2%  (5.1 MB rx, rtt 290 ms, loss 17.7%)
+  relay-40008:   6.7%  (4.7 MB rx, rtt 341 ms, loss 23.7%)
+estimate counters : backoffs_hard=86, backoffs_soft=101, blackout_holds=48, cap_writes_saturated=50, demand_cap_waits=20, dissolves=1, group_probes_carried=16, group_probes_failed=1, group_probes_unissued=3, probe_burst_exemptions=198
+
+per resolution phase:
+  resolution  from_s   to_s  dur_s  enc_fps  disp_fps  usable_median_kbps
+        720p  229571.9  229574.4    2.5     22.6      19.3                6777
+       1080p  229574.5  229576.6    2.1     60.1      57.1               32643
+       1440p  229576.7  229584.3    7.6     61.4      55.4               48367
+       1080p  229584.4  229595.0   10.6     62.1      62.0               40697
+        720p  229595.1  229595.5    0.4     60.0         -               30180
+       1080p  229595.6  229606.8   11.2     57.2      56.2               48974
+note: display/encoded 91.0% < 95%
+note: usable fell to 0.21 of its median (collapse)
+VERDICT: PASS
+reports: /tmp/nearo-demo/receiver.json /tmp/nearo-demo/sender.json
