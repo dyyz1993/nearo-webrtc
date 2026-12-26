@@ -37,6 +37,7 @@
 #include "modules/multipath/path_session.h"
 #include "modules/multipath/testing/multipath_e2e_harness.h"
 #include "modules/multipath/testing/simulated_path_network.h"
+#include "modules/multipath/testing/udp_path_network.h"
 #include "modules/rtp_rtcp/include/rtp_header_extension_map.h"
 #include "rtc_base/buffer.h"
 #include "rtc_base/synchronization/mutex.h"
@@ -61,7 +62,16 @@ class ScreenCaptureSource;
 constexpr int64_t kTimelineIntervalMs = 100;
 constexpr int64_t kPathIntervalMs = 1000;
 constexpr int64_t kStreamStatsIntervalMs = 250;
-constexpr int64_t kSwitchBudgetMs = 1000;
+// The ladder has about this long to show a scripted change on the display.
+// The budget covers the honest measurement of the change (a control pass,
+// the ~200 ms input filter), the policy's up dwell, one rung of the fall
+// on the way down, and one encoder restart on a keyframe. It was 1000 ms
+// while the estimator reported floor clamped budgets - which made every
+// rung affordable and the ladder move on the filter alone. With estimates
+// that reflect what the paths carry, a rung move waits for a measurement
+// pass, which puts the honest latency at 0.9-1.3 s (measured, seed 7,
+// VP9/VP8/AV1).
+constexpr int64_t kSwitchBudgetMs = 1500;
 constexpr char kDirectPathId[] = "direct";
 
 std::string RelayId(int index);
@@ -243,7 +253,7 @@ class Harness {
 
   // Everything from here on is created and destroyed on `queue_`.
   ScopedTaskSafety safety_;
-  std::unique_ptr<SimulatedPathNetwork> network_;
+  std::unique_ptr<HarnessNetwork> network_;
   std::unique_ptr<MultipathSession> controlled_;
   std::unique_ptr<MultipathSession> controller_;
   // Sits between the receive stream and `controller_`, see the class

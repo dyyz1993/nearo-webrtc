@@ -1450,6 +1450,7 @@ TEST(QualityPolicyTest, The720pStepCapsTheBitrate) {
 TEST(QualityControllerTest, FpsWalksDownOneRungPerUpdateAndBackUpOnDwell) {
   QualityControllerConfig config;
   config.start_fps = 60;
+  config.fps_down_dwell_ms = 0;
   QualityController controller(config);
 
   // Starved: 720p, and the fps ladder steps 60 -> 50 -> 40 -> 30 -> 25 -> 20
@@ -1478,7 +1479,142 @@ TEST(QualityControllerTest, FpsWalksDownOneRungPerUpdateAndBackUpOnDwell) {
   EXPECT_EQ(controller.target().fps, 50);
   controller.Update(100000, 0, Timestamp::Millis(6100));
   EXPECT_EQ(controller.target().fps, 60);
-  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+  // Even a 100000 kbps budget cannot take the 4k step at a 60 fps start:
+  // the transmitted peak of 40 Mbps prices the 4k media budget at 32000,
+  // and 4k at 60 fps needs 50000. The stream holds 1440p at the full 60.
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+}
+
+// The regression this guards against: a 60 fps session upgrades the
+// resolution to a step the budget carries only at a lower framerate, and
+// the fps ladder walks down with no bandwidth problem to show for it. The
+// step up has to pay for the start framerate, and after the upgrade the
+// framerate holds.
+TEST(QualityControllerTest, ResolutionUpgradeNeverCostsFramerate) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+
+  // 24000 kbps of usable, no overhead: a media budget of 19200. That is
+  // above the 1440p threshold (12000) - the old policy upgraded to 1440p -
+  // but 1440p at 60 fps needs 24000, so the step waits and the session
+  // stays at 1080p@60.
+  controller.Update(24000, 0, Timestamp::Millis(0));
+  controller.Update(24000, 0, Timestamp::Millis(200));
+  controller.Update(24000, 0, Timestamp::Millis(400));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_EQ(controller.target().fps, 60);
+
+  // The same budget far above the 4k threshold, at a bandwidth the
+  // transmitted peak caps: the 4k step still waits, at any dwell.
+  QualityController rich(config);
+  rich.Update(100000, 0, Timestamp::Millis(0));
+  rich.Update(100000, 0, Timestamp::Millis(200));
+  rich.Update(100000, 0, Timestamp::Millis(400));
+  EXPECT_EQ(rich.target().resolution, VideoResolution::k1440p);
+  EXPECT_EQ(rich.target().fps, 60);
+
+  // A budget that does pay for the next step at 60 fps takes it, and the
+  // framerate stays: 40000 usable is a 32000 media budget, 1440p@60 needs
+  // 24000.
+  QualityController affordable(config);
+  affordable.Update(40000, 0, Timestamp::Millis(0));
+  affordable.Update(40000, 0, Timestamp::Millis(200));
+  affordable.Update(40000, 0, Timestamp::Millis(400));
+  EXPECT_EQ(affordable.target().resolution, VideoResolution::k1440p);
+  EXPECT_EQ(affordable.target().fps, 60);
+}
+
+// A budget below the next step's need at the start framerate parks the
+// stream on the step below, at the full framerate, instead of taking the
+// step and giving the framerate away.
+TEST(QualityControllerTest, StaysBelowWhenTheStepCannotPayTheStartFps) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_down_dwell_ms = 0;
+  QualityController controller(config);
+  // 26000 usable, a 20800 budget: 1440p is above its threshold but 1440p
+  // at 60 fps needs 24000. The stream holds 1080p@60 (1080p@60 needs 9000).
+  controller.Update(26000, 0, Timestamp::Millis(0));
+  controller.Update(26000, 0, Timestamp::Millis(200));
+  controller.Update(26000, 0, Timestamp::Millis(400));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_EQ(controller.target().fps, 60);
+  EXPECT_EQ(controller.bandwidth_limited(), true);
+  // A real famine still prices the framerate at the resolution it holds:
+  // 6000 usable is a 4800 budget, 1080p@60 needs 9000, 1080p@30 needs 4500
+  // - the fps ladder steps down inside 1080p.
+  controller.Update(6000, 0, Timestamp::Millis(1000));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_LT(controller.target().fps, 60);
+}
+
+// Every rung the ladder gives up or climbs is recorded with the budget
+// that decided it: a downgrade is invisible on the wire, so the report
+// carries the reason.
+// A probe swing that pushes the budget under the rung's margin for less
+// than the down dwell must not start an encoder restart: the bitrate
+// follows the budget immediately, the rung only goes when the famine
+// outlasts the swing.
+TEST(QualityControllerTest, FpsDownStepWaitsForTheDownDwell) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  // Settle at 1080p@60: 11250 usable, a 9000 budget, exactly the
+  // 1080p@60 need (and below the 1440p threshold, so no step up waits).
+  controller.Update(11250, 0, Timestamp::Millis(0));
+  controller.Update(11250, 0, Timestamp::Millis(100));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_EQ(controller.target().fps, 60);
+  // A dip under the fps margin but above the 1080p rung's own margin
+  // (3600) - a probe swing the resolution survives - whose filtered
+  // budget stays under the margin for less than the 250 ms dwell: no rung
+  // moves. (The budget is the ~200 ms filtered one; a 40 ms dip at 6000
+  // usable keeps the filter under 7200 for about 150 ms.)
+  controller.Update(6000, 0, Timestamp::Millis(200));
+  controller.Update(6000, 0, Timestamp::Millis(240));
+  controller.Update(11250, 0, Timestamp::Millis(300));
+  controller.Update(11250, 0, Timestamp::Millis(400));
+  EXPECT_EQ(controller.target().fps, 60);
+  // A famine that outlasts the dwell gives the rung up: the timer starts
+  // at 1400 and the 250 ms dwell is outlived at 1651.
+  controller.Update(6000, 0, Timestamp::Millis(1400));
+  controller.Update(6000, 0, Timestamp::Millis(1450));
+  controller.Update(6000, 0, Timestamp::Millis(1651));
+  EXPECT_EQ(controller.target().fps, 50);
+}
+
+TEST(QualityControllerTest, FpsChangesAreRecorded) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_down_dwell_ms = 0;
+  QualityController controller(config);
+  // Walk down: 3750 usable is the 720p@30 budget, from a 60 fps start.
+  controller.Update(3750, 0, Timestamp::Millis(0));
+  controller.Update(3750, 0, Timestamp::Millis(100));
+  controller.Update(3750, 0, Timestamp::Millis(200));
+  EXPECT_EQ(controller.target().fps, 30);
+  ASSERT_FALSE(controller.fps_changes().empty());
+  for (const FpsChange& change : controller.fps_changes()) {
+    EXPECT_LT(change.to, change.from);
+    EXPECT_EQ(change.budget_kbps, 3000);
+  }
+  const size_t down_count = controller.fps_changes().size();
+  // Walk back up on the dwell, one rung per update: 8000 usable is a 6400
+  // budget, which pays for 720p at 60 fps (6000).
+  controller.Update(8000, 0, Timestamp::Millis(5000));
+  controller.Update(8000, 0, Timestamp::Millis(5200));
+  controller.Update(8000, 0, Timestamp::Millis(5400));
+  controller.Update(8000, 0, Timestamp::Millis(5600));
+  controller.Update(8000, 0, Timestamp::Millis(5800));
+  controller.Update(8000, 0, Timestamp::Millis(6000));
+  EXPECT_EQ(controller.target().fps, 60);
+  ASSERT_GT(controller.fps_changes().size(), down_count);
+  for (size_t i = down_count; i < controller.fps_changes().size(); ++i) {
+    EXPECT_GT(controller.fps_changes()[i].to,
+              controller.fps_changes()[i].from);
+    EXPECT_LE(controller.fps_changes()[i].to, 60);
+  }
 }
 
 TEST(QualityControllerTest, ManualModeKeepsTheStartFramerate) {
@@ -1499,6 +1635,8 @@ TEST(QualityControllerTest, ManualModeKeepsTheStartFramerate) {
 TEST(QualityControllerTest, FpsDownStepWaitsForTheDownMargin) {
   QualityControllerConfig config;
   config.start_fps = 60;
+  // The margin band is what this test exercises; the dwell has its own.
+  config.fps_down_dwell_ms = 0;
   QualityController controller(config);
   // Settle at 720p@30: 3750 of usable budget minus no overhead is 3000 of
   // media budget, exactly the 720p@30 need. The ladder comes down from the
@@ -2613,7 +2751,7 @@ class ControllerHarness {
         echo.send_time_us = (now_ms_ - 40) * 1000;
         echo.recv_time_us = now_ms_ * 1000;
         controller_.OnPingEcho(id, echo, now);
-        IntegrateProbe(id, now);
+        ModelProbe(id, now);
         FeedReport(id);
       }
       controller_.FastTick(now);
@@ -2649,7 +2787,9 @@ class ControllerHarness {
  private:
   struct ProbeFeed {
     uint64_t bytes = 0;      // Cumulative probe bytes "received".
+    uint64_t emitted = 0;    // Probe bytes "sent" on the step so far.
     Timestamp step_start = Timestamp::MinusInfinity();
+    int64_t step_emit_until_ms = -1;
     uint64_t step_base = 0;
     uint64_t step_bytes = 0;  // Bytes the current step delivers.
     int rate_kbps = -1;
@@ -2657,46 +2797,59 @@ class ControllerHarness {
     bool was_probing = false;
   };
 
-  // The receiver's cumulative probe byte counter, integrated for the step
-  // that is running: the step begins arriving one round trip in and is
-  // fully counted by its end. A delivered step feeds twice its own wire
-  // bytes, because the verdict window is duration plus serialization.
-  void IntegrateProbe(const std::string& id, Timestamp now) {
+  ProbeStep StepOf(const ProbeFeed& feed) const {
+    return feed.step_index < static_cast<int>(
+                                 config_.connect_probe_steps.size())
+               ? config_.connect_probe_steps[feed.step_index]
+               : ProbeStep{0, config_.probe_duration_ms};
+  }
+
+  // What the scheduler and the wire do with a running probe step. The
+  // scheduler emits the step at its rate for its duration - `OnProbeSent`
+  // records the emission, which is what makes a step's verdict conclusive -
+  // and a link at least as fast as the step delivers the burst inside the
+  // step's own duration, which is the window the verdict reads. A delivered
+  // step therefore lands the capacity estimate at 0.97x the step rate, the
+  // growth the verdict applies.
+  void ModelProbe(const std::string& id, Timestamp now) {
     ProbeFeed& feed = feeds_[id];
     const PathSnapshot snapshot = SnapshotOf(id);
-    const bool step_changed = snapshot.probing &&
-                              (snapshot.rate_kbps != feed.rate_kbps ||
-                               !feed.was_probing);
-    if (step_changed) {
+    if (!snapshot.probing) {
+      feed.was_probing = false;
+      return;
+    }
+    const bool fresh_step =
+        !feed.was_probing ||
+        (snapshot.rate_kbps != feed.rate_kbps &&
+         now.ms() >= feed.step_emit_until_ms);
+    if (fresh_step) {
       feed.step_start = now;
       feed.step_base = feed.bytes;
-      feed.step_index++;
-      int duration_ms = config_.probe_duration_ms;
-      if (feed.step_index < static_cast<int>(
-                                config_.connect_probe_steps.size())) {
-        duration_ms = config_.connect_probe_steps[feed.step_index].duration_ms;
-      }
-      feed.step_bytes = static_cast<uint64_t>(snapshot.rate_kbps) * 125 * 2 *
-                        static_cast<uint64_t>(duration_ms) / 1000;
+      feed.emitted = 0;
+      ++feed.step_index;
+      const ProbeStep step = StepOf(feed);
+      feed.step_emit_until_ms = now.ms() + step.duration_ms;
+      feed.step_bytes = static_cast<uint64_t>(snapshot.rate_kbps) * 125 *
+                        static_cast<uint64_t>(step.duration_ms) / 1000;
       feed.rate_kbps = snapshot.rate_kbps;
     }
-    feed.was_probing = snapshot.probing;
-    if (snapshot.probing && feed.step_start.IsFinite()) {
-      const ProbeStep& step =
-          feed.step_index < static_cast<int>(
-                                config_.connect_probe_steps.size())
-              ? config_.connect_probe_steps[feed.step_index]
-              : ProbeStep{0, config_.probe_duration_ms};
-      const int64_t since = (now - feed.step_start).ms() - 40;
-      // The rise completes a little before the verdict window ends, so
-      // the few ms between the real probe start and the first feed tick
-      // cannot dilute the verdict.
-      const double t =
-          std::clamp(static_cast<double>(since) /
-                         std::max(1, step.duration_ms - 10),
-                     0.0, 1.0);
-      feed.bytes = feed.step_base + static_cast<uint64_t>(feed.step_bytes * t);
+    feed.was_probing = true;
+    const ProbeStep step = StepOf(feed);
+    if (now.ms() <= feed.step_emit_until_ms) {
+      const uint64_t delta =
+          static_cast<uint64_t>(snapshot.rate_kbps) * 125 * 5 / 1000;
+      controller_.OnProbeSent(id, delta, now);
+      feed.emitted += delta;
     }
+    const int64_t since = (now - feed.step_start).ms() - 40;
+    // The rise completes a little before the verdict window ends, so
+    // the few ms between the real probe start and the first feed tick
+    // cannot dilute the verdict.
+    const double t =
+        std::clamp(static_cast<double>(since) /
+                       std::max(1, step.duration_ms - 10),
+                   0.0, 1.0);
+    feed.bytes = feed.step_base + static_cast<uint64_t>(feed.step_bytes * t);
   }
 
   // Feeds a receive report of `id`: a steady media rate, the configured
@@ -4073,30 +4226,38 @@ class MultipathSessionTest : public ::testing::Test {
 
   // The peer's cumulative probe byte counter, integrated for the connect
   // probe step that is running: the same arithmetic the controller tests
-  // use, fed to the session through its wire reports.
+  // use, fed to the session through its wire reports. A delivered step
+  // feeds its own wire bytes - the verdict reads the burst over the step's
+  // own duration, the window the emitting scheduler fills at the step rate.
   void IntegrateProbe(const std::string& id, int64_t now_ms) {
     ProbeFeed& feed = probe_feeds_[id];
     const PathSnapshot snapshot = SnapshotOf(id);
-    const bool step_changed = snapshot.probing &&
-                              (snapshot.rate_kbps != feed.rate_kbps ||
-                               !feed.was_probing);
-    if (step_changed) {
+    if (!snapshot.probing) {
+      feed.was_probing = false;
+      return;
+    }
+    const bool fresh_step =
+        !feed.was_probing ||
+        (snapshot.rate_kbps != feed.rate_kbps &&
+         now_ms >= feed.step_emit_until_ms);
+    if (fresh_step) {
       feed.step_start_ms = now_ms;
       feed.step_base = feed.bytes;
       ++feed.step_index;
       const PathControllerConfig controller_config;
-      int duration_ms = controller_config.probe_duration_ms;
-      if (feed.step_index <
-          static_cast<int>(controller_config.connect_probe_steps.size())) {
-        duration_ms =
-            controller_config.connect_probe_steps[feed.step_index].duration_ms;
-      }
-      feed.step_bytes = static_cast<uint64_t>(snapshot.rate_kbps) * 125 * 2 *
+      const int duration_ms =
+          feed.step_index <
+                  static_cast<int>(controller_config.connect_probe_steps.size())
+              ? controller_config.connect_probe_steps[feed.step_index]
+                    .duration_ms
+              : controller_config.probe_duration_ms;
+      feed.step_emit_until_ms = now_ms + duration_ms;
+      feed.step_bytes = static_cast<uint64_t>(snapshot.rate_kbps) * 125 *
                         static_cast<uint64_t>(duration_ms) / 1000;
       feed.rate_kbps = snapshot.rate_kbps;
     }
     feed.was_probing = snapshot.probing;
-    if (snapshot.probing && feed.step_start_ms >= 0) {
+    if (feed.step_start_ms >= 0) {
       const PathControllerConfig controller_config;
       const ProbeStep& step =
           feed.step_index <
@@ -4197,6 +4358,7 @@ class MultipathSessionTest : public ::testing::Test {
   struct ProbeFeed {
     uint64_t bytes = 0;
     int64_t step_start_ms = -1;
+    int64_t step_emit_until_ms = -1;
     uint64_t step_base = 0;
     uint64_t step_bytes = 0;
     int rate_kbps = -1;

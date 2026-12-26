@@ -86,7 +86,12 @@ struct QualityTarget {
 //    budget cannot sustain the chosen resolution at the current fps, the
 //    fps steps down towards 30: 60 -> 50 -> 40 -> 30 (steps of 10 above the
 //    floor; a `--fps` start above 60 walks the same rungs: 90 -> 80 -> ...).
-//    The policy never raises the fps above the start value.
+//    The policy never raises the fps above the start value. The converse
+//    holds too: a resolution step up is only taken when the budget pays
+//    for the step at the framerate the session started at - a step the
+//    budget can only carry at a reduced framerate would walk the fps down
+//    without a bandwidth problem, so it waits. Every rung the ladder gives
+//    up or climbs is recorded with the budget that decided it.
 // 3. At 30 fps the resolution gives way first: 1440p -> 1080p -> 720p, per
 //    the thresholds above. 720p at 30 fps needs 3000 kbps of media budget -
 //    with the parity overhead already priced in, because the budget is
@@ -195,6 +200,17 @@ struct QualityControllerConfig {
   // Switch down as soon as the bandwidth for the current step falls below
   // its threshold times this margin.
   double down_switch_margin = 0.80;
+  // How long a rung's budget has to stay under the down margin before the
+  // rung is given up. The bitrate answers a collapse immediately; the rung
+  // switch is an encoder restart - a keyframe burst onto the very paths
+  // whose estimate is dipping - so a rung is not given up until the famine
+  // has outlasted the probe swings a high loss, high RTT path set rides
+  // on. Without it a session at 20% loss on a 250 ms RTT wire gave up the
+  // whole fps ladder (60 to 20) and climbed back, over and over: 113 rung
+  // changes in one 45 s real link run, each descent costing keyframes.
+  // 250 ms keeps that cascade from completing while a real collapse still
+  // sheds demand within a couple of control passes.
+  int fps_down_dwell_ms = 250;
   // Receive health, as reported by the receiving endpoint over its sliding
   // window (kReceiveHealthWindowMs). The bars were set from the harness
   // measurements this feedback path was built from; see the header comment
@@ -262,6 +278,11 @@ struct QualityControllerConfig {
   // ladder never rises above it; without a budget forcing a change the
   // target stays at this value.
   int start_fps = 30;
+  // Transmitted peak the 4k step is priced against: a step up to 4k only
+  // happens when the budget the peak allows still pays for 4k at
+  // `start_fps`, so the policy cannot walk into a rung the transmit cap
+  // then starves back down.
+  int transmitted_peak_kbps = kMax4kPeakBitrateKbps;
 };
 
 struct QualityChange {
@@ -269,6 +290,17 @@ struct QualityChange {
   VideoResolution from;
   VideoResolution to;
   int usable_kbps;
+};
+
+// One rung the fps ladder gave up or climbed, with the budget it decided
+// on: a downgrade leaves nothing on the wire to explain it, so the policy
+// records why (see the `fps rung:` lines of the harness report).
+struct FpsChange {
+  Timestamp at;
+  int from;
+  int to;
+  int usable_kbps;
+  int budget_kbps;
 };
 
 // Stateful "automatic mode": follows the usable bandwidth of the path set
@@ -299,6 +331,7 @@ class QualityController {
   // bandwidth ladder may not climb.
   bool health_hold() const { return health_hold_; }
   const std::vector<QualityChange>& changes() const { return changes_; }
+  const std::vector<FpsChange>& fps_changes() const { return fps_changes_; }
 
  private:
   const QualityControllerConfig config_;
@@ -307,6 +340,7 @@ class QualityController {
   QualityTarget target_;
   Timestamp higher_since_ = Timestamp::MinusInfinity();
   Timestamp higher_fps_since_ = Timestamp::MinusInfinity();
+  Timestamp under_fps_margin_since_ = Timestamp::MinusInfinity();
   // Receive health timers: since when the share has been under the
   // downgrade bar (`unhealthy_since_`), and since when it has been over the
   // recovery bar (`healthy_since_`, only counted while the hold is on).
@@ -319,6 +353,7 @@ class QualityController {
   Timestamp last_update_ = Timestamp::MinusInfinity();
   bool bandwidth_limited_ = true;
   std::vector<QualityChange> changes_;
+  std::vector<FpsChange> fps_changes_;
 };
 
 }  // namespace multipath

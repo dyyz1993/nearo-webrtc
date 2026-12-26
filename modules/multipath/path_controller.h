@@ -89,6 +89,13 @@ struct PathControllerConfig {
   // Probe that looks for spare capacity later on: one step at
   // capacity × factor, when the quality policy wants more bandwidth.
   int probe_growth_percent = 250;
+  // How many growth probes may run at once across the path set. Paths of
+  // one bottleneck group still measure one at a time (`GrowthFlightInGroup`);
+  // the cap bounds the padding the probes add while the set looks for room.
+  // One at a time serialized a whole sweep of the set behind one round trip
+  // per probe, which at a 300 ms RTT kept the estimates of a backed off set
+  // at the floor for the better part of a session.
+  int max_growth_probes = 1;
   int probe_duration_ms = 40;
   int probe_settle_ms = 25;  // Wait for reports after a step.
   // A step counts as delivered when this much of it arrived (loss
@@ -418,6 +425,11 @@ class PathController {
     int probe_step_ser_ms = 0;
     // Total probe padding bytes sent when the current step began.
     uint64_t probe_sent_before = 0;
+    // When the first byte of the current step left. The rate the step asks
+    // for reaches the scheduler one control tick after the step began, so
+    // the emission verdict compares against the window the scheduler
+    // actually had the rate, not against the whole step.
+    Timestamp probe_first_sent = Timestamp::MinusInfinity();
     // Rate the path carried when its capacity probe started; what arrived
     // above this is room the shared bottleneck cap did not know about.
     int probe_share_before_kbps = 0;
@@ -497,6 +509,9 @@ class PathController {
   void MaintainGroupProbe(Timestamp now);
   void StartGroupProbe(Timestamp now);
   void EvaluateGroupProbe(Timestamp now);
+  // True when a growth probe is already running on a path of this
+  // bottleneck group: a second one would measure the first one's burst.
+  bool GrowthFlightInGroup(int root) const;
   // Takes a shared bottleneck group apart: the paths count separately
   // again and their estimates come down to a share of what the group last
   // justified, so stale individual highs cannot flood the link the group

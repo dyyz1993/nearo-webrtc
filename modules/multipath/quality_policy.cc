@@ -369,16 +369,40 @@ const QualityTarget& QualityController::Update(int usable_kbps,
     }
 
     if (wanted.resolution > resolution_ && !health_hold_) {
-      // Enough for a higher step: wait for it to hold, then go up one step.
-      if (higher_since_.IsMinusInfinity()) {
-        higher_since_ = now;
-      }
-      if (now - higher_since_ >= TimeDelta::Millis(config_.up_switch_dwell_ms)) {
-        changes_.push_back({now, resolution_, NextHigher(resolution_), usable});
-        resolution_ = NextHigher(resolution_);
-        // If even the next step is affordable the dwell restarts.
-        higher_since_ =
-            wanted.resolution > resolution_ ? now : Timestamp::MinusInfinity();
+      // A step up has to pay for the framerate the session started at, not
+      // the framerate the ladder happens to be at: a resolution the budget
+      // can only carry at a lower framerate would take the step and then
+      // send the fps ladder down - the capture rate dropping with no
+      // bandwidth problem to show for it. The need is priced at
+      // `start_fps`, so after a famine has stepped the fps down, a
+      // recovered budget still opens the rungs back up. The 4k step also
+      // prices the transmitted peak in: the encoder cap of 40 Mbps bounds
+      // what the wire sees, so the budget a 4k step may use is what is
+      // left of that peak, not what is left of the (possibly far larger)
+      // measured bandwidth.
+      const VideoResolution next = NextHigher(resolution_);
+      const bool pays_at_nominal_fps =
+          budget >= FpsNeedKbps(next, config_.start_fps) &&
+          (next != VideoResolution::k4k ||
+           MediaBudgetKbps(std::min(usable, config_.transmitted_peak_kbps),
+                           overhead_kbps) >=
+               FpsNeedKbps(next, config_.start_fps));
+      if (pays_at_nominal_fps) {
+        // Enough for a higher step: wait for it to hold, then go up one
+        // step.
+        if (higher_since_.IsMinusInfinity()) {
+          higher_since_ = now;
+        }
+        if (now - higher_since_ >=
+            TimeDelta::Millis(config_.up_switch_dwell_ms)) {
+          changes_.push_back({now, resolution_, NextHigher(resolution_), usable});
+          resolution_ = NextHigher(resolution_);
+          // If even the next step is affordable the dwell restarts.
+          higher_since_ =
+              wanted.resolution > resolution_ ? now : Timestamp::MinusInfinity();
+        }
+      } else {
+        higher_since_ = Timestamp::MinusInfinity();
       }
     } else {
       higher_since_ = Timestamp::MinusInfinity();
@@ -403,17 +427,45 @@ const QualityTarget& QualityController::Update(int usable_kbps,
         config_.adapt_fps
             ? ChooseFpsForBudget(budget, resolution_, config_.start_fps)
             : fps_;
-    if (config_.adapt_fps && fps_ > kHardFloorFps &&
+    // A famine that reaches the resolution rung's margin is a real
+    // collapse, not a probe swing: the framerate sheds immediately (it is
+    // the first luxury and sheds wire demand the fastest, which is also
+    // what clears the collapse). Only a dip the resolution can still pay
+    // for waits out the dwell.
+    const int res_threshold = MinUsableKbpsFor(resolution_);
+    const bool under_resolution_margin =
+        res_threshold > 0 && budget < static_cast<int>(
+            res_threshold * kMediaBudgetPercent / 100 *
+            config_.down_switch_margin);
+    const bool fps_below_margin =
+        config_.adapt_fps && fps_ > kHardFloorFps &&
         budget < static_cast<int>(FpsNeedKbps(resolution_, fps_) *
-                                  config_.down_switch_margin)) {
-      fps_ = NextFpsDown(fps_);
-      higher_fps_since_ = Timestamp::MinusInfinity();
-    } else if (wanted_fps > fps_) {
+                                  config_.down_switch_margin);
+    if (fps_below_margin) {
+      if (under_fps_margin_since_.IsMinusInfinity()) {
+        under_fps_margin_since_ = now;
+      }
+      if (under_resolution_margin ||
+          now - under_fps_margin_since_ >=
+              TimeDelta::Millis(config_.fps_down_dwell_ms)) {
+        fps_changes_.push_back({now, fps_, NextFpsDown(fps_), usable, budget});
+        fps_ = NextFpsDown(fps_);
+        // The dwell restarts at the new rung: a budget that keeps falling
+        // gives up the next rung after the same dwell again.
+        under_fps_margin_since_ = now;
+        higher_fps_since_ = Timestamp::MinusInfinity();
+      }
+    } else {
+      under_fps_margin_since_ = Timestamp::MinusInfinity();
+    }
+    if (!fps_below_margin && wanted_fps > fps_) {
       if (higher_fps_since_.IsMinusInfinity()) {
         higher_fps_since_ = now;
       }
       if (now - higher_fps_since_ >=
           TimeDelta::Millis(config_.up_switch_dwell_ms)) {
+        fps_changes_.push_back(
+            {now, fps_, NextFpsUp(fps_, config_.start_fps), usable, budget});
         fps_ = NextFpsUp(fps_, config_.start_fps);
         higher_fps_since_ =
             wanted_fps > fps_ ? now : Timestamp::MinusInfinity();

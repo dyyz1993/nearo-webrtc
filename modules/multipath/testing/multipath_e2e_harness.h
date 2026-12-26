@@ -20,6 +20,7 @@
 
 #include "modules/multipath/path_session.h"
 #include "modules/multipath/quality_policy.h"
+#include "modules/multipath/testing/harness_network.h"
 #include "modules/multipath/testing/simulated_path_network.h"
 
 namespace webrtc {
@@ -31,7 +32,7 @@ namespace testing {
 struct ScenarioEvent {
   int64_t at_ms = 0;
   std::string label;
-  std::function<void(SimulatedPathNetwork&)> action;
+  std::function<void(HarnessNetwork&)> action;
   // When set, the display is expected to show this resolution within about
   // a second of the change.
   std::optional<VideoResolution> expect_resolution;
@@ -78,6 +79,18 @@ struct HarnessOptions {
   // Write the displayed frames (960x540, I420) to this Y4M file.
   std::string display_dump_path;
   int display_dump_fps = 2;
+  // "sim": the packet level simulation. "udp": real UDP sockets on the
+  // loopback interface, real time only; the loss and delay the session sees
+  // then come from the kernel (netem), and the shaping flags and scenarios
+  // below are rejected.
+  std::string wire = "sim";
+  // First UDP port of the controlled side in wire "udp"; path `i` of the
+  // candidate list binds `udp_port_base + 2i` there and `+ 2i + 1` on the
+  // controller side.
+  int udp_port_base = 43008;
+  // Address the path sockets send to on the udp wire: the peer itself, or
+  // the address a link shaper sits on.
+  std::string udp_remote_ip = "127.0.0.1";
   std::vector<ScenarioEvent> events;
 };
 
@@ -205,6 +218,17 @@ struct SwitchCheck {
   int64_t latency_ms = -1;
 };
 
+// One rung the fps ladder gave up or climbed. A downgrade is never visible
+// on the wire, so the report lists them with the budget that decided
+// them.
+struct FpsRungChange {
+  int64_t at_ms = 0;
+  int from = 0;
+  int to = 0;
+  int usable_kbps = 0;
+  int budget_kbps = 0;
+};
+
 struct Check {
   std::string name;
   bool passed = false;
@@ -218,6 +242,8 @@ struct Check {
 struct HarnessReport {
   std::string scenario;
   std::string codec;
+  // "sim" (packet level simulation) or "udp" (real sockets, netem).
+  std::string wire = "sim";
   bool real_time = false;
   int64_t wall_clock_ms = 0;
   // The run configuration, so a directory of reports can be grouped by it.
@@ -260,6 +286,7 @@ struct HarnessReport {
   std::vector<NetworkChange> network_changes;
   std::vector<DisplayedFrame> frames;
   std::vector<ResolutionSwitch> switches;
+  std::vector<FpsRungChange> fps_changes;
   std::vector<PhaseStats> phases;
   std::vector<SwitchCheck> switch_checks;
 
@@ -350,6 +377,17 @@ bool BuildScenario(const std::string& name, HarnessOptions* options);
 //                           --no_direct when the direct path, whose delay
 //                           is not part of the band, must not take part.
 //   --seed=N                Random seed of the candidate set and the wire.
+//   --wire=KIND             "sim" (default): packet level simulation.
+//                           "udp": real UDP sockets on loopback; forces
+//                           --real_time, and the shaping flags (--event,
+//                           --shared_kbps, --direct_blackhole, --loss and
+//                           the scenarios that script changes) are rejected:
+//                           the loss and delay come from the kernel (netem).
+//   --udp_port_base=N       First UDP port of the controlled side on
+//                           --wire=udp (default 43008).
+//   --udp_remote_ip=N.N.N.N Address the sockets send to on --wire=udp:
+//                           the peer itself (default 127.0.0.1), or the
+//                           address a link shaper sits on.
 //   --dump[=FPS]            Write a y4m of the displayed frames.
 //   --event=MS:KIND[:PATH[:VALUE]]   Extra scripted change, where KIND is
 //                            capacity, loss, up, down or shared, PATH is a

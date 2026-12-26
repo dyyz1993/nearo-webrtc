@@ -89,6 +89,7 @@ if (rtc_include_tests) {
   rtc_library("multipath_sim") {
     testonly = true
     sources = [
+      "testing/harness_network.h",
       "testing/multipath_e2e_harness.cc",
       "testing/multipath_e2e_harness.h",
       "testing/multipath_e2e_harness_internal.h",
@@ -96,11 +97,15 @@ if (rtc_include_tests) {
       "testing/screen_capture_source.h",
       "testing/simulated_path_network.cc",
       "testing/simulated_path_network.h",
+      "testing/simulated_path_types.h",
+      "testing/udp_path_network.cc",
+      "testing/udp_path_network.h",
     ]
     deps = [
       ":multipath",
       "../../api:field_trials",
       "../../api:network_state_predictor_api",
+      "//nearo:nearo_udp_path_link",
       "../../api:rtp_headers",
       "../../api:rtp_parameters",
       "../../api:scoped_refptr",

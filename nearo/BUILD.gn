@@ -1,0 +1,134 @@
+# Copyright (c) 2026 The WebRTC project authors. All Rights Reserved.
+#
+# Use of this source code is governed by a BSD-style license
+# that can be found in the LICENSE file in the root of the source
+# tree. An additional intellectual property grant can be found
+# in the file PATENTS in the same directory.
+
+import("../webrtc.gni")
+
+# Production pieces of the nearo multipath stack that are not part of the
+# transport itself. Test only pieces stay in modules/multipath/testing.
+
+# The real UDP path link the sessions send and receive datagrams over.
+rtc_library("nearo_udp_path_link") {
+  sources = [
+    "transport/udp_path_link.cc",
+    "transport/udp_path_link.h",
+  ]
+  deps = [
+    "../api/task_queue:pending_task_safety_flag",
+    "../api/units:timestamp",
+    "../modules/multipath",
+    "../rtc_base:checks",
+    "../rtc_base:logging",
+    "../rtc_base:socket_address",
+    "../rtc_base:stringutils",
+  ]
+}
+
+# The lease store: the bookkeeping of the control plane without sockets.
+rtc_library("nearo_lease_store") {
+  sources = [
+    "lease/config.cc",
+    "lease/config.h",
+    "lease/lease_store.cc",
+    "lease/lease_store.h",
+    "lease/token_auth.cc",
+    "lease/token_auth.h",
+  ]
+  deps = [
+    "../rtc_base:checks",
+  ]
+}
+
+# The control plane over HTTP: routing, auth, the contract's JSON. The
+# server's main() wires it up; the unit tests drive it directly.
+rtc_library("nearo_lease_server_lib") {
+  sources = [
+    "lease/control_plane.cc",
+    "lease/control_plane.h",
+    "lease/http_server.cc",
+    "lease/http_server.h",
+    "lease/relay.cc",
+    "lease/relay.h",
+  ]
+  deps = [
+    ":nearo_lease_store",
+    "../modules/multipath",
+    "../rtc_base:logging",
+    "//third_party/jsoncpp",
+  ]
+}
+
+# The scheduling / relay server: a standalone executable. One process, one
+# thread, one poll loop over the control plane's TCP connections and the
+# media relay's UDP ports.
+rtc_executable("nearo_lease_server") {
+  sources = [ "lease/lease_main.cc" ]
+  deps = [
+    ":nearo_lease_server_lib",
+    "../rtc_base:log_sinks",
+    "../rtc_base:logging",
+  ]
+}
+
+# The two process demo: a sending and a receiving endpoint over the real
+# transport and the scheduling / relay server.
+rtc_library("nearo_demo_lib") {
+  sources = [
+    "client/http_lease_server.cc",
+    "client/http_lease_server.h",
+    "demo/demo_endpoint.cc",
+    "demo/demo_endpoint.h",
+  ]
+  deps = [
+    ":nearo_udp_path_link",
+    "../api:field_trials",
+    "../api/environment:environment",
+    "../api/environment:environment_factory",
+    "../api:rtp_parameters",
+    "../api/task_queue:default_task_queue_factory",
+    "../api/task_queue:pending_task_safety_flag",
+    "../api/video:builtin_video_bitrate_allocator_factory",
+    "../api/video:video_frame",
+    "../api/video_codecs:builtin_video_decoder_factory",
+    "../api/video_codecs:builtin_video_encoder_factory",
+    "../call",
+    "../modules/multipath",
+    "../rtc_base:checks",
+    "../rtc_base:logging",
+    "../rtc_base:stringutils",
+    "../video/config:encoder_config",
+    "//third_party/jsoncpp",
+    "//third_party/libyuv",
+  ]
+}
+
+rtc_executable("nearo_sender") {
+  sources = [ "demo/sender_main.cc" ]
+  deps = [ ":nearo_demo_lib" ]
+}
+
+rtc_executable("nearo_receiver") {
+  sources = [ "demo/receiver_main.cc" ]
+  deps = [ ":nearo_demo_lib" ]
+}
+
+if (rtc_include_tests) {
+  rtc_test("nearo_lease_server_unittest") {
+    sources = [ "lease/lease_server_unittest.cc" ]
+    deps = [
+      ":nearo_lease_server_lib",
+      ":nearo_lease_store",
+      "../modules/multipath",
+      "../modules/multipath:multipath_test_fakes",
+      "../rtc_base:task_queue_for_test",
+      "../test:create_test_field_trials",
+      "../test:test_main",
+      "../test:test_support",
+      "//testing/gtest",
+      "//third_party/jsoncpp",
+    ]
+  }
+}
