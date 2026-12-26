@@ -1,0 +1,36 @@
+ENV: OK (load1 0.38)
+running for 35s (receiver=846039 sender=846044) ...
+
+=== nearo demo summary (/tmp/nearo-demo) ===
+session            : demo
+sender lease       : True  receiver lease: True
+sender policy      : 720p @ 50 fps (frames encoded 1876)
+receiver display   : 1786 frames, decoded 1785, dropped 40, freezes 0
+display fps [10 s+]: mean 56.4, min 30.0, max 65.6 over 22 s
+measured RTT       : 214-318 ms
+wire loss          : 0.12-0.27 (mean 0.19)
+paths used         : 10 of 10 leased
+per path contribution of received bytes:
+  relay-40004:  17.7%  (11.4 MB rx, rtt 275 ms, loss 19.7%)
+  relay-40008:  17.2%  (11.1 MB rx, rtt 317 ms, loss 22.5%)
+  relay-40009:  12.0%  (7.7 MB rx, rtt 214 ms, loss 26.7%)
+  relay-40000:  10.4%  (6.7 MB rx, rtt 215 ms, loss 11.8%)
+  relay-40007:   9.2%  (6.0 MB rx, rtt 278 ms, loss 18.2%)
+  relay-40003:   9.0%  (5.8 MB rx, rtt 218 ms, loss 13.7%)
+  relay-40001:   6.8%  (4.4 MB rx, rtt 271 ms, loss 17.2%)
+  relay-40006:   6.5%  (4.2 MB rx, rtt 218 ms, loss 19.8%)
+  relay-40005:   6.0%  (3.9 MB rx, rtt 318 ms, loss 20.0%)
+  relay-40002:   5.1%  (3.3 MB rx, rtt 317 ms, loss 22.1%)
+estimate counters : backoffs_hard=110, backoffs_soft=31, blackout_holds=47, cap_writes_saturated=162, demand_cap_waits=27, dissolves=5, group_probes_failed=21, group_probes_unissued=12, probe_burst_exemptions=155
+
+per resolution phase:
+  resolution  from_s   to_s  dur_s  enc_fps  disp_fps  usable_median_kbps
+        720p  155903.2  155905.6    2.4     16.0      13.7                3130
+       1080p  155905.7  155906.9    1.2     49.8      49.9               33681
+       1440p  155907.0  155915.0    8.0     61.2      55.4               45332
+       1080p  155915.1  155928.2   13.1     62.3      62.7               20394
+        720p  155928.3  155938.2    9.9     45.6      49.0               15336
+note: policy fps >= 50 only 82.2% of the steady window
+note: usable fell to 0.38 of its median (collapse)
+VERDICT: PASS
+reports: /tmp/nearo-demo/receiver.json /tmp/nearo-demo/sender.json

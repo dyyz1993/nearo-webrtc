@@ -1,0 +1,8 @@
+### quite-note-1（退出码 0）
+commit 1ecadb7f09b1a350d9fd42a4f3c7a0f1ef43548a
+ 01:49:40 up 2 days, 15:34,  0 user,  load average: 0.01, 0.02, 0.00
+multipath_unittests exit=0
+[  PASSED  ] 164 tests.
+nearo_lease_server_unittest exit=0
+[  PASSED  ] 27 tests.
+---- 1 台执行完，0 台失败

@@ -1,0 +1,41 @@
+# nearo lease server - systemd unit.
+#
+# Install:
+#   cp nearo/deploy/nearo-lease-server.service /etc/systemd/system/
+#   install -m 755 out/Default/nearo_lease_server /usr/local/bin/
+#   install -d -m 750 -o nearo -g nearo /etc/nearo /var/log/nearo
+#   install -m 640 -o nearo -g nearo nearo/deploy/lease-server.conf.example \
+#       /etc/nearo/lease-server.conf
+#   (edit /etc/nearo/lease-server.conf, generate /etc/nearo/token)
+#   systemctl daemon-reload && systemctl enable --now nearo-lease-server
+#
+# The unit runs a pre-built binary; there is no build step here. Ports
+# above 1024 need no capabilities, so none are granted.
+
+[Unit]
+Description=nearo multipath scheduling and relay server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nearo
+Group=nearo
+ExecStart=/usr/local/bin/nearo_lease_server --config=/etc/nearo/lease-server.conf
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+
+# File system: read only everywhere except the log directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/log/nearo
+ReadOnlyPaths=/etc/nearo
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

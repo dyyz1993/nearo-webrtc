@@ -1,0 +1,39 @@
+# nearo lease server configuration. Copy to /etc/nearo/lease-server.conf,
+# edit, and generate a token:
+#   install -d -m 700 /etc/nearo
+#   head -c 32 /dev/urandom | base64 > /etc/nearo/token
+#   chmod 600 /etc/nearo/token
+#
+# Every key is required to appear at most once; unknown keys are an error
+# and the server refuses to start.
+
+# Control plane (HTTP, plain text). Keep it on a private address: the
+# bearer token travels in the clear, and a public deployment terminates
+# TLS in a reverse proxy in front of this port.
+listen = 127.0.0.1
+port = 8787
+
+# One line of text; every /v1/* call carries it as
+# `Authorization: Bearer <token>`.
+token_file = /etc/nearo/token
+
+# Logging: rotated files of log_max_bytes, log_files generations.
+log_dir = /var/log/nearo
+log_level = info
+log_max_bytes = 10485760
+log_files = 5
+
+# Media relay: one UDP port per path. relay_endpoint_advertise is what
+# goes into the leases - set it to the address the clients can reach
+# (a public address, or a container's published address), which may
+# differ from the bind address.
+relay_enabled = true
+relay_listen = 0.0.0.0
+relay_port_min = 40000
+relay_port_max = 40031
+relay_endpoint_advertise = 203.0.113.10
+
+# Leases.
+path_quota_kbps = 10000
+lease_ttl_ms = 30000
+max_sessions = 1000

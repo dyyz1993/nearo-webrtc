@@ -20,6 +20,7 @@
 
 #include "modules/multipath/path_session.h"
 #include "modules/multipath/quality_policy.h"
+#include "modules/multipath/testing/harness_network.h"
 #include "modules/multipath/testing/simulated_path_network.h"
 
 namespace webrtc {
@@ -31,7 +32,7 @@ namespace testing {
 struct ScenarioEvent {
   int64_t at_ms = 0;
   std::string label;
-  std::function<void(SimulatedPathNetwork&)> action;
+  std::function<void(HarnessNetwork&)> action;
   // When set, the display is expected to show this resolution within about
   // a second of the change.
   std::optional<VideoResolution> expect_resolution;
@@ -78,12 +79,40 @@ struct HarnessOptions {
   // Write the displayed frames (960x540, I420) to this Y4M file.
   std::string display_dump_path;
   int display_dump_fps = 2;
+  // "sim": the packet level simulation. "udp": real UDP sockets on the
+  // loopback interface, real time only; the loss and delay the session sees
+  // then come from the kernel (netem), and the shaping flags and scenarios
+  // below are rejected.
+  std::string wire = "sim";
+  // First UDP port of the controlled side in wire "udp"; path `i` of the
+  // candidate list binds `udp_port_base + 2i` there and `+ 2i + 1` on the
+  // controller side.
+  int udp_port_base = 43008;
+  // Address the path sockets send to on the udp wire: the peer itself, or
+  // the address a link shaper sits on.
+  std::string udp_remote_ip = "127.0.0.1";
   std::vector<ScenarioEvent> events;
 };
 
 struct NetworkChange {
   int64_t at_ms;
   std::string label;
+};
+
+// Encoder and decoder counters, four times a second. Sampled from the send
+// and receive stream stats; the JSON export lists them as `stream_stats`.
+struct StreamStatsSample {
+  int64_t time_ms = 0;
+  uint32_t frames_encoded = 0;
+  uint64_t total_encode_time_ms = 0;
+  int media_bitrate_bps = 0;
+  uint32_t frames_decoded = 0;
+  uint32_t frames_dropped = 0;
+  uint32_t key_frames_decoded = 0;
+  uint32_t frame_width = 0;
+  uint32_t frame_height = 0;
+  uint32_t freeze_count = 0;
+  int32_t jitter_buffer_ms = 0;
 };
 
 // One line of the session timeline, every 100 ms.
@@ -99,6 +128,11 @@ struct TimelineSample {
   // timeline.
   int policy_usable_kbps = 0;
   int policy_bitrate_kbps = 0;
+  // The filtered media budget the policy's switch decisions read this
+  // tick, and the overhead (parity + retransmission + control) the budget
+  // was priced against. Evidence for the rung decisions.
+  int policy_budget_kbps = 0;
+  int policy_overhead_kbps = 0;
   int encoder_target_kbps = 0;
   int aggregate_rate_kbps = 0;
   int active_paths = 0;
@@ -123,6 +157,10 @@ struct TimelineSample {
   uint32_t receive_window_frames = 0;
   uint32_t receive_incomplete = 0;
   double receive_decode_ratio = -1.0;
+  // True while the quality policy's health hold is on: the resolution
+  // ladder may not climb. Upgrade latency attribution reads the stretches
+  // where this bars the ladder.
+  bool policy_health_hold = false;
   // The receiving endpoint's own reassembler frame transport delay level
   // (release time minus wire RTP timestamp): minimum, average and maximum
   // of its window. The level carries the queueing; only its rise above the
@@ -153,8 +191,27 @@ struct PathSample {
   int rate_kbps = 0;
   // Bits this endpoint really sent on the path in the last second.
   int wire_send_kbps = 0;
+  // What the controller measured and shaped on the path: the acked send
+  // rate (peer reports), the rate it pushed (probes excluded) and the
+  // shared bottleneck group the path belongs to (-1: none).
+  int acked_kbps = 0;
+  int sent_kbps = 0;
+  int bottleneck_group = -1;
   int evictions = 0;
   std::string last_evict_reason;
+};
+
+// What the simulated wire did to one path, over the whole session: the
+// ground truth under every lost-packet number the endpoints report. The
+// queue dropped column is the tail drop the endpoints never see directly.
+struct WirePathStats {
+  std::string id;
+  uint64_t a_to_b_sent = 0;
+  uint64_t a_to_b_delivered = 0;
+  uint64_t a_to_b_lost = 0;
+  uint64_t a_to_b_queue_dropped = 0;
+  uint64_t b_to_a_lost = 0;
+  int64_t max_queue_delay_ms = 0;
 };
 
 struct DisplayedFrame {
@@ -205,6 +262,36 @@ struct SwitchCheck {
   int64_t latency_ms = -1;
 };
 
+// One rung the fps ladder gave up or climbed. A downgrade is never visible
+// on the wire, so the report lists them with the budget that decided
+// them, the need and overhead it was priced against, the delivered frame
+// rate it read (kCarried moves) and the reason.
+struct FpsRungChange {
+  int64_t at_ms = 0;
+  int from = 0;
+  int to = 0;
+  int usable_kbps = 0;
+  int budget_kbps = 0;
+  int need_kbps = 0;
+  int overhead_kbps = 0;
+  const char* reason = "";
+  int delivered_fps = -1;
+};
+
+// One resolution rung move of the quality policy, with the budget evidence
+// behind it (see `QualityChange`). Exported as `quality_changes` so the
+// attribution can line the estimate loop, the budget loop, the verdict and
+// the display up per switch.
+struct QualityRungChange {
+  int64_t at_ms = 0;
+  std::string from;
+  std::string to;
+  int usable_kbps = 0;
+  int budget_kbps = 0;
+  const char* reason = "";
+  int delivered_fps = -1;
+};
+
 struct Check {
   std::string name;
   bool passed = false;
@@ -218,6 +305,8 @@ struct Check {
 struct HarnessReport {
   std::string scenario;
   std::string codec;
+  // "sim" (packet level simulation) or "udp" (real sockets, netem).
+  std::string wire = "sim";
   bool real_time = false;
   int64_t wall_clock_ms = 0;
   // The run configuration, so a directory of reports can be grouped by it.
@@ -260,8 +349,27 @@ struct HarnessReport {
   std::vector<NetworkChange> network_changes;
   std::vector<DisplayedFrame> frames;
   std::vector<ResolutionSwitch> switches;
+  std::vector<FpsRungChange> fps_changes;
+  std::vector<QualityRungChange> quality_changes;
   std::vector<PhaseStats> phases;
   std::vector<SwitchCheck> switch_checks;
+  // The wire's own accounting per path (see `WirePathStats`); "sim" wire
+  // only.
+  std::vector<WirePathStats> wire_stats;
+  // Encoder/decoder counters every 250 ms (see `StreamStatsSample`).
+  std::vector<StreamStatsSample> stream_stats;
+  // What the estimator did to itself and to the set (see `EstimateCounters`
+  // in path_controller.h), cumulative since connect.
+  EstimateCounters estimate_counters;
+  // Repair traffic the two endpoints saw: NACKs and PLIs the media sender
+  // received from the peer, and the PLIs the receiver's decoder asked for.
+  uint64_t nack_received_controlled = 0;
+  uint64_t pli_received_controlled = 0;
+  uint64_t pli_requested_controller = 0;
+  // The receiver's dead gap watchdog: released gaps it gave up on, and the
+  // rate limited key frame rescues they produced.
+  uint64_t dead_gaps_receiver = 0;
+  uint64_t keyframe_requests_receiver = 0;
 
   int64_t input_sent = 0;
   int64_t input_received = 0;
@@ -350,6 +458,17 @@ bool BuildScenario(const std::string& name, HarnessOptions* options);
 //                           --no_direct when the direct path, whose delay
 //                           is not part of the band, must not take part.
 //   --seed=N                Random seed of the candidate set and the wire.
+//   --wire=KIND             "sim" (default): packet level simulation.
+//                           "udp": real UDP sockets on loopback; forces
+//                           --real_time, and the shaping flags (--event,
+//                           --shared_kbps, --direct_blackhole, --loss and
+//                           the scenarios that script changes) are rejected:
+//                           the loss and delay come from the kernel (netem).
+//   --udp_port_base=N       First UDP port of the controlled side on
+//                           --wire=udp (default 43008).
+//   --udp_remote_ip=N.N.N.N Address the sockets send to on --wire=udp:
+//                           the peer itself (default 127.0.0.1), or the
+//                           address a link shaper sits on.
 //   --dump[=FPS]            Write a y4m of the displayed frames.
 //   --event=MS:KIND[:PATH[:VALUE]]   Extra scripted change, where KIND is
 //                            capacity, loss, up, down or shared, PATH is a

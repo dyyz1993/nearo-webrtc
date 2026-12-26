@@ -1,0 +1,37 @@
+ENV: OK (load1 0.39)
+running for 35s (receiver=842271 sender=842276) ...
+
+=== nearo demo summary (/tmp/nearo-demo) ===
+session            : demo
+sender lease       : True  receiver lease: True
+sender policy      : 720p @ 20 fps (frames encoded 1105)
+receiver display   : 1013 frames, decoded 1012, dropped 54, freezes 1
+display fps [10 s+]: mean 25.4, min 5.9, max 43.5 over 21 s
+measured RTT       : 205-310 ms
+wire loss          : 0.15-0.25 (mean 0.20)
+paths used         : 10 of 10 leased
+per path contribution of received bytes:
+  relay-40007:  18.3%  (14.4 MB rx, rtt 291 ms, loss 16.5%)
+  relay-40009:  15.7%  (12.3 MB rx, rtt 208 ms, loss 21.1%)
+  relay-40005:  10.9%  (8.6 MB rx, rtt 310 ms, loss 22.5%)
+  relay-40002:  10.3%  (8.1 MB rx, rtt 310 ms, loss 20.5%)
+  relay-40004:   9.0%  (7.1 MB rx, rtt 290 ms, loss 14.9%)
+  relay-40000:   9.0%  (7.1 MB rx, rtt 206 ms, loss 22.0%)
+  relay-40003:   8.1%  (6.4 MB rx, rtt 206 ms, loss 24.8%)
+  relay-40006:   6.9%  (5.4 MB rx, rtt 205 ms, loss 19.2%)
+  relay-40001:   6.0%  (4.7 MB rx, rtt 290 ms, loss 22.7%)
+  relay-40008:   5.9%  (4.6 MB rx, rtt 309 ms, loss 19.0%)
+estimate counters : backoffs_hard=111, backoffs_soft=134, blackout_holds=49, cap_keeps_quiet_merge=2, cap_writes_saturated=128, demand_cap_waits=17, dissolves=5, group_probes_carried=2, group_probes_failed=17, group_probes_unissued=4, probe_burst_exemptions=125
+
+per resolution phase:
+  resolution  from_s   to_s  dur_s  enc_fps  disp_fps  usable_median_kbps
+        720p  155668.7  155671.3    2.6     22.9      18.6                6014
+       1080p  155671.4  155672.1    0.7     47.8      43.6               38089
+       1440p  155672.2  155693.8   21.6     37.4      34.8               37474
+       1080p  155693.9  155694.4    0.5     19.7      17.7               33810
+        720p  155694.5  155703.7    9.2     19.3      20.1               11372
+note: policy fps >= 50 only 10.8% of the steady window
+note: display/encoded 91.7% < 95%
+note: usable fell to 0.22 of its median (collapse)
+VERDICT: FAIL (steady display fps 26.1 < 50)
+reports: /tmp/nearo-demo/receiver.json /tmp/nearo-demo/sender.json
