@@ -1,0 +1,111 @@
+[==========] Running 27 tests from 7 test suites.
+[----------] Global test environment set-up.
+[----------] 8 tests from LeaseStoreTest
+[ RUN      ] LeaseStoreTest.AllocatesLeastFreePortsAndPairsTheRoles
+[       OK ] LeaseStoreTest.AllocatesLeastFreePortsAndPairsTheRoles (0 ms)
+[ RUN      ] LeaseStoreTest.APathBelongsToExactlyOneSession
+[       OK ] LeaseStoreTest.APathBelongsToExactlyOneSession (0 ms)
+[ RUN      ] LeaseStoreTest.ReleaseFreesThePortsForTheNextSession
+[       OK ] LeaseStoreTest.ReleaseFreesThePortsForTheNextSession (0 ms)
+[ RUN      ] LeaseStoreTest.RenewExtendsTheLeaseAndUnknownIsNotFound
+[       OK ] LeaseStoreTest.RenewExtendsTheLeaseAndUnknownIsNotFound (0 ms)
+[ RUN      ] LeaseStoreTest.SweepExpiredFreesThePaths
+[       OK ] LeaseStoreTest.SweepExpiredFreesThePaths (0 ms)
+[ RUN      ] LeaseStoreTest.UsageAccumulatesPerPathAndDiesWithTheLease
+[       OK ] LeaseStoreTest.UsageAccumulatesPerPathAndDiesWithTheLease (0 ms)
+[ RUN      ] LeaseStoreTest.CountersTrackTheLeaseLifecycle
+[       OK ] LeaseStoreTest.CountersTrackTheLeaseLifecycle (0 ms)
+[ RUN      ] LeaseStoreTest.BadRequestsAndCapacity
+[       OK ] LeaseStoreTest.BadRequestsAndCapacity (0 ms)
+[----------] 8 tests from LeaseStoreTest (0 ms total)
+
+[----------] 2 tests from TokenAuthTest
+[ RUN      ] TokenAuthTest.RejectsMissingWrongAndAcceptsRight
+[       OK ] TokenAuthTest.RejectsMissingWrongAndAcceptsRight (0 ms)
+[ RUN      ] TokenAuthTest.RejectsEmptyToken
+[       OK ] TokenAuthTest.RejectsEmptyToken (0 ms)
+[----------] 2 tests from TokenAuthTest (0 ms total)
+
+[----------] 10 tests from HttpServerAloneTest
+[ RUN      ] HttpServerAloneTest.TwoCallsSurvive
+[       OK ] HttpServerAloneTest.TwoCallsSurvive (21 ms)
+[ RUN      ] HttpServerAloneTest.TwoCallsWithAccessLog
+(lease_server_unittest.cc:458): http GET /a -> 200 from 127.0.0.1:43478
+(lease_server_unittest.cc:458): http GET /b -> 200 from 127.0.0.1:43494
+[       OK ] HttpServerAloneTest.TwoCallsWithAccessLog (21 ms)
+[ RUN      ] HttpServerAloneTest.TwoCallsWithAuthHeaderAndBody
+[       OK ] HttpServerAloneTest.TwoCallsWithAuthHeaderAndBody (22 ms)
+[ RUN      ] HttpServerAloneTest.TwoGetsWithAuthSurvive
+[       OK ] HttpServerAloneTest.TwoGetsWithAuthSurvive (21 ms)
+[ RUN      ] HttpServerAloneTest.ThreeGetsThirdWithBody
+[       OK ] HttpServerAloneTest.ThreeGetsThirdWithBody (22 ms)
+[ RUN      ] HttpServerAloneTest.GetGetAuthPostAuthNoBody
+[       OK ] HttpServerAloneTest.GetGetAuthPostAuthNoBody (22 ms)
+[ RUN      ] HttpServerAloneTest.GetThenPostAuthBody
+[       OK ] HttpServerAloneTest.GetThenPostAuthBody (21 ms)
+[ RUN      ] HttpServerAloneTest.TwoPostsSurvive
+[       OK ] HttpServerAloneTest.TwoPostsSurvive (21 ms)
+[ RUN      ] HttpServerAloneTest.ThreeGetsSurvive
+[       OK ] HttpServerAloneTest.ThreeGetsSurvive (22 ms)
+[ RUN      ] HttpServerAloneTest.SinglePostSurvives
+[       OK ] HttpServerAloneTest.SinglePostSurvives (20 ms)
+[----------] 10 tests from HttpServerAloneTest (216 ms total)
+
+[----------] 1 test from ControlPlaneInlineTest
+[ RUN      ] ControlPlaneInlineTest.RepeatedHandlesSurvive
+(control_plane.cc:287): http POST /v1/leases -> 200 in 47us from 127.0.0.1:1 auth=ok subject=sess-x
+(control_plane.cc:287): http POST /v1/leases -> 200 in 22us from 127.0.0.1:1 auth=ok subject=sess-x
+[       OK ] ControlPlaneInlineTest.RepeatedHandlesSurvive (0 ms)
+[----------] 1 test from ControlPlaneInlineTest (0 ms total)
+
+[----------] 3 tests from ControlPlaneHttpTest
+[ RUN      ] ControlPlaneHttpTest.HealthzIsOpenAndV1NeedsTheToken
+(control_plane.cc:287): http GET /healthz -> 200 in 0us from 127.0.0.1:53034 auth=ok
+(control_plane.cc:287): http GET /v1/stats -> 401 in 0us from 127.0.0.1:53048 auth=reject
+(control_plane.cc:287): http GET /v1/stats -> 401 in 1us from 127.0.0.1:53056 auth=reject
+[       OK ] ControlPlaneHttpTest.HealthzIsOpenAndV1NeedsTheToken (22 ms)
+[ RUN      ] ControlPlaneHttpTest.LeaseRoundTripOverHttp
+(control_plane.cc:287): http POST /v1/leases -> 200 in 54us from 127.0.0.1:33386 auth=ok subject=sess-1
+(control_plane.cc:287): http POST /v1/leases -> 200 in 27us from 127.0.0.1:33398 auth=ok subject=sess-1
+(control_plane.cc:287): http POST /v1/leases/lease-1ff9680af77334ff1ea40c7f/renew -> 200 in 21us from 127.0.0.1:33404 auth=ok subject=lease-1ff9680af77334ff1ea40c7f
+(control_plane.cc:287): http POST /v1/usage -> 200 in 9us from 127.0.0.1:33406 auth=ok subject=lease-1ff9680af77334ff1ea40c7f
+(control_plane.cc:287): http GET /v1/stats -> 200 in 136us from 127.0.0.1:33416 auth=ok
+(control_plane.cc:287): http DELETE /v1/leases/lease-1ff9680af77334ff1ea40c7f -> 204 in 1us from 127.0.0.1:33418 auth=ok subject=lease-1ff9680af77334ff1ea40c7f
+(control_plane.cc:287): http POST /v1/leases/lease-1ff9680af77334ff1ea40c7f/renew -> 404 in 0us from 127.0.0.1:33424 auth=ok subject=lease-1ff9680af77334ff1ea40c7f
+(control_plane.cc:287): http POST /v1/usage -> 404 in 5us from 127.0.0.1:33440 auth=ok subject=lease-1ff9680af77334ff1ea40c7f
+(control_plane.cc:287): http GET /v1/stats -> 200 in 100us from 127.0.0.1:33454 auth=ok
+(control_plane.cc:287): http GET /v1/stats -> 200 in 102us from 127.0.0.1:33466 auth=ok
+[       OK ] ControlPlaneHttpTest.LeaseRoundTripOverHttp (30 ms)
+[ RUN      ] ControlPlaneHttpTest.MalformedRequestsAre400
+(control_plane.cc:287): http POST /v1/leases -> 400 in 4us from 127.0.0.1:33216 auth=ok
+(control_plane.cc:287): http POST /v1/leases -> 400 in 2us from 127.0.0.1:33232 auth=ok
+(control_plane.cc:287): http POST /v1/leases -> 400 in 5us from 127.0.0.1:33238 auth=ok subject=s
+(control_plane.cc:287): http GET /v1/nothing -> 404 in 0us from 127.0.0.1:33244 auth=ok
+[       OK ] ControlPlaneHttpTest.MalformedRequestsAre400 (23 ms)
+[----------] 3 tests from ControlPlaneHttpTest (76 ms total)
+
+[----------] 1 test from RelayTest
+[ RUN      ] RelayTest.LearnsTwoPeersAndForwardsBetweenThem
+[       OK ] RelayTest.LearnsTwoPeersAndForwardsBetweenThem (0 ms)
+[----------] 1 test from RelayTest (0 ms total)
+
+[----------] 2 tests from LeaseClientOverHttpTest
+[ RUN      ] LeaseClientOverHttpTest.RequestRenewUsageReleaseOverLoopbackHttp
+(control_plane.cc:287): http POST /v1/leases -> 200 in 30us from 127.0.0.1:58364 auth=ok subject=integration-1
+(control_plane.cc:287): http POST /v1/usage -> 200 in 8us from 127.0.0.1:58370 auth=ok subject=lease-cb7376f7dff4e1acfe2c4321
+(control_plane.cc:287): http POST /v1/leases/lease-cb7376f7dff4e1acfe2c4321/renew -> 200 in 20us from 127.0.0.1:58372 auth=ok subject=lease-cb7376f7dff4e1acfe2c4321
+(control_plane.cc:287): http POST /v1/usage -> 200 in 9us from 127.0.0.1:58376 auth=ok subject=lease-cb7376f7dff4e1acfe2c4321
+(control_plane.cc:287): http DELETE /v1/leases/lease-cb7376f7dff4e1acfe2c4321 -> 204 in 1us from 127.0.0.1:58388 auth=ok subject=lease-cb7376f7dff4e1acfe2c4321
+[       OK ] LeaseClientOverHttpTest.RequestRenewUsageReleaseOverLoopbackHttp (24 ms)
+[ RUN      ] LeaseClientOverHttpTest.BadTokenDegradesWithoutALease
+(control_plane.cc:287): http POST /v1/leases -> 401 in 2us from 127.0.0.1:55390 auth=reject
+[       OK ] LeaseClientOverHttpTest.BadTokenDegradesWithoutALease (20 ms)
+[----------] 2 tests from LeaseClientOverHttpTest (44 ms total)
+
+[----------] Global test environment tear-down
+[==========] 27 tests from 7 test suites ran. (337 ms total)
+[  PASSED  ] 27 tests.
+RESULT: nearo_lease_server_unittest / TotalTestCount= {mean=27, stddev=-} Count (BiggerIsBetter)
+RESULT: nearo_lease_server_unittest / RunTestCount= {mean=27, stddev=-} Count (BiggerIsBetter)
+RESULT: nearo_lease_server_unittest / DisabledTestCount= {mean=0, stddev=-} Count (SmallerIsBetter)
+RESULT: nearo_lease_server_unittest / SkippedTestCount= {mean=0, stddev=-} Count (SmallerIsBetter)

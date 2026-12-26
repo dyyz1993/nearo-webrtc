@@ -1,0 +1,34 @@
+ENV: OK (load1 0.40)
+running for 35s (receiver=839282 sender=839287) ...
+
+=== nearo demo summary (/tmp/nearo-demo) ===
+session            : demo
+sender lease       : True  receiver lease: True
+sender policy      : 1080p @ 60 fps (frames encoded 1977)
+receiver display   : 1830 frames, decoded 1829, dropped 62, freezes 1
+display fps [10 s+]: mean 58.8, min 31.6, max 81.8 over 21 s
+measured RTT       : 210-317 ms
+wire loss          : 0.12-0.28 (mean 0.20)
+paths used         : 10 of 10 leased
+per path contribution of received bytes:
+  relay-40008:  18.7%  (13.3 MB rx, rtt 317 ms, loss 15.3%)
+  relay-40006:  17.4%  (12.3 MB rx, rtt 210 ms, loss 28.1%)
+  relay-40001:  11.0%  (7.8 MB rx, rtt 288 ms, loss 24.1%)
+  relay-40002:   9.2%  (6.5 MB rx, rtt 313 ms, loss 20.9%)
+  relay-40009:   9.1%  (6.4 MB rx, rtt 220 ms, loss 21.1%)
+  relay-40004:   8.2%  (5.8 MB rx, rtt 296 ms, loss 17.6%)
+  relay-40003:   7.7%  (5.4 MB rx, rtt 213 ms, loss 12.9%)
+  relay-40005:   6.3%  (4.5 MB rx, rtt 312 ms, loss 25.3%)
+  relay-40000:   6.2%  (4.4 MB rx, rtt 210 ms, loss 12.1%)
+  relay-40007:   6.2%  (4.4 MB rx, rtt 293 ms, loss 19.8%)
+estimate counters : backoffs_hard=121, backoffs_soft=77, blackout_holds=50, cap_writes_saturated=154, demand_cap_waits=21, dissolves=6, group_probes_carried=1, group_probes_failed=20, group_probes_unissued=5, probe_burst_exemptions=134
+
+per resolution phase:
+  resolution  from_s   to_s  dur_s  enc_fps  disp_fps  usable_median_kbps
+        720p  155433.0  155435.5    2.5     18.9      17.0                3320
+       1080p  155435.6  155437.2    1.6     58.1      55.7               34852
+       1440p  155437.3  155446.3    9.0     57.0      50.3               44792
+       1080p  155446.4  155467.9   21.5     60.6      60.7               22526
+note: display/encoded 91.8% < 95%
+VERDICT: PASS
+reports: /tmp/nearo-demo/receiver.json /tmp/nearo-demo/sender.json

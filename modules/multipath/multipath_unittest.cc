@@ -3696,6 +3696,17 @@ class ControllerHarness {
                              static_cast<size_t>(sent_kbps_) * 125 * 5 / 1000,
                              now);
         }
+        if (group_padding_kbps_ > 0) {
+          for (const SchedulerPath& scheduled :
+               controller_.SchedulerPaths(now)) {
+            if (scheduled.id == id && scheduled.padding) {
+              controller_.OnProbeSent(
+                  id, static_cast<size_t>(group_padding_kbps_) * 125 * 5 / 1000,
+                  now);
+              break;
+            }
+          }
+        }
       }
       controller_.FastTick(now);
       controller_.Tick(now);
@@ -3706,6 +3717,13 @@ class ControllerHarness {
   // shared overload check reads as the group's push. 0 (the default)
   // feeds nothing, which keeps every other test's behavior untouched.
   int sent_kbps_ = 0;
+
+  // Probe padding fed on every tick a group probe has a member's padding
+  // flag on, kbps per padding path: what the scheduler would emit for the
+  // step. 0 (the default) feeds none, which makes every group probe
+  // inconclusive - the pre-M8 behavior the inconclusive-restores tests
+  // pin.
+  int group_padding_kbps_ = 0;
 
   // Brings `id` from a candidate to an active path at the capacity its
   // connect probe measured. The activation time sits between the end of
@@ -4509,6 +4527,175 @@ TEST(PathControllerSharedOverloadTest, UnissuedStepIsInconclusive) {
   EXPECT_EQ(h.controller().estimate_counters().dissolves, 0u);
 }
 
+// Holds an 80 ms echo delay on both members for `ms` - not the 25 ms
+// pulse the sighting uses, but a stretch long enough that a probe step
+// whose verdict falls inside it reads a queue that grew (~27 ms of
+// queue delay over the mixed echoes). The delay is bounded by the
+// stability check's jitter limit: a held 150 ms delay converges the
+// jitter past it and evicts both members mid-step.
+void HoldEchoDelay(ControllerHarness& h, int64_t ms, int64_t delay_ms = 80) {
+  const int64_t end = h.now_ms() + ms;
+  while (h.now_ms() < end) {
+    h.Advance(h.now_ms() + 5);
+    PingEchoMessage echo;
+    echo.seq = 1;
+    echo.send_time_us = (h.now_ms() - delay_ms) * 1000;
+    echo.recv_time_us = h.now_ms() * 1000;
+    h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+    h.controller().OnPingEcho("b", echo, Timestamp::Millis(h.now_ms()));
+  }
+}
+
+// The refused re-ask (M8-A): a demand limited group's step whose padding
+// went out and whose queue the link could not drain reads the link's own
+// delivery instead of restoring the cap. This is the correction that
+// does not wait for a loss window to fill - the ask went out, the answer
+// came back, the cap moves at once.
+TEST(PathControllerSharedOverloadTest, RefusedReaskWritesTheLinksDelivery) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  // The quiet merge keeps the shaped 19400 - a cap nothing has tested
+  // against a shared link, exactly the demand limited population the
+  // re-ask reads.
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 1500;
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 600);
+  const int64_t cap_before = GroupRateSum(h);
+  ASSERT_GT(cap_before, 15000)
+      << "the quiet merge did not keep the shaped rates";
+
+  // The link changed under the cap: the members push 300 apiece while
+  // the reports deliver 6000 together, the step's padding goes out, and
+  // the echoes come back through the queue the step filled. The verdict
+  // reads a delivery peak of 6000 and writes it at the shared
+  // bottleneck's headroom - no loss window in between.
+  h.sent_kbps_ = 300;
+  h.data_kbps_ = 1500;
+  h.group_padding_kbps_ = 12000;
+  const int64_t deadline = h.now_ms() + 4000;
+  bool stepped = false;
+  while (h.controller().estimate_counters().cap_writes_refused_reask == 0 &&
+         h.now_ms() < deadline) {
+    if (SawGroupPadding(h)) {
+      stepped = true;
+      // The step is up; hold the queue deep until its verdict falls.
+      HoldEchoDelay(h, 200);
+    } else {
+      h.Advance(h.now_ms() + 5);
+    }
+  }
+  ASSERT_TRUE(stepped) << "no group probe ever pushed padding";
+  ASSERT_GE(h.controller().estimate_counters().cap_writes_refused_reask, 1u)
+      << "the queued re-ask never read the delivery";
+  EXPECT_GE(h.controller().estimate_counters().group_probes_refused, 1u);
+  // 1.1 x the 6000 the link delivered - the sighting's own semantics.
+  // The members' shares follow the cap, so the shaping rates sum to it.
+  EXPECT_NEAR(GroupRateSum(h), 6600, 400)
+      << "the refused re-ask did not write the delivery at the headroom";
+  EXPECT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the refused re-ask took the group apart";
+}
+
+// The same verdict on a group whose members ARE pushing against the cap
+// is not the re-ask's business: the sightings own that evidence, and the
+// step stays a non-answer (the cap is restored, nothing is counted).
+TEST(PathControllerSharedOverloadTest, SaturatedReaskStillRestoresTheCap) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 1500;
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 600);
+  const int64_t cap_before = GroupRateSum(h);
+  ASSERT_GT(cap_before, 15000);
+
+  // Push 18000 apiece - at 90% of the 19400 cap - with the reports
+  // delivering 6000: the step queues, but the group is not demand
+  // limited, so the verdict is the old one. (The members' own backoffs
+  // cut their estimates; the shares still sum to the cap.)
+  h.sent_kbps_ = 18000;
+  h.data_kbps_ = 1500;
+  h.group_padding_kbps_ = 12000;
+  const int64_t deadline = h.now_ms() + 4000;
+  while (!SawGroupPadding(h) && h.now_ms() < deadline) {
+    h.Advance(h.now_ms() + 5);
+  }
+  ASSERT_TRUE(SawGroupPadding(h)) << "no group probe ever pushed padding";
+  // The step is up; hold the queue deep until its verdict falls.
+  HoldEchoDelay(h, 200);
+  EXPECT_EQ(h.controller().estimate_counters().cap_writes_refused_reask, 0u)
+      << "a saturated group's queued step wrote the cap";
+  EXPECT_EQ(h.controller().estimate_counters().group_probes_refused, 0u);
+  EXPECT_NEAR(GroupRateSum(h), cap_before, 700)
+      << "the saturated group's cap moved on a queued step";
+  EXPECT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group);
+}
+
+// A re-ask that outruns what the link delivers - and does not queue -
+// cannot bank its claim: the cap is clamped to what the link delivered
+// (the step's own failed write). In this fixture the reports deliver a
+// fixed rate and no queue ever forms, so every step whose ask passes the
+// delivery lands here; the carried side of the verdict (the link's peak
+// covering the ask) needs a real link to carry it and is pinned by the
+// end to end runs.
+TEST(PathControllerSharedOverloadTest, ReaskThatOvershootsClampsToDelivery) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 1500;
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 600);
+  const int64_t cap_before = GroupRateSum(h);
+  ASSERT_GT(cap_before, 15000);
+
+  // The reports deliver 12000 together; the step asks the raised cap
+  // (19400 + 1.3x the delivery) with its padding going out cleanly, no
+  // delay rides the echoes. The delivery never covers the ask: the cap
+  // is clamped to the delivery at the headroom instead of keeping the
+  // raise.
+  h.sent_kbps_ = 300;
+  h.data_kbps_ = 3000;
+  h.group_padding_kbps_ = 12000;
+  const int64_t deadline = h.now_ms() + 3000;
+  while (h.controller().estimate_counters().group_probes_carried == 0 &&
+         h.controller().estimate_counters().group_probes_failed == 0 &&
+         h.now_ms() < deadline) {
+    h.Advance(h.now_ms() + 5);
+  }
+  EXPECT_GE(h.controller().estimate_counters().group_probes_failed +
+                h.controller().estimate_counters().group_probes_carried,
+            1u)
+      << "no conclusive verdict ever fell";
+  EXPECT_EQ(h.controller().estimate_counters().cap_writes_refused_reask, 0u)
+      << "a non-queued step wrote the refused cap";
+  // The delivery (12000) at the headroom, within the step's noise - not
+  // the 19400 claim and not the raised ask.
+  EXPECT_LT(GroupRateSum(h), cap_before)
+      << "an ask the delivery never covered kept its raise";
+  EXPECT_GT(GroupRateSum(h), kMinPathBandwidthKbps)
+      << "the clamp fell to the floor";
+  EXPECT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group);
+}
+
 // A group that decays - long without a shared sighting - carries its cap
 // into its members: each keeps at least its share instead of falling
 // back to whatever its individual estimate had been eroded to.
@@ -4962,6 +5149,89 @@ TEST(PathControllerEvictionTest, FeedbackLostPathStillTakesTheFullHandshake) {
   // Past the full cooldown the recovery restarts the handshake.
   h.Advance(h.now_ms() + 2500);
   EXPECT_GT(h.sink().handshakes("a"), handshakes_at_eviction)
+      << "the recovery skipped the handshake";
+}
+
+// The whole set going silent at once - every path's feedback dying in the
+// same window - is a link blink, not one path going bad. The verdict
+// waits out the set-wide grace: the paths keep their phases and their
+// capacities, and when the echoes come back the set is reselected at the
+// next control pass without a handshake. (One path alone still takes the
+// full death path - that is the test above.)
+TEST(PathControllerEvictionTest, SetWideSilenceKeepsThePathsReady) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  ASSERT_TRUE(h.SnapshotOf("b").active);
+  const int handshakes_before = h.sink().handshakes("a") +
+                                h.sink().handshakes("b");
+
+  // Both paths lose feedback in the same window. Past the old death
+  // timer (250 ms) and well into the grace, they must still be paths of
+  // the set: not failed, not evicted, capacities untouched.
+  h.muted_.insert("a");
+  h.muted_.insert("b");
+  h.Advance(h.now_ms() + 1100);
+  const PathSnapshot a = h.SnapshotOf("a");
+  const PathSnapshot b = h.SnapshotOf("b");
+  EXPECT_NE(a.phase, PathPhase::kFailed)
+      << "a set-wide silence took the full death path";
+  EXPECT_NE(b.phase, PathPhase::kFailed)
+      << "a set-wide silence took the full death path";
+  EXPECT_EQ(a.evictions + b.evictions, 0)
+      << "a set-wide silence evicted";
+  EXPECT_GT(a.bandwidth_kbps, 0) << "the silence erased the capacity";
+  EXPECT_EQ(h.sink().handshakes("a") + h.sink().handshakes("b"),
+            handshakes_before)
+      << "the silence restarted a handshake";
+
+  // The echoes come back (the outage was a blink): the next control pass
+  // reselects both, without a handshake in between.
+  h.muted_.clear();
+  h.Advance(h.now_ms() + 100);
+  EXPECT_TRUE(h.SnapshotOf("a").active) << "the blink did not recover";
+  EXPECT_TRUE(h.SnapshotOf("b").active) << "the blink did not recover";
+  EXPECT_EQ(h.sink().handshakes("a") + h.sink().handshakes("b"),
+            handshakes_before)
+      << "the recovery shook hands";
+}
+
+// A silence that outlives the grace is a real outage: the verdict takes
+// the full death path - evict, fail, and a fresh handshake on the way
+// back.
+TEST(PathControllerEvictionTest, LongOutageStillTakesTheFullHandshake) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  const int handshakes_before = h.sink().handshakes("a");
+
+  h.muted_.insert("a");
+  h.muted_.insert("b");
+  // The grace is 1000 ms on top of the 250 ms death timer; hold the
+  // silence well past both.
+  const int64_t deadline = h.now_ms() + 4000;
+  while (h.now_ms() < deadline &&
+         h.SnapshotOf("a").phase != PathPhase::kFailed) {
+    h.Advance(h.now_ms() + 20);
+  }
+  EXPECT_EQ(h.SnapshotOf("a").phase, PathPhase::kFailed)
+      << "the outage never took the paths down";
+  EXPECT_EQ(h.SnapshotOf("a").last_evict_reason, "feedback lost");
+
+  // The links come back: the recovery restarts the handshake.
+  h.muted_.clear();
+  h.Advance(h.now_ms() + 2500);
+  EXPECT_GT(h.sink().handshakes("a"), handshakes_before)
       << "the recovery skipped the handshake";
 }
 
@@ -6693,17 +6963,18 @@ TEST_F(MultipathSessionTest, EvictedLeasedPathReportsTheWindowEvictionReason) {
     ASSERT_TRUE(SnapshotOf("relay-01").active);
 
     // The path breaks: no reports and no echoes come back. The controller
-    // waits out the feedback timeout and declares it dead.
+    // waits out the feedback timeout - plus the set-wide grace, which a
+    // one path session is always in (M8-B) - and declares it dead.
     DriveProfile dead;
     dead.on_tick = alive.on_tick;
-    DriveSession(t0 + 3200, dead);
+    DriveSession(t0 + 3600, dead);
     const PathSnapshot evicted = SnapshotOf("relay-01");
     EXPECT_EQ(evicted.phase, PathPhase::kFailed);
     EXPECT_EQ(evicted.evictions, 1);
     EXPECT_EQ(evicted.last_evict_reason, "feedback lost");
 
     // The window that saw it reports the eviction to the server.
-    DriveSession(t0 + 4400, dead);
+    DriveSession(t0 + 4800, dead);
     ASSERT_GE(server.usage_reports().size(), 2u);
     bool reported = false;
     for (const UsageReport& report : server.usage_reports()) {

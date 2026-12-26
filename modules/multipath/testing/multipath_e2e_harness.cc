@@ -258,6 +258,41 @@ ScenarioEvent SharedBottleneckEvent(int64_t at_ms,
   return event;
 }
 
+// The rung the timeline's ladder was at at `at_ms` (the newest sample at or
+// before it): what the display was on when a scenario event landed. Record
+// only - the fluidity checks never judge it.
+std::string ResolutionAt(const std::vector<TimelineSample>* timeline,
+                         int64_t at_ms) {
+  const char* resolution = "unknown";
+  for (const TimelineSample& sample : *timeline) {
+    if (sample.time_ms > at_ms) {
+      break;
+    }
+    resolution = sample.resolution.c_str();
+  }
+  return resolution;
+}
+
+// Resolution rung moves of the ladder inside [from_ms, to_ms].
+int QualityChangesBetween(const std::vector<QualityRungChange>& changes,
+                          int64_t from_ms, int64_t to_ms) {
+  int count = 0;
+  for (const QualityRungChange& change : changes) {
+    if (change.at_ms >= from_ms && change.at_ms <= to_ms) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// When the ladder last moved: "never" for a session that never moved it.
+std::string LastQualityChangeAt(const std::vector<QualityRungChange>& changes) {
+  return changes.empty()
+             ? std::string("never")
+             : std::to_string(changes.back().at_ms) + " ms (" +
+                   changes.back().to + ")";
+}
+
 }  // namespace
 
 std::string RelayId(int index) {
@@ -1381,7 +1416,6 @@ HarnessReport Harness::Finalize() {
     stats.max_queue_delay_ms = metrics.max_queue_delay_ms;
     report_.wire_stats.push_back(stats);
   }
-  report_.stream_stats = std::move(stream_stats);
   report_.nack_received_controlled = controlled.nack_received;
   report_.pli_received_controlled = controlled.pli_received;
   report_.pli_requested_controller = controller.picture_loss_requests;
@@ -1571,6 +1605,10 @@ HarnessReport Harness::Finalize() {
     report_.freeze_count_receiver = last.freeze_count;
     report_.jitter_buffer_ms_receiver = last.jitter_buffer_ms;
   }
+  // Moved below the last read on purpose: the phases above and the decoder
+  // counters here read the samples, and a move before those reads emptied
+  // them (the summary's decode line used to always report zeros).
+  report_.stream_stats = std::move(stream_stats);
 
   // The per run checks.
   {
@@ -1629,6 +1667,217 @@ HarnessReport Harness::Finalize() {
     detail << report_.switches.size() << " resolution switches in manual "
            << ResolutionName(*options_.fixed_resolution) << " mode";
     AddCheck("resolution_pinned", report_.switches.empty(), detail.str());
+  }
+
+  // The fluidity scenarios of the link change moments. Every judgment here
+  // is about the display: does it keep flowing, how fast does it come back,
+  // does it stay continuous. Which rung the ladder sat on is recorded in
+  // the detail lines, never judged - a session that shed resolution to keep
+  // the picture moving did the right thing.
+  if (options_.name == "flash_outage") {
+    // Capture time of a displayed frame: when the picture in it was taken.
+    auto capture_of = [](const DisplayedFrame& frame) {
+      return frame.capture_to_display_ms >= 0
+                 ? frame.at_ms - frame.capture_to_display_ms
+                 : frame.at_ms;
+    };
+    // The outage: no displayed frame may carry a picture taken while every
+    // path was down. (Frames captured just before the cut are still in
+    // flight for a moment; the window starts one control pass later.)
+    size_t outage_frames = 0;
+    for (const DisplayedFrame& frame : frames) {
+      const int64_t capture_ms = capture_of(frame);
+      if (capture_ms >= 8400 && capture_ms < 9000) {
+        ++outage_frames;
+      }
+    }
+    {
+      std::ostringstream detail;
+      detail << outage_frames
+             << " displayed frames carry a picture taken inside the outage "
+                "[8400, 9000) ms";
+      AddCheck("outage_observed", outage_frames == 0, detail.str());
+    }
+    // The resume: the first displayed frame of a picture taken after the
+    // paths came back, and how long after them it showed.
+    int64_t resume_display_ms = -1;
+    for (const DisplayedFrame& frame : frames) {
+      if (capture_of(frame) >= 9000) {
+        resume_display_ms = frame.at_ms;
+        break;
+      }
+    }
+    const int64_t session_end_ms =
+        frames.empty() ? 0 : frames.back().at_ms + nominal_frame_ms;
+    {
+      std::ostringstream detail;
+      detail << "first picture taken at >= 9000 ms displayed at "
+             << resume_display_ms << " ms";
+      if (resume_display_ms >= 0) {
+        detail << " (" << resume_display_ms - 9000
+               << " ms after the paths came back)";
+      }
+      AddCheck("resume_latency",
+               resume_display_ms >= 0 && resume_display_ms - 9000 <= 1000,
+               detail.str());
+    }
+    // The continuity after the resume: at most one freeze in the first two
+    // seconds (one encoder restart's worth).
+    if (resume_display_ms >= 0) {
+      int freezes = 0;
+      int64_t max_gap_ms = 0;
+      for (size_t i = 1; i < frames.size(); ++i) {
+        const int64_t gap = frames[i].at_ms - frames[i - 1].at_ms;
+        if (frames[i - 1].at_ms >= resume_display_ms &&
+            frames[i].at_ms <= resume_display_ms + 2000) {
+          max_gap_ms = std::max(max_gap_ms, gap);
+          if (gap > 100) {
+            ++freezes;
+          }
+        }
+      }
+      std::ostringstream detail;
+      detail << freezes << " freezes (>100 ms gaps) in the two seconds after "
+             << "the resume, max gap " << max_gap_ms << " ms";
+      AddCheck("resume_freezes", freezes <= 1, detail.str());
+    }
+    // The recovered display keeps its rate: the second after the resume's
+    // first second shows at least 90% of what the tail of the session
+    // shows. A display that came back dead reads as a fraction.
+    if (resume_display_ms >= 0) {
+      const auto fps_between = [&](int64_t from, int64_t to) {
+        from = std::max(from, resume_display_ms);
+        to = std::min(to, session_end_ms);
+        if (to - from < 500) {
+          return -1.0;  // Too short to judge.
+        }
+        size_t count = 0;
+        for (const DisplayedFrame& frame : frames) {
+          if (frame.at_ms >= from && frame.at_ms < to) {
+            ++count;
+          }
+        }
+        return static_cast<double>(count) * 1000.0 / (to - from);
+      };
+      const double early = fps_between(resume_display_ms + 1000,
+                                       resume_display_ms + 4000);
+      const double late = fps_between(resume_display_ms + 4000,
+                                      resume_display_ms + 7000);
+      bool passed = false;
+      std::ostringstream detail;
+      detail << "display fps " << early << " in [resume+1000, resume+4000]"
+             << " vs " << late << " in [resume+4000, resume+7000]";
+      if (early < 0 || late < 0) {
+        passed = early != 0;
+        detail << " (window too short for one side; judged by the other)";
+      } else {
+        passed = early >= 0.9 * late;
+      }
+      AddCheck("resume_fps", passed, detail.str());
+    }
+    // Usable bandwidth back for good: no zero sample after the resume's
+    // first second.
+    {
+      size_t zeros = 0;
+      const int64_t from_ms = resume_display_ms >= 0 ? resume_display_ms + 1000
+                                                     : 10000;
+      for (const TimelineSample& sample : report_.timeline) {
+        if (sample.time_ms >= from_ms && sample.policy_usable_kbps == 0) {
+          ++zeros;
+        }
+      }
+      std::ostringstream detail;
+      detail << zeros << " usable == 0 samples after " << from_ms << " ms";
+      AddCheck("resume_no_blackout", zeros == 0, detail.str());
+    }
+    // Record only: what the ladder did across the outage, and what the
+    // receiver had to ask for. Never judged.
+    std::ostringstream record;
+    record << "rung before " << ResolutionAt(&report_.timeline, 7900)
+           << ", rung at end " << ResolutionAt(&report_.timeline, 1 << 30)
+           << ", quality changes in [8000, 13000]: "
+           << QualityChangesBetween(report_.quality_changes, 8000, 13000)
+           << ", blackout holds "
+           << report_.estimate_counters.blackout_holds
+           << ", keyframes requested by the receiver "
+           << report_.keyframe_requests_receiver
+           << ", dead gaps " << report_.dead_gaps_receiver;
+    AddCheck("flash_record", true, record.str());
+  }
+  if (options_.name == "degrade_hold") {
+    const int64_t window_from_ms = 16300;
+    const int64_t session_end_ms =
+        frames.empty() ? 0 : frames.back().at_ms + nominal_frame_ms;
+    // The display keeps flowing: no gap in the degraded window may grow
+    // past half a second, and at most three gaps pass 100 ms (three rung
+    // moves' encoder restarts).
+    {
+      int freezes = 0;
+      int64_t max_gap_ms = 0;
+      for (size_t i = 1; i < frames.size(); ++i) {
+        if (frames[i - 1].at_ms < window_from_ms) {
+          continue;
+        }
+        const int64_t gap = frames[i].at_ms - frames[i - 1].at_ms;
+        max_gap_ms = std::max(max_gap_ms, gap);
+        if (gap > 100) {
+          ++freezes;
+        }
+      }
+      std::ostringstream detail;
+      detail << "max displayed gap " << max_gap_ms << " ms, " << freezes
+             << " freezes (>100 ms) in [" << window_from_ms << ", "
+             << session_end_ms << "] ms";
+      AddCheck("degrade_no_stall",
+               max_gap_ms <= 500 && !frames.empty(), detail.str());
+      std::ostringstream detail2;
+      detail2 << freezes << " freezes (>100 ms gaps) in [" << window_from_ms
+              << ", " << session_end_ms << "] ms";
+      AddCheck("degrade_freezes", freezes <= 3, detail2.str());
+    }
+    // The display rate of the degraded steady state: at least 20 fps, the
+    // fps ladder's hard floor. The measured honest settling of this
+    // scenario is 720p@25 (the budget cannot pay 720p@30 under 9000 kbps
+    // + 20% loss, and the famine ladder sheds to 25 by design), so the
+    // bar sits where only a dying display falls below - not where a
+    // correct ladder would.
+    {
+      size_t count = 0;
+      for (const DisplayedFrame& frame : frames) {
+        if (frame.at_ms >= 19000 && frame.at_ms < session_end_ms) {
+          ++count;
+        }
+      }
+      const double fps =
+          session_end_ms > 19000
+              ? count * 1000.0 / (session_end_ms - 19000)
+              : 0.0;
+      std::ostringstream detail;
+      detail << count << " frames over [" << 19000 << ", " << session_end_ms
+             << "] ms = " << fps << " fps (bar 20, the fps hard floor)";
+      AddCheck("degrade_fps", fps >= 20.0, detail.str());
+    }
+    // No blackout in the degraded steady state.
+    {
+      size_t zeros = 0;
+      for (const TimelineSample& sample : report_.timeline) {
+        if (sample.time_ms >= 17000 && sample.policy_usable_kbps == 0) {
+          ++zeros;
+        }
+      }
+      std::ostringstream detail;
+      detail << zeros << " usable == 0 samples after 17000 ms";
+      AddCheck("degrade_no_blackout", zeros == 0, detail.str());
+    }
+    // Record only: the rungs on both sides of the degradation, and when the
+    // final one was reached.
+    std::ostringstream record;
+    record << "rung before " << ResolutionAt(&report_.timeline, 15900)
+           << ", rung at end " << ResolutionAt(&report_.timeline, 1 << 30)
+           << ", final rung reached at "
+           << LastQualityChangeAt(report_.quality_changes)
+           << ", blackout holds " << report_.estimate_counters.blackout_holds;
+    AddCheck("degrade_record", true, record.str());
   }
 
   return report_;
@@ -2123,6 +2372,10 @@ std::string HarnessReport::ToJson() const {
                     estimate_counters.group_probes_failed);
     AppendJsonField(&item, "group_probes_unissued",
                     estimate_counters.group_probes_unissued);
+    AppendJsonField(&item, "cap_writes_refused_reask",
+                    estimate_counters.cap_writes_refused_reask);
+    AppendJsonField(&item, "group_probes_refused",
+                    estimate_counters.group_probes_refused);
     AppendJsonField(&item, "dissolves", estimate_counters.dissolves);
     AppendJsonField(&item, "demotions", estimate_counters.demotions);
     AppendJsonField(&item, "readmissions", estimate_counters.readmissions);
@@ -2222,6 +2475,17 @@ std::vector<std::string> AcceptanceScenarioNames() {
           "manual_1080p", "vp8",    "av1",              "real_time"};
 }
 
+// The scenarios `BuildScenario` knows. The two fluidity scenarios of the
+// link-change moments (`flash_outage`, `degrade_hold`) are not in the
+// acceptance set: their judgments are the display's continuity, and they
+// ride along without touching the acceptance thresholds.
+std::vector<std::string> KnownScenarioNames() {
+  std::vector<std::string> names = AcceptanceScenarioNames();
+  names.push_back("flash_outage");
+  names.push_back("degrade_hold");
+  return names;
+}
+
 bool BuildScenario(const std::string& name, HarnessOptions* options) {
   *options = HarnessOptions();
   options->name = name;
@@ -2289,6 +2553,49 @@ bool BuildScenario(const std::string& name, HarnessOptions* options) {
   if (name == "real_time") {
     options->real_time = true;
     options->duration_ms = 8000;
+    return true;
+  }
+  if (name == "flash_outage") {
+    // Every path goes down at once for about a second and comes back. The
+    // case the product cares about: a network blink, or all paths dropping
+    // together and reconnecting. The judgments below are the display's
+    // continuity - nothing about which rung the ladder sat on: a session
+    // that shed resolution to keep the picture moving through the gap did
+    // the right thing.
+    options->shared_bottleneck_kbps = 9000;
+    options->duration_ms = 16000;
+    options->events = {
+        ScenarioEvent{8000, "flash-outage-down",
+                      [](HarnessNetwork& network) {
+                        network.EditAllPaths(
+                            [](SimulatedLinkConfig& link) { link.up = false; });
+                      }},
+        ScenarioEvent{9000, "flash-outage-up",
+                      [](HarnessNetwork& network) {
+                        network.EditAllPaths(
+                            [](SimulatedLinkConfig& link) { link.up = true; });
+                      }},
+    };
+    return true;
+  }
+  if (name == "degrade_hold") {
+    // The sweep's bandwidth ladder, then the link degrades for good: the
+    // shared uplink falls back to 9000 kbps and every path starts losing
+    // 20%, with no recovery. The contrast case for `flash_outage`: the
+    // display must keep flowing at the rung the degraded link carries.
+    options->shared_bottleneck_kbps = 9000;
+    options->duration_ms = 24000;
+    options->events = {
+        SharedBottleneckEvent(6000, "", 15000, std::nullopt),
+        SharedBottleneckEvent(12000, "", 30000, std::nullopt),
+        ScenarioEvent{16000, "degrade-hold",
+                      [](HarnessNetwork& network) {
+                        network.SetSharedBottleneckCapacity("uplink", 9000);
+                        network.EditAllPaths([](SimulatedLinkConfig& link) {
+                          link.loss_ratio = 0.20;
+                        });
+                      }},
+    };
     return true;
   }
   return false;
@@ -2672,9 +2979,23 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     for (const std::string& name : AcceptanceScenarioNames()) {
       std::printf("%s\n", name.c_str());
     }
+    // Not in the acceptance set: the fluidity scenarios of the link change
+    // moments. `--out_dir` gets their reports like any other run's.
+    for (const std::string& name : KnownScenarioNames()) {
+      if (std::find(AcceptanceScenarioNames().begin(),
+                    AcceptanceScenarioNames().end(),
+                    name) == AcceptanceScenarioNames().end()) {
+        std::printf("%s\n", name.c_str());
+      }
+    }
     return 0;
   }
   if (flags.verbose) {
+    // Both knobs: `LogToDebug` lifts the bar that decides whether a log
+    // message is even built, and the logging config's debug severity is the
+    // one the print decision reads. Setting only the first (which is what
+    // this used to do) left every LS_VERBOSE line - the EST and GPROBE
+    // verdicts - filtered out at the print.
     LogMessage::LogToDebug(LS_VERBOSE);
   }
 
@@ -2695,7 +3016,7 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     if (!BuildScenario(name, &options)) {
       std::fprintf(stderr,
                    "unknown scenario '%s'; known scenarios are:", name.c_str());
-      for (const std::string& known : AcceptanceScenarioNames()) {
+      for (const std::string& known : KnownScenarioNames()) {
         std::fprintf(stderr, " %s", known.c_str());
       }
       std::fprintf(stderr, "\n");

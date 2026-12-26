@@ -1,0 +1,36 @@
+ENV: OK (load1 0.35)
+running for 35s (receiver=1291501 sender=1291506) ...
+
+=== nearo demo summary (/tmp/nearo-demo) ===
+session            : demo
+sender lease       : True  receiver lease: True
+sender policy      : 720p @ 60 fps (frames encoded 1996)
+receiver display   : 1881 frames, decoded 1881, dropped 54, freezes 1
+display fps [10 s+]: mean 61.1, min 40.7, max 74.4 over 22 s
+measured RTT       : 216-322 ms
+wire loss          : 0.17-0.23 (mean 0.21)
+paths used         : 10 of 10 leased
+per path contribution of received bytes:
+  relay-40000:  14.4%  (10.3 MB rx, rtt 216 ms, loss 22.5%)
+  relay-40003:  12.2%  (8.7 MB rx, rtt 217 ms, loss 17.1%)
+  relay-40002:  12.1%  (8.6 MB rx, rtt 315 ms, loss 20.9%)
+  relay-40004:  11.5%  (8.2 MB rx, rtt 278 ms, loss 20.9%)
+  relay-40006:  10.8%  (7.7 MB rx, rtt 224 ms, loss 20.5%)
+  relay-40001:  10.7%  (7.6 MB rx, rtt 270 ms, loss 17.1%)
+  relay-40009:   9.3%  (6.6 MB rx, rtt 217 ms, loss 23.2%)
+  relay-40008:   6.8%  (4.8 MB rx, rtt 322 ms, loss 19.2%)
+  relay-40005:   6.4%  (4.6 MB rx, rtt 315 ms, loss 20.6%)
+  relay-40007:   5.7%  (4.1 MB rx, rtt 276 ms, loss 23.2%)
+estimate counters : backoffs_hard=120, backoffs_soft=93, blackout_holds=50, cap_keeps_quiet_merge=1, cap_writes_saturated=113, demand_cap_waits=13, group_probes_carried=10, group_probes_unissued=3, probe_burst_exemptions=43
+
+per resolution phase:
+  resolution  from_s   to_s  dur_s  enc_fps  disp_fps  usable_median_kbps
+        720p  229847.7  229850.5    2.8     21.8      13.7                2665
+       1080p  229850.6  229851.5    0.9     45.5      46.9               34242
+       1440p  229851.6  229859.2    7.5     60.4      53.4               61683
+       1080p  229859.3  229880.0   20.7     62.4      62.1               22272
+        720p  229880.1  229882.7    2.6     48.1      61.4               10830
+note: display/encoded 94.0% < 95%
+note: usable fell to 0.49 of its median (collapse)
+VERDICT: PASS
+reports: /tmp/nearo-demo/receiver.json /tmp/nearo-demo/sender.json

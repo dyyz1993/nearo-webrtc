@@ -124,6 +124,15 @@ struct PathControllerConfig {
   // silence is already (1 - 0.8 * 0.8)^10, a few per mille at 20% loss on
   // both directions.
   int feedback_timeout_ms = 100;
+  // When every active path loses its feedback at the same time - the whole
+  // set went silent, which is a link blink or a network hop dropping out,
+  // not one path going bad - the verdict waits this much longer than
+  // `kFeedbackDeadForRetry`. The paths keep their phases, capacities and
+  // the group caps; the pings keep going out at the idle interval, so the
+  // moment an echo comes back the next control pass reselects the path
+  // without a handshake. An outage that outlives the grace takes the full
+  // death path (evict, fail, fresh handshake).
+  int feedback_lost_grace_ms = 1000;
   // The frame health messages ride next to the reports (every 20 ms, on
   // every active path, at the acceptance loss rate that leaves many copies
   // per interval). Past this age the last share is stale: it stops being
@@ -300,6 +309,14 @@ struct EstimateCounters {
   uint64_t group_probes_carried = 0;
   uint64_t group_probes_failed = 0;
   uint64_t group_probes_unissued = 0;
+  // Demand limited re-ask verdicts with a conclusion: the step's padding
+  // went out, the queue it left behind says the link could not carry the
+  // ask, and the cap was written from what the link delivered while the
+  // step was up instead of being restored (`refused-reask` in the evidence
+  // log). `group_probes_refused` counts the verdicts, the cap writes count
+  // the ones whose delivery was unambiguous enough to write.
+  uint64_t cap_writes_refused_reask = 0;
+  uint64_t group_probes_refused = 0;
   // Shared bottleneck groups taken apart.
   uint64_t dissolves = 0;
   // Last-live-path load verdicts demoted instead of evicted, and soft
@@ -589,6 +606,19 @@ class PathController {
     // what the members were delivering, over the step duration. A step
     // that could not emit its share of it never tested the link.
     int64_t padding_asked_bytes = 0;
+    // The total rate the step asked the link to carry (padding plus the
+    // media that was flowing anyway), kbps. The verdict's carried bar
+    // reads the link's peak delivery against 0.9 of it: a step that the
+    // link carried is a measurement of the link, and a step it did not
+    // carry is a refusal - the media on its own cannot carry a verdict,
+    // because it was flowing before the step and flows after it.
+    int64_t ask_kbps = 0;
+    // True when the members were pushing under 90% of the cap when the
+    // step began: the room the step asks into is real but unused, and the
+    // verdict of such a step is about the cap's claim, not about demand.
+    // A queued conclusive step of a demand limited group is the one
+    // verdict that reads the link instead of restoring the cap.
+    bool demand_limited = false;
     // The deepest member queue when the step began: a step that leaves
     // the members' queue far deeper than this did not measure capacity -
     // it measured the buffer behind the link. The bytes came back, but
@@ -611,6 +641,10 @@ class PathController {
   int wanted_path_count_ = 0;
   std::optional<GroupProbe> group_probe_;
   Timestamp next_group_probe_not_before_ = Timestamp::MinusInfinity();
+  // When the whole active set lost its feedback at once (see
+  // `feedback_lost_grace_ms`), and minus infinity while any active path is
+  // hearing back from its peer.
+  Timestamp set_silent_since_ = Timestamp::MinusInfinity();
   // When each group's cap was last written (sighting, quiet merge, probe
   // verdict). An inconclusive probe restores the cap it started with -
   // unless the cap was written after it started: a newer sighting's
@@ -707,6 +741,13 @@ class PathController {
   // the most loaded - the moment the shared bottleneck cap has to be set
   // from what got through.
   int LatestAckedKbps(const PathRuntime& path, int window_ms) const;
+  // The delivery rate's peak over sliding `window_ms` windows ending at
+  // every report that arrived inside [from_ms, to_ms], loss compensated
+  // with the path's own random floor. The peak, not the average: the
+  // windows a group probe's own burst shadows read low, and the windows
+  // before the burst took effect read the link - the max is the link.
+  int PeakDeliveredKbps(const PathRuntime& path,
+                        int window_ms, int64_t from_ms, int64_t to_ms) const;
   int SentKbps(const PathRuntime& path, int window_ms, Timestamp now) const;
   // Data rate (probes excluded) the path pushed over `[end_ms - window_ms,
   // end_ms]` of sender time. The sighting windows end where the evidence

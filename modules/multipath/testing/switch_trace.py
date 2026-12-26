@@ -162,6 +162,7 @@ def TraceScenario(path):
         keep = ("cap_writes_saturated", "cap_writes_delivery",
                 "cap_keeps_quiet_merge", "group_probes_carried",
                 "group_probes_failed", "group_probes_unissued",
+                "group_probes_refused", "cap_writes_refused_reask",
                 "probe_burst_exemptions", "demand_cap_waits", "dissolves")
         print("  estimate counters: " + ", ".join(
             "%s=%d" % (k, counters[k]) for k in keep if k in counters))

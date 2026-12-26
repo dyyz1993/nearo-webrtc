@@ -1,0 +1,45 @@
+running degrade_hold ...
+=== degrade_hold (VP9, simulated time, 24.4 s session, 17.3 s wall clock) ===
+connect: first path ready   295 ms, first frame   446 ms (0.45 s) on 'direct'
+candidates: 20 relays, rtt 40-201 ms, capacity 3147-9634 kbps, usable rtt span 149 ms, direct rtt 28 ms
+selection: up to 10 active (8 in the first second), active rtt 34-125 ms (median 104, span 91 ms), loss median 0.187 of 0.203 candidates
+evictions: 16 (0 for loss alone) [rtt diverged from stable set] [sustained overload below 2 Mbps]
+   720p    0.4-   0.9 s:  32.3 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 5866 kbps
+  1080p    0.9-   1.3 s:  23.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 8997 kbps
+  1440p    1.3-   2.0 s:  29.1 fps (steady  16.0), hitches 0, freezes 0, max gap 35 ms, latency avg 193 p95 195 ms, peak 11411 kbps
+     4k    2.0-   2.4 s:   7.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 11815 kbps
+  1440p    2.4-   2.5 s:  65.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 11575 kbps
+  1080p    2.5-   6.9 s:  30.5 fps (steady  30.0), hitches 2, freezes 0, max gap 62 ms, latency avg 198 p95 213 ms, peak 14728 kbps
+  1440p    6.9-   7.8 s:  29.4 fps (steady  26.5), hitches 1, freezes 0, max gap 70 ms, latency avg 195 p95 220 ms, peak 16825 kbps
+     4k    7.8-  17.8 s:  30.0 fps (steady  30.0), hitches 2, freezes 0, max gap 55 ms, latency avg 206 p95 222 ms, peak 24065 kbps
+  1440p   17.8-  18.3 s:  14.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 12106 kbps
+  1080p   18.3-  18.4 s:  90.0 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 12137 kbps
+   720p   18.4-  22.0 s:  26.1 fps (steady  25.8), hitches 2, freezes 0, max gap 86 ms, latency avg 215 p95 221 ms, peak 11817 kbps
+  1080p   22.0-  22.6 s:   4.8 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 16050 kbps
+  1440p   22.6-  22.6 s: 209.3 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 16751 kbps
+  1080p   22.6-  22.8 s:   5.6 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 17372 kbps
+   720p   22.8-  23.5 s:  24.9 fps (steady  21.1), hitches 0, freezes 0, max gap 40 ms, latency avg 229 p95 229 ms, peak 15502 kbps
+  1080p   23.5-  24.4 s:  25.0 fps (steady  24.0), hitches 0, freezes 0, max gap 42 ms, latency avg 233 p95 234 ms, peak 13803 kbps
+quality: settled 1080p @ 25 fps (start fps 30)
+  fps rung    19245 ms:  30 ->  25 (usable 6763 kbps, budget 1182 kbps, need 3000, ovh 2445, famine)
+input: sent 1465, received 1464, expired 0, latency p50 15 p99 34 max 48 ms
+wire: 1117 packets lost, 387 recovered by parity, 190 frames repaired, 21 incomplete, 5 stale dropped
+queue: 17 packets left (8 ms), reassembler: 688 released, 667 complete, stragglers passed 279, hold max 150 ms
+decode: 677 decoded (18 key), 9 dropped by receiver, 3 freezes, jitter buffer 155 ms
+parity: 5146 packets sent, 7 groups went out short
+frames: 707 captured, 695 encoded, 677 displayed (12 dropped by sender)
+decode: 677 decoded (18 key), 9 dropped by receiver, 3 freezes, jitter buffer 155 ms
+parity: 5146 packets sent, 7 groups went out short
+checks: 8 of 9 passed
+  FAIL degrade_no_stall: max displayed gap 545 ms, 3 freezes (>100 ms) in [16300, 24414] ms
+
+  PASS first_frame: first displayed frame at 446 ms after connect on 'direct'
+  PASS path_ready: first path ready at 295 ms, up to 10 paths active
+  PASS control_input: sent 1465, received 1464 (90% bar), expired 0
+  PASS display_follows_encode: 677 of 695 encoded frames displayed (80% bar)
+  FAIL degrade_no_stall: max displayed gap 545 ms, 3 freezes (>100 ms) in [16300, 24414] ms
+  PASS degrade_freezes: 3 freezes (>100 ms gaps) in [16300, 24414] ms
+  PASS degrade_fps: 129 frames over [19000, 24414] ms = 23.8271 fps (bar 20, the fps hard floor)
+  PASS degrade_no_blackout: 0 usable == 0 samples after 17000 ms
+  PASS degrade_record: rung before 4k, rung at end 1080p, final rung reached at 23245 ms (1080p), blackout holds 0
+degrade_hold: 1 of 9 checks failed

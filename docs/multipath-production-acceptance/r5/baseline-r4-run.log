@@ -1,0 +1,48 @@
+[12-26 01:54:59] start head=1ecadb7  01:54:59 up 2 days, 15:39,  0 user,  load average: 0.05, 0.03, 0.00
+Previous HEAD position was 1ecadb7 multipath: document the ask-first verdict and the set-wide silence grace
+HEAD is now at 0d1697b multipath: the harness sees the link change moments, and its verbose trace actually turns on
+[12-26 01:54:59] build at 0d1697b
+[18/20] LINK ./multipath_e2e_harness
+[19/20] CXX obj/modules/multipath/multipath_unittests/multipath_unittest.o
+[20/20] LINK ./multipath_unittests
+[12-26 01:55:13] build at 0d1697b rc=0
+[12-26 01:56:03] flash_outage rc=1
+[12-26 01:56:20] degrade_hold rc=1
+Previous HEAD position was 0d1697b multipath: the harness sees the link change moments, and its verbose trace actually turns on
+HEAD is now at 9ba3bfc multipath: document the hold's early release, the overdrive sighting, and the dead gap rescue
+[12-26 01:56:20] build at 9ba3bfc
+[18/20] LINK ./multipath_e2e_harness
+[19/20] CXX obj/modules/multipath/multipath_unittests/multipath_unittest.o
+[20/20] LINK ./multipath_unittests
+[12-26 01:56:33] build at 9ba3bfc rc=0
+[12-26 01:56:33] multipath_unittests rc=0
+[12-26 01:56:34] nearo_lease_server_unittest rc=0
+[12-26 01:57:44] demo 1 start load1=0.34
+[12-26 01:58:22] demo 1 rc=0
+[12-26 01:59:42] demo 2 start load1=0.36
+[12-26 02:00:20] demo 2 rc=0
+[12-26 02:01:10] demo 3 start load1=0.37
+[12-26 02:01:48] demo 3 rc=0
+[12-26 02:03:38] demo 4 start load1=0.36
+[12-26 02:04:16] demo 4 rc=0
+[12-26 02:05:46] demo 5 start load1=0.35
+[12-26 02:06:24] demo 5 rc=0
+[12-26 02:07:44] demo 6 start load1=0.35
+[12-26 02:08:21] demo 6 rc=0
+[12-26 02:09:11] demo 7 start load1=0.40
+[12-26 02:09:49] demo 7 rc=0
+[12-26 02:11:19] demo 8 start load1=0.37
+[12-26 02:11:57] demo 8 rc=0
+[12-26 02:13:07] demo 9 start load1=0.38
+[12-26 02:13:45] demo 9 rc=0
+[12-26 02:13:45] restoring the checkout to the round-5 tip
+Previous HEAD position was 9ba3bfc multipath: document the hold's early release, the overdrive sighting, and the dead gap rescue
+HEAD is now at 1ecadb7 multipath: document the ask-first verdict and the set-wide silence grace
+[12-26 02:13:45] build at 1ecadb7
+[18/20] LINK ./multipath_e2e_harness
+[19/20] CXX obj/modules/multipath/multipath_unittests/multipath_unittest.o
+[20/20] LINK ./multipath_unittests
+[12-26 02:13:58] build at 1ecadb7 rc=0
+[12-26 02:13:58] RESTORED head=1ecadb7 build_rc=0
+[12-26 02:13:58] END
+BASELINE_DONE
