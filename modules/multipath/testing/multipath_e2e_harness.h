@@ -225,13 +225,18 @@ struct SwitchCheck {
 
 // One rung the fps ladder gave up or climbed. A downgrade is never visible
 // on the wire, so the report lists them with the budget that decided
-// them.
+// them, the need and overhead it was priced against, the delivered frame
+// rate it read (kCarried moves) and the reason.
 struct FpsRungChange {
   int64_t at_ms = 0;
   int from = 0;
   int to = 0;
   int usable_kbps = 0;
   int budget_kbps = 0;
+  int need_kbps = 0;
+  int overhead_kbps = 0;
+  const char* reason = "";
+  int delivered_fps = -1;
 };
 
 struct Check {

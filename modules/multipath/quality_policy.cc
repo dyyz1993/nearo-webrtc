@@ -255,6 +255,38 @@ const char* ResolutionName(VideoResolution resolution) {
   return "unknown";
 }
 
+const char* FpsChangeReasonName(FpsChangeReason reason) {
+  switch (reason) {
+    case FpsChangeReason::kFamine:
+      return "famine";
+    case FpsChangeReason::kCollapse:
+      return "collapse";
+    case FpsChangeReason::kSurplus:
+      return "surplus";
+    case FpsChangeReason::kFpsProtection:
+      return "fps-protection";
+    case FpsChangeReason::kCarried:
+      return "carried";
+  }
+  return "unknown";
+}
+
+const char* QualityChangeReasonName(QualityChangeReason reason) {
+  switch (reason) {
+    case QualityChangeReason::kBudgetUp:
+      return "budget-up";
+    case QualityChangeReason::kBudgetDown:
+      return "budget-down";
+    case QualityChangeReason::kHealth:
+      return "health";
+    case QualityChangeReason::kFpsProtection:
+      return "fps-protection";
+    case QualityChangeReason::kCarried:
+      return "carried";
+  }
+  return "unknown";
+}
+
 QualityController::QualityController(QualityControllerConfig config)
     : config_(config), fps_(std::max(kHardFloorFps, config.start_fps)) {
   if (config_.fixed_resolution) {
@@ -270,9 +302,44 @@ const QualityTarget& QualityController::Update(int usable_kbps,
                                                const std::optional<
                                                    ReceiveHealthInput>&
                                                    receive_health,
-                                               bool fps_ladder_ready) {
+                                               bool fps_ladder_ready,
+                                               int delivered_fps,
+                                               bool budget_known) {
   const int usable = std::max(0, usable_kbps);
   const int media_budget = MediaBudgetKbps(usable, overhead_kbps);
+  const QualityTarget entry = target_;
+
+  if (!budget_known) {
+    // A momentary blackout of the path set: there is no budget evidence
+    // at all. The ladders and every timer of theirs hold and reset - a
+    // zero estimate would otherwise be read as a famine, walk both
+    // ladders down and cost seconds of climbing to undo. The filter
+    // keeps the budget it had, so the rung decisions resume where they
+    // were; the bitrate still follows the raw (zero) budget, which is
+    // what takes the wire quiet. When the paths come back the famine
+    // timers start from zero.
+    blackout_hold_ = true;
+    higher_since_ = Timestamp::MinusInfinity();
+    under_fps_margin_since_ = Timestamp::MinusInfinity();
+    famine_confirmed_ = false;
+    famine_over_since_ = Timestamp::MinusInfinity();
+    fps_up_window_start_ = Timestamp::MinusInfinity();
+    fps_up_windows_ = 0;
+    fps_protection_since_ = Timestamp::MinusInfinity();
+    unhealthy_since_ = Timestamp::MinusInfinity();
+    healthy_since_ = Timestamp::MinusInfinity();
+    realized_low_since_ = Timestamp::MinusInfinity();
+    target_.usable_bandwidth_kbps = usable;
+    target_.bitrate_kbps =
+        std::min(media_budget, MaxBitrateKbpsFor(resolution_));
+    bandwidth_limited_ =
+        !config_.fixed_resolution &&
+        (resolution_ < VideoResolution::k4k ||
+         target_.bitrate_kbps < MaxBitrateKbpsFor(VideoResolution::k4k));
+    return target_;
+  }
+  blackout_hold_ = false;
+
   // Filter the per-update budget samples with a ~200 ms exponential
   // average before they reach the ladder: a single probe swing must not
   // throw a switch. The first sample seeds the filter.
@@ -291,6 +358,15 @@ const QualityTarget& QualityController::Update(int usable_kbps,
   const QualityTarget wanted = ChooseForMediaBudget(budget, config_.start_fps);
 
   if (!config_.fixed_resolution) {
+    // The floor the fps protection keeps, lifted here so both the fps
+    // ladder below and the carried frame rate bar read the same number.
+    const int protected_fps_floor =
+        config_.fps_hold_floor > 0
+            ? std::min(config_.start_fps, config_.fps_hold_floor)
+            : config_.start_fps;
+    const bool display_first =
+        config_.fps_hold_floor > 0 &&
+        config_.start_fps > config_.fps_hold_floor;
     // The frame health of the picture the peer actually shows. The budget
     // above only reads capacity: a resolution the loss can no longer show
     // keeps the estimate healthy while the display dies, and only the
@@ -343,6 +419,10 @@ const QualityTarget& QualityController::Update(int usable_kbps,
         if (resolution_ > VideoResolution::k720p) {
           changes_.push_back({now, resolution_, NextLower(resolution_), usable,
                               budget, QualityChangeReason::kHealth});
+          // The rung the evidence gave up stays unclimbed (see
+          // `rung_backoff_ms`): the swing that follows a dead phase would
+          // otherwise price it straight back into the next one.
+          BanRung(resolution_, now);
           resolution_ = NextLower(resolution_);
         }
         // The dwell restarts at the new rung: a picture that is still
@@ -372,7 +452,8 @@ const QualityTarget& QualityController::Update(int usable_kbps,
     }
 
     if (wanted.resolution > resolution_ && !health_hold_ &&
-        now >= fps_protection_hold_until_) {
+        now >= fps_protection_hold_until_ && now >= realized_reclaim_until_ &&
+        !RungBanned(NextHigher(resolution_), now)) {
       // A step up has to pay for the framerate the session started at, not
       // the framerate the ladder happens to be at: a resolution the budget
       // can only carry at a lower framerate would take the step and then
@@ -424,6 +505,57 @@ const QualityTarget& QualityController::Update(int usable_kbps,
       higher_since_ = Timestamp::MinusInfinity();
     }
 
+    // The carried frame rate bar: what the wire delivered to the
+    // receiver's decoder against what the current rung claims. The budget
+    // reads capacity, which a loss pattern can leave healthy while the
+    // picture dies - and a cap that was written too low leaves the
+    // estimate honest while the encoder is starved below the rung. Either
+    // way the display rate is the product's verdict. Delivered evidence
+    // only ever steps down, never up, and never into the budget or the
+    // EMA: a rung held under `realized_fps_ratio` of its claim for
+    // `realized_down_dwell_ms` is given up - resolution first while there
+    // is resolution above 720p to give (the display rate is the goal, an
+    // fps step costs every frame after it), the fps rung otherwise. The
+    // hold after the step keeps the ladder from pricing the rung straight
+    // back during the swing that follows.
+    if (display_first && config_.realized_fps_ratio > 0 && delivered_fps >= 0 &&
+        fps_ladder_ready && now >= realized_settle_until_) {
+      const bool realized =
+          delivered_fps >= config_.realized_fps_ratio * fps_;
+      if (!realized) {
+        if (realized_low_since_.IsMinusInfinity()) {
+          realized_low_since_ = now;
+        } else if (now - realized_low_since_ >=
+                   TimeDelta::Millis(config_.realized_down_dwell_ms)) {
+          if (resolution_ > VideoResolution::k720p &&
+              fps_ > protected_fps_floor) {
+            changes_.push_back({now, resolution_, NextLower(resolution_),
+                                usable, budget, QualityChangeReason::kCarried,
+                                delivered_fps});
+            BanRung(resolution_, now);
+            resolution_ = NextLower(resolution_);
+            higher_since_ = Timestamp::MinusInfinity();
+          } else if (fps_ > kHardFloorFps) {
+            fps_changes_.push_back(
+                {now, fps_, NextFpsDown(fps_), usable, budget,
+                 FpsNeedKbps(resolution_, fps_), overhead_kbps,
+                 FpsChangeReason::kCarried, delivered_fps});
+            fps_ = NextFpsDown(fps_);
+          }
+          // The rung(s) this step gave up stay unclimbed for the reclaim
+          // time, the same hold the fps protection sets.
+          const Timestamp reclaim =
+              now + TimeDelta::Millis(config_.realized_reclaim_ms);
+          fps_protection_hold_until_ =
+              std::max(fps_protection_hold_until_, reclaim);
+          realized_reclaim_until_ =
+              std::max(realized_reclaim_until_, reclaim);
+        }
+      } else {
+        realized_low_since_ = Timestamp::MinusInfinity();
+      }
+    }
+
     const int res_threshold = MinUsableKbpsFor(resolution_);
     const bool under_resolution_margin =
         res_threshold > 0 && budget < static_cast<int>(
@@ -447,10 +579,6 @@ const QualityTarget& QualityController::Update(int usable_kbps,
       fps_up_windows_ = 0;
       fps_protection_since_ = Timestamp::MinusInfinity();
     } else {
-      const int protected_fps_floor =
-          config_.fps_hold_floor > 0
-              ? std::min(config_.start_fps, config_.fps_hold_floor)
-              : config_.start_fps;
       const bool fps_below_margin =
           fps_ > kHardFloorFps &&
           budget < static_cast<int>(FpsNeedKbps(resolution_, fps_) *
@@ -535,7 +663,12 @@ const QualityTarget& QualityController::Update(int usable_kbps,
         const bool surplus =
             next_fps > fps_ &&
             budget >= static_cast<int>(FpsNeedKbps(resolution_, next_fps) *
-                                       config_.fps_up_margin);
+                                       config_.fps_up_margin) &&
+            // A carried step just shed this rung because the wire could
+            // not show it; the surplus windows must not price it straight
+            // back while the reclaim hold is on - the same reason the
+            // resolution climb above holds.
+            now >= realized_reclaim_until_;
         if (surplus) {
           if (fps_up_window_start_.IsMinusInfinity()) {
             fps_up_window_start_ = now;
@@ -577,7 +710,45 @@ const QualityTarget& QualityController::Update(int usable_kbps,
           ? false
           : resolution_ < VideoResolution::k4k ||
                 target_.bitrate_kbps < MaxBitrateKbpsFor(VideoResolution::k4k);
+  // A rung moved this tick: the encoder restarts on the next frame and its
+  // keyframe burst reads as a low delivered rate. The carried frame rate
+  // bar holds off for the settle time so the restart cannot feed itself a
+  // second step.
+  if (entry.resolution != resolution_ || entry.fps != fps_) {
+    realized_settle_until_ = now + TimeDelta::Millis(config_.realized_settle_ms);
+  }
   return target_;
+}
+
+void QualityController::BanRung(VideoResolution rung, Timestamp now) {
+  if (config_.rung_backoff_ms <= 0 || config_.fps_hold_floor <= 0 ||
+      config_.start_fps <= config_.fps_hold_floor) {
+    return;
+  }
+  const auto last = rung_last_strike_at_.find(rung);
+  if (last != rung_last_strike_at_.end() &&
+      now - last->second > TimeDelta::Millis(120000)) {
+    rung_strikes_[rung] = 0;
+  }
+  const int strikes = ++rung_strikes_[rung];
+  const int64_t ms = std::min<int64_t>(
+      int64_t{config_.rung_backoff_ms} << std::min(strikes - 1, 7), 120000);
+  rung_backoff_until_.insert_or_assign(rung, now + TimeDelta::Millis(ms));
+  rung_last_strike_at_.insert_or_assign(rung, now);
+}
+
+bool QualityController::RungBanned(VideoResolution rung, Timestamp now) const {
+  const auto it = rung_backoff_until_.find(rung);
+  return it != rung_backoff_until_.end() && now < it->second;
+}
+
+int64_t QualityController::rung_backoff_remaining_ms(VideoResolution resolution,
+                                                     Timestamp now) const {
+  const auto it = rung_backoff_until_.find(resolution);
+  if (it == rung_backoff_until_.end() || now >= it->second) {
+    return 0;
+  }
+  return (it->second - now).ms();
 }
 
 }  // namespace multipath

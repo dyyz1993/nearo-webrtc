@@ -27,6 +27,7 @@ SESSION=demo
 RUN=/tmp/nearo-demo
 NO_NETEM=0
 NO_REAP=0
+ALLOW_NOISY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --duration) DURATION="$2"; shift 2;;
@@ -35,10 +36,29 @@ while [ $# -gt 0 ]; do
     --session) SESSION="$2"; shift 2;;
     --no-netem) NO_NETEM=1; shift;;
     --no-reap) NO_REAP=1; shift;;
+    --allow-noisy) ALLOW_NOISY=1; shift;;
     --run-dir) RUN="$2"; shift 2;;
     *) echo "unknown arg $1"; exit 2;;
   esac
 done
+
+# Environment gate: a run on a loaded machine measures the machine, not
+# the product - the encoder sheds frames and the judge reads the shed as
+# a policy failure. load1 above this refuses the run; --allow-noisy
+# overrules for diagnostic runs (the judge then marks them INVALID if the
+# encoder queue actually starved).
+LOAD1=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)
+if [ "$ALLOW_NOISY" = "0" ] && \
+   awk -v l="$LOAD1" 'BEGIN { exit !(l > 0.5) }'; then
+  echo "ENV: NOISY (load1 $LOAD1 > 0.5); wait for a quiet machine or pass --allow-noisy"
+  exit 3
+fi
+hint="$(pgrep -af 'ninja|autoninja|clang|isolate' 2>/dev/null | grep -v pgrep | head -5)"
+if [ -n "$hint" ]; then
+  echo "ENV: build-like processes running (hint only):"
+  echo "$hint"
+fi
+echo "ENV: OK (load1 $LOAD1)"
 
 cd "$(dirname "$0")/../.." || exit 1
 ROOT="$(pwd)"

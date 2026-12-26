@@ -130,6 +130,17 @@ struct PathControllerConfig {
   // evidence, for a downgrade or for a recovery hold.
   int receive_health_stale_ms = 1000;
   int evicted_cooldown_ms = 2000;
+  // A load verdict on the last live path is demoted, not evicted, and a
+  // path a load verdict soft-evicted comes back without a handshake once
+  // the set has run this thin for this long: a cascade of load verdicts
+  // must not black the session out for the full cooldown plus a
+  // handshake plus a connect probe.
+  int starved_cooldown_ms = 300;
+  // How long a total blackout of the path set (usable == 0 after media
+  // had been flowing) holds the quality ladders instead of reading as a
+  // famine: the display is gone either way, and a ladder that walked
+  // down during the gap would cost seconds of climbing to undo.
+  int blackout_hold_ms = 1500;
   // Ticks in a row a path has to fail the stability rules before it is
   // evicted. Loss measured over a short window is noisy; a path must not
   // be thrown out for one unlucky window.
@@ -149,6 +160,36 @@ struct PathControllerConfig {
   // A group probe raises the group's rates by this percent for one step.
   int group_probe_step_percent = 130;
   int bottleneck_group_decay_ms = 10000;
+  // The burst a group probe pushes flags its own members for a round
+  // trip after the step: the echoes come back through the probe's own
+  // queue. Delay evidence inside that window is about the probe, not
+  // the link, and does not back off; loss evidence still does. The
+  // window is the step plus the group's RTT plus this tail.
+  int probe_burst_tail_ms = 150;
+  // A group whose members lose this share of what they push (weighted
+  // by rate) is cutting delivery, whatever its cap says: the sighting
+  // writes the cap from the delivery even when the group was not
+  // pushing at its cap.
+  double group_delivery_loss = 0.15;
+  // A group probe that could not emit this share of the padding it
+  // asked for never reached the link: the step is inconclusive, the cap
+  // is restored and the probe retries after its cooldown. This is the
+  // demand limited case - the media fills the paths, the scheduler
+  // gives media priority, and the step's padding simply does not go
+  // out; judging it as a failure cut the cap of every 1440p session to
+  // 1.1x its own demand, over and over.
+  double probe_conclusive_share = 0.50;
+  // A group whose cap sits at its ceiling is not probed again for this
+  // long: the quota (or the wire) is the limit, not the link, and
+  // re-asking every cooldown only pushed padding nobody could carry.
+  int ceiling_recheck_ms = 2000;
+  // A group whose members do not push against the cap their probes keep
+  // raising is demand limited: the room is real but unused, and asking
+  // again at the probe cooldown (sixteen steps a second, each a burst at
+  // the raised rate) only floods the shared link the steps ride on. One
+  // step per recheck keeps the climb within the switch budget and lets
+  // the wire between the steps drain.
+  int demand_cap_recheck_ms = 500;
 
   // Erasure code sizing. The margin prices the gap between the smoothed
   // measured loss and the loss of the window a group actually rides
@@ -213,6 +254,44 @@ struct PathSnapshot {
   bool quota_bound() const {
     return quota_kbps > 0 && quota_kbps <= bandwidth_kbps;
   }
+};
+
+// Estimate-side counters: what the estimator did to itself and to the
+// path set, in the terms the acceptance attribution reads (W1 per path
+// backoff, W2 merge cut, W3 group probe, evictions and their recovery).
+// Exported with `SessionStats` as `estimate_counters`.
+struct EstimateCounters {
+  // Congestion flags inside a group probe's burst window that the
+  // exemption silenced (`probe-burst` in the evidence log).
+  uint64_t probe_burst_exemptions = 0;
+  // Control passes that found a group at its ceiling and waited instead
+  // of probing past the lease (`demand-cap` in the evidence log).
+  uint64_t demand_cap_waits = 0;
+  // Per path backoffs, by the strength of their evidence: a path that
+  // used its credit or lost above its floor cuts to what it delivered
+  // (hard); every other backoff only multiplies the estimate (soft).
+  uint64_t backoffs_hard = 0;
+  uint64_t backoffs_soft = 0;
+  // Shared bottleneck cap writes: a saturated sighting (the old rule),
+  // a delivery loss sighting, and quiet merges that kept what the
+  // members were shaped to.
+  uint64_t cap_writes_saturated = 0;
+  uint64_t cap_writes_delivery = 0;
+  uint64_t cap_keeps_quiet_merge = 0;
+  // Group probe verdicts: the step was carried, it was sent and failed,
+  // or it never reached the wire (no conclusion: the cap is restored).
+  uint64_t group_probes_carried = 0;
+  uint64_t group_probes_failed = 0;
+  uint64_t group_probes_unissued = 0;
+  // Shared bottleneck groups taken apart.
+  uint64_t dissolves = 0;
+  // Last-live-path load verdicts demoted instead of evicted, and soft
+  // evictions readmitted without a handshake once the set ran thin.
+  uint64_t demotions = 0;
+  uint64_t readmissions = 0;
+  // Control ticks that held the quality ladders during a momentary
+  // blackout of the path set (usable == 0 inside the hold window).
+  uint64_t blackout_holds = 0;
 };
 
 // Control plane of one endpoint of a multipath session.
@@ -324,6 +403,11 @@ class PathController {
   // priced against (`quality()` decisions derive from usable - this).
   int PricedOverheadKbps() const { return priced_overhead_kbps_; }
   const QualityController& quality() const { return quality_; }
+  // The estimate side's own counters (see `EstimateCounters`), for the
+  // stats the demo and the harness export.
+  const EstimateCounters& estimate_counters() const {
+    return estimate_counters_;
+  }
   // The frame health the quality policy reads on this tick: what the peer
   // reported over its window, when the report is fresh enough to count as
   // evidence.
@@ -397,6 +481,11 @@ class PathController {
     int sent_kbps = 0;
     int queue_delay_ms = 0;
     Timestamp hold_until = Timestamp::MinusInfinity();
+    // Set when the path was evicted by a load verdict (a verdict about
+    // what the path carried, not about the path): such a path may be
+    // readmitted without a handshake once the set runs thin.
+    bool soft_eviction = false;
+    Timestamp evicted_at = Timestamp::MinusInfinity();
     int overuse_events = 0;
     std::deque<Timestamp> overuse_times;
     Timestamp next_probe_time = Timestamp::MinusInfinity();
@@ -476,13 +565,43 @@ class PathController {
     // sized from it, so the probe padding never outruns the link by more
     // than a fraction of what the group is already carrying.
     int64_t delivered_kbps_before = 0;
+    // Padding the step asked for: the room between the raised cap and
+    // what the members were delivering, over the step duration. A step
+    // that could not emit its share of it never tested the link.
+    int64_t padding_asked_bytes = 0;
+    // The deepest member queue when the step began: a step that leaves
+    // the members' queue far deeper than this did not measure capacity -
+    // it measured the buffer behind the link. The bytes came back, but
+    // late, and the media that shared the queue with them paid for it.
+    int queue_delay_before_ms = 0;
+    // Probe bytes each member had sent when the step started; the
+    // padding that actually went out is the rise of these.
+    std::map<size_t, uint64_t> probe_before;
     // Bytes each member had sent when the step started. Membership can
     // change while the step runs, so the verdict only reads the members
     // that were in the group at both ends.
     std::map<size_t, int64_t> sent_before;
   };
+  // The last control tick with at least one active path: a blackout that
+  // started after media had been flowing holds the quality ladders for
+  // `blackout_hold_ms` instead of reading as a famine.
+  Timestamp last_active_at_ = Timestamp::MinusInfinity();
+  // The set size the selection wants: the fast readmission of a
+  // soft-evicted path waits for the live set to fall under half of it.
+  int wanted_path_count_ = 0;
   std::optional<GroupProbe> group_probe_;
   Timestamp next_group_probe_not_before_ = Timestamp::MinusInfinity();
+  // When each group's cap was last written (sighting, quiet merge, probe
+  // verdict). An inconclusive probe restores the cap it started with -
+  // unless the cap was written after it started: a newer sighting's
+  // evidence outranks the probe's non-verdict.
+  std::map<int, Timestamp> group_cap_written_at_;
+  // The burst window of the group probe that is running or just ran
+  // (step + group RTT + tail): the delay evidence of its own members
+  // inside the window is about the probe, and the rate control is
+  // exempt from it. Loss evidence is not.
+  int group_burst_root_ = -1;
+  Timestamp group_burst_until_ = Timestamp::MinusInfinity();
   // Consecutive failed group probes per root: a group whose steps never
   // come back is not protecting anything - usually its members share the
   // link with another group whose probes do the work - and is taken
@@ -516,6 +635,15 @@ class PathController {
   void MaintainGroupProbe(Timestamp now);
   void StartGroupProbe(Timestamp now);
   void EvaluateGroupProbe(Timestamp now);
+  // A group probe is asking: its raised cap is hypothetical until the
+  // verdict, so sightings of the same root read the cap it started from.
+  bool GroupProbeInFlight() const { return group_probe_.has_value(); }
+  int GroupProbeRoot() const { return group_probe_.has_value()
+                                          ? group_probe_->root
+                                          : -1; }
+  int GroupProbeCapBeforeKbps() const {
+    return group_probe_.has_value() ? group_probe_->cap_before_kbps : 0;
+  }
   // True when a growth probe is already running on a path of this
   // bottleneck group: a second one would measure the first one's burst.
   bool GrowthFlightInGroup(int root) const;
@@ -564,6 +692,11 @@ class PathController {
   // Appends a data-sent sample (probe bytes excluded) to `path`.
   void RecordSent(PathRuntime* path, size_t wire_bytes, Timestamp now);
   void Evict(PathRuntime& path, const std::string& reason, Timestamp now);
+  // Verdicts about what a path carried (load), as opposed to verdicts
+  // about the path itself (feedback lost, divergence): the former demote
+  // the last live path and soft-evict for a fast readmission, the latter
+  // always evict outright.
+  static bool IsLoadVerdict(const std::string& reason);
 
   // Control steps, in order.
   void MaintainHandshakes(Timestamp now);
@@ -573,12 +706,16 @@ class PathController {
   void UpdateBottlenecks(Timestamp now);
   void RunSelection(Timestamp now);
   void UpdateAggregate(Timestamp now);
+  // The frame rate the wire carried to the receiver's decoder over its
+  // last full second (see `released_history_`), or -1 when unknown.
+  int DeliveredFps(Timestamp now) const;
   int EffectiveRateKbps(const PathRuntime& path) const;
   PathMetrics MetricsOf(const PathRuntime& path) const;
 
   const PathControllerConfig config_;
   const FieldTrialsView* field_trials_;
   Sink* sink_;
+  EstimateCounters estimate_counters_;
 
   std::vector<std::unique_ptr<PathRuntime>> paths_;
   std::optional<std::string> direct_id_;
@@ -620,12 +757,16 @@ class PathController {
   int drain_kbps_ = 0;
   double erasure_loss_ = 0.05;
   int priced_overhead_kbps_ = 0;
-  // Scheduler counters at the previous tick, for overhead rates.
-  uint64_t last_media_bytes_ = 0;
-  uint64_t last_parity_bytes_ = 0;
-  uint64_t last_rtx_bytes_ = 0;
-  uint64_t last_padding_bytes_ = 0;
-  Timestamp last_counters_at_ = Timestamp::MinusInfinity();
+  // Scheduler counters over the counter window: the front is the newest
+  // sample a full window back, the back is the newest sample.
+  struct CounterSample {
+    int64_t time_ms;
+    uint64_t media_bytes;
+    uint64_t parity_bytes;
+    uint64_t rtx_bytes;
+    uint64_t padding_bytes;
+  };
+  std::deque<CounterSample> counter_history_;
   int media_kbps_ = 0;
   int parity_kbps_ = 0;
   int rtx_kbps_ = 0;
@@ -637,6 +778,10 @@ class PathController {
   ReceiveHealthInput receive_health_;
   uint64_t receive_health_sample_ = 0;
   Timestamp receive_health_at_ = Timestamp::MinusInfinity();
+  // (time_ms, cumulative frames_released) of every advancing frame health
+  // sample, a few seconds deep: the delivered frame rate the quality
+  // policy reads as carried evidence (M6-3).
+  std::deque<std::pair<int64_t, uint64_t>> released_history_;
 
   QualityController quality_;
 };

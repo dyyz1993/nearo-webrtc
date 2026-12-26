@@ -1033,6 +1033,7 @@ void MultipathSession::UpdateSnapshot() {
   snapshot.quality = controller_.quality().target();
   snapshot.policy_budget_kbps = controller_.quality().filtered_budget_kbps();
   snapshot.policy_overhead_kbps = controller_.PricedOverheadKbps();
+  snapshot.estimate_counters = controller_.estimate_counters();
   snapshot.quality_changes = controller_.quality().changes();
   snapshot.fps_changes = controller_.quality().fps_changes();
   const std::optional<ReceiveHealthInput> policy_health =

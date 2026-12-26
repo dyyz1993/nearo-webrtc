@@ -11,6 +11,7 @@
 #ifndef MODULES_MULTIPATH_QUALITY_POLICY_H_
 #define MODULES_MULTIPATH_QUALITY_POLICY_H_
 
+#include <map>
 #include <optional>
 #include <vector>
 
@@ -327,9 +328,31 @@ struct QualityControllerConfig {
   // health input reads as unknown until the receiver released this many
   // frames in its window.
   uint32_t health_min_window_frames = 20;
+  // The carried frame rate bar (M6-3): only sessions whose capture
+  // started above `fps_hold_floor` read it (the same display-first
+  // switch as the fps protection; 0 turns it off). A rung whose
+  // delivered frame rate stays under `realized_fps_ratio` of its claim
+  // for `realized_down_dwell_ms` is given up - resolution first while
+  // there is resolution above 720p to give, the fps rung otherwise.
+  // After any rung move the check is off for `realized_settle_ms` (the
+  // encoder restart and its keyframe burst read as a low rate), and the
+  // resolution ladder may not climb for `realized_reclaim_ms` - the
+  // swing that follows the step would otherwise price the rung straight
+  // back into the next famine.
+  double realized_fps_ratio = 0.85;
+  int realized_down_dwell_ms = 1000;
+  int realized_settle_ms = 2000;
+  int realized_reclaim_ms = 10000;
+  // A resolution rung a health or carried downgrade gave up stays
+  // unclimbed for this long, doubling per repeated downgrade of the same
+  // rung (capped at 2 minutes; strikes reset when the rung went 2
+  // minutes without being given up). The same display-first switch as
+  // above gates it; 0 turns it off. Without it a carried step is a 10 s
+  // round trip - the swing that follows would climb straight back into
+  // the next downgrade.
+  int rung_backoff_ms = 30000;
   // Manual mode: keep this resolution and only adapt the bitrate.
-  std::optional<VideoResolution> fixed_resolution;
-  // False pins the framerate at `start_fps` (the control runs of the fps
+  std::optional<VideoResolution> fixed_resolution;  // False pins the framerate at `start_fps` (the control runs of the fps
   // ladder use this): the bitrate and the resolution still follow the
   // budget, but the fps ladder is off.
   bool adapt_fps = true;
@@ -345,25 +368,34 @@ struct QualityControllerConfig {
 };
 
 // Why a resolution rung moved: the budget paid for the next rung, or
-// stopped paying for this one, the receiver's frame health forced it, or
-// it was given up to keep the framerate above the floor (the fps
-// protection).
+// stopped paying for this one, the receiver's frame health forced it, it
+// was given up to keep the framerate above the floor (the fps
+// protection), or the wire carried less than the rung showed (kCarried -
+// the delivered frame rate is evidence only ever against a rung).
 enum class QualityChangeReason {
   kBudgetUp,
   kBudgetDown,
   kHealth,
   kFpsProtection,
+  kCarried,
 };
 
 // Why an fps rung moved: the famine outlasted dwell + confirm, it
-// collapsed under the resolution's own margin (immediate), or the
-// consecutive surplus windows filled.
+// collapsed under the resolution's own margin (immediate), the
+// consecutive surplus windows filled, or the delivered frame rate fell
+// under what the rung claimed (kCarried).
 enum class FpsChangeReason {
   kFamine,
   kCollapse,
   kSurplus,
   kFpsProtection,
+  kCarried,
 };
+
+// Names for the change reasons, as the reports and the demo JSON export
+// them (see `FpsChange::reason` / `QualityChange::reason`).
+const char* FpsChangeReasonName(FpsChangeReason reason);
+const char* QualityChangeReasonName(QualityChangeReason reason);
 
 struct QualityChange {
   Timestamp at;
@@ -374,6 +406,9 @@ struct QualityChange {
   // why. A downgrade leaves nothing on the wire to explain it.
   int budget_kbps = 0;
   QualityChangeReason reason = QualityChangeReason::kBudgetDown;
+  // For a kCarried move: the delivered frame rate the decision read.
+  // -1 for every other reason.
+  int delivered_fps = -1;
 };
 
 // One rung the fps ladder gave up or climbed, with the budget it decided
@@ -391,6 +426,9 @@ struct FpsChange {
   int need_kbps = 0;
   int overhead_kbps = 0;
   FpsChangeReason reason = FpsChangeReason::kFamine;
+  // For a kCarried move: the delivered frame rate the decision read.
+  // -1 for every other reason.
+  int delivered_fps = -1;
 };
 
 // Stateful "automatic mode": follows the usable bandwidth of the path set
@@ -414,7 +452,9 @@ class QualityController {
                               Timestamp now,
                               const std::optional<ReceiveHealthInput>&
                                   receive_health = std::nullopt,
-                              bool fps_ladder_ready = true);
+                              bool fps_ladder_ready = true,
+                              int delivered_fps = -1,
+                              bool budget_known = true);
 
   const QualityTarget& target() const { return target_; }
   // The filtered media budget this tick's switch decisions read (the ~200
@@ -430,6 +470,13 @@ class QualityController {
   // healthy again for `health_recovery_dwell_ms`. While it is on, the
   // bandwidth ladder may not climb.
   bool health_hold() const { return health_hold_; }
+  // True while the momentary-blackout hold of the ladders is on (no
+  // budget evidence at all; see `Update`'s `budget_known`).
+  bool blackout_hold() const { return blackout_hold_; }
+  // How long the resolution rung stays unclimbed after a downgrade gave
+  // it up, and the strike count behind it (for the report).
+  int64_t rung_backoff_remaining_ms(VideoResolution resolution,
+                                    Timestamp now) const;
   const std::vector<QualityChange>& changes() const { return changes_; }
   const std::vector<FpsChange>& fps_changes() const { return fps_changes_; }
 
@@ -464,6 +511,20 @@ class QualityController {
   Timestamp unhealthy_since_ = Timestamp::MinusInfinity();
   Timestamp healthy_since_ = Timestamp::MinusInfinity();
   bool health_hold_ = false;
+  // The carried frame rate bar (see `realized_fps_ratio` in the config):
+  // since when the delivered rate has been under the bar, when the next
+  // check may run (settle after any rung move), and how long the
+  // resolution ladder may not climb (the reclaim after a carried step).
+  Timestamp realized_low_since_ = Timestamp::MinusInfinity();
+  Timestamp realized_settle_until_ = Timestamp::MinusInfinity();
+  Timestamp realized_reclaim_until_ = Timestamp::MinusInfinity();
+  // Rung backoff: how long a resolution rung a downgrade gave up stays
+  // unclimbed, the strikes behind it and when the last strike was.
+  std::map<VideoResolution, Timestamp> rung_backoff_until_;
+  std::map<VideoResolution, int> rung_strikes_;
+  std::map<VideoResolution, Timestamp> rung_last_strike_at_;
+  // The momentary-blackout hold (`budget_known == false`).
+  bool blackout_hold_ = false;
   // The ~200 ms exponential average of the media budget samples, seeded
   // from the first sample; -1 until then.
   double filtered_media_budget_kbps_ = -1.0;
@@ -472,6 +533,10 @@ class QualityController {
   bool bandwidth_limited_ = true;
   std::vector<QualityChange> changes_;
   std::vector<FpsChange> fps_changes_;
+
+  // Bars `rung` after a downgrade gave it up (see `rung_backoff_ms`).
+  void BanRung(VideoResolution rung, Timestamp now);
+  bool RungBanned(VideoResolution rung, Timestamp now) const;
 };
 
 }  // namespace multipath

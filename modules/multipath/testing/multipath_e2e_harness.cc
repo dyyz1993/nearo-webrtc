@@ -1329,6 +1329,10 @@ HarnessReport Harness::Finalize() {
     rung.to = change.to;
     rung.usable_kbps = change.usable_kbps;
     rung.budget_kbps = change.budget_kbps;
+    rung.need_kbps = change.need_kbps;
+    rung.overhead_kbps = change.overhead_kbps;
+    rung.reason = FpsChangeReasonName(change.reason);
+    rung.delivered_fps = change.delivered_fps;
     report_.fps_changes.push_back(rung);
   }
 
@@ -1653,11 +1657,22 @@ std::string HarnessReport::SummaryText() const {
     out << line;
   }
   for (const FpsRungChange& rung : fps_changes) {
-    std::snprintf(line, sizeof(line),
-                  "  fps rung %8" PRId64 " ms: %3d -> %3d (usable %d kbps, "
-                  "budget %d kbps)\n",
-                  rung.at_ms, rung.from, rung.to, rung.usable_kbps,
-                  rung.budget_kbps);
+    if (rung.delivered_fps >= 0) {
+      std::snprintf(line, sizeof(line),
+                    "  fps rung %8" PRId64 " ms: %3d -> %3d (usable %d kbps, "
+                    "budget %d kbps, need %d, ovh %d, %s, delivered %d fps)"
+                    "\n",
+                    rung.at_ms, rung.from, rung.to, rung.usable_kbps,
+                    rung.budget_kbps, rung.need_kbps, rung.overhead_kbps,
+                    rung.reason, rung.delivered_fps);
+    } else {
+      std::snprintf(line, sizeof(line),
+                    "  fps rung %8" PRId64 " ms: %3d -> %3d (usable %d kbps, "
+                    "budget %d kbps, need %d, ovh %d, %s)\n",
+                    rung.at_ms, rung.from, rung.to, rung.usable_kbps,
+                    rung.budget_kbps, rung.need_kbps, rung.overhead_kbps,
+                    rung.reason);
+    }
     out << line;
   }
   for (const SwitchCheck& check : switch_checks) {
@@ -1930,6 +1945,12 @@ std::string HarnessReport::ToJson() const {
     AppendJsonField(&item, "to", rung.to);
     AppendJsonField(&item, "usable_kbps", rung.usable_kbps);
     AppendJsonField(&item, "budget_kbps", rung.budget_kbps);
+    AppendJsonField(&item, "need_kbps", rung.need_kbps);
+    AppendJsonField(&item, "overhead_kbps", rung.overhead_kbps);
+    AppendJsonField(&item, "reason", rung.reason);
+    if (rung.delivered_fps >= 0) {
+      AppendJsonField(&item, "delivered_fps", rung.delivered_fps);
+    }
     item += "}";
     if (i > 0) {
       json += ",";
