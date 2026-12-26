@@ -126,6 +126,10 @@ class PathScheduler {
     // gives up on frames that are later than this, so sending them would
     // only delay the frames behind them.
     int frame_max_age_ms = 150;
+    // Queue aging starts this long after the first media packet went
+    // out; before that the set is still connecting and the queued key
+    // frames are the ones the display waits for (see `IsStale`).
+    int aging_grace_ms = 400;
     // Retransmissions get a few round trips before they count as stale:
     // a retransmission of an older frame is what restores the continuity
     // the decoder needs, and the receiver keeps asking for a packet for
@@ -293,6 +297,12 @@ class PathScheduler {
   int64_t media_cap_last_refill_ms_ = 0;
 
   SchedulerStats stats_;
+
+  // Set once the first media packet has gone out. While it is false - and
+  // for a grace stretch after it - the set is still connecting and queued
+  // frames do not age off (see `IsStale`).
+  bool has_sent_media_ = false;
+  int64_t first_media_ms_ = -1;
 };
 
 }  // namespace multipath

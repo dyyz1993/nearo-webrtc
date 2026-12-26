@@ -393,6 +393,16 @@ bool PathScheduler::IsStale(const QueuedPacket& packet, Timestamp now) const {
   if (packet.frame == kNoFrame) {
     return false;
   }
+  // While the set is still connecting the only frames queued are the ones
+  // the receiver is waiting for, and aging them off would throw away the
+  // very key frame the display needs. The age limit starts to bite once
+  // media has been flowing for a stretch - which is when fresher frames
+  // can actually overtake the queue head and a stale one only wastes wire
+  // time.
+  if (!has_sent_media_ ||
+      now.ms() - first_media_ms_ < config_.aging_grace_ms) {
+    return false;
+  }
   const auto it = frame_first_seen_ms_.find(packet.frame);
   const int limit = packet.clazz == ScheduledClass::kRetransmission
                         ? config_.rtx_max_age_ms
@@ -463,6 +473,10 @@ bool PathScheduler::Emit(PathSlot& slot, QueuedPacket& packet, Timestamp now) {
   }
   switch (packet.clazz) {
     case ScheduledClass::kMedia:
+      if (!has_sent_media_) {
+        first_media_ms_ = now.ms();
+      }
+      has_sent_media_ = true;
       ++slot.stats.media_packets;
       slot.stats.media_bytes += wire_bytes;
       ++stats_.media_packets;

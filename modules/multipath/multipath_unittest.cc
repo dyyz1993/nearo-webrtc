@@ -859,6 +859,9 @@ TEST(PathTransportTest, DropsStaleFramesInsteadOfDelayingNewOnes) {
   scheduler_paths.push_back(only);
   PathScheduler::Config config = MakeSchedulerConfig();
   config.frame_max_age_ms = 150;
+  // The connect grace is off: this exercise is about aging once media
+  // flows, which is the regime the grace hands over to.
+  config.aging_grace_ms = 0;
   TransportPair pair(config, paths);
   pair.scheduler().SetPaths(scheduler_paths);
   pair.scheduler().SetErasureLoss(0.02);
@@ -899,6 +902,44 @@ TEST(PathTransportTest, DropsStaleFramesInsteadOfDelayingNewOnes) {
         << "seq " << seq;
   }
   EXPECT_EQ(sequences.back(), sequence - 1);
+}
+
+// While the set is still connecting the queued key frames survive: the
+// aging grace holds the queue head until media has been flowing for a
+// stretch, so the first frame the display waits for is not thrown away
+// before the first probe window can carry it.
+TEST(PathTransportTest, ConnectPhaseQueuesSurviveTheAgingGrace) {
+  std::map<std::string, std::pair<int, int>> paths = {{"a", {2000, 20}}};
+  std::vector<SchedulerPath> scheduler_paths;
+  SchedulerPath only;
+  only.id = "a";
+  only.rate_kbps = 2000;
+  scheduler_paths.push_back(only);
+  PathScheduler::Config config = MakeSchedulerConfig();
+  config.frame_max_age_ms = 150;
+  // The default grace: 400 ms after the first media packet.
+  TransportPair pair(config, paths);
+  pair.scheduler().SetPaths(scheduler_paths);
+  pair.scheduler().SetErasureLoss(0.02);
+
+  uint16_t sequence = 0;
+  const int64_t start = pair.now_ms();
+  // One huge frame: it cannot drain within the grace, and the frames
+  // behind it would be the ones aging off without the grace.
+  for (int packet = 0; packet < 140; ++packet) {
+    pair.scheduler().EnqueueRtp(
+        MakeRtpPacket(sequence++, 1000, packet == 139, 1200), PacketOptions(),
+        Timestamp::Millis(start));
+  }
+  // Inside the grace - media went out, the queue head is way past the
+  // age limit, and nothing is dropped: this is the connect phase, the
+  // frames in the queue are the ones the receiver waits for.
+  pair.RunUntil(start + 300);
+  EXPECT_EQ(pair.scheduler().stats().stale_frames_dropped, 0u);
+  // Past the grace the age limit bites again: the queue head is
+  // abandoned so the fresher frames behind it get the wire.
+  pair.RunUntil(start + 900);
+  EXPECT_GE(pair.scheduler().stats().stale_frames_dropped, 1u);
 }
 
 TEST(SimulatedPipelineTest, SelectsTenFromTwentyAndEvictsUnstable) {
@@ -3825,7 +3866,10 @@ class ControllerHarness {
   }
 
   // Feeds a receive report of `id`: a steady media rate, the configured
-  // loss and the probe bytes integrated so far.
+  // loss and the probe bytes integrated so far. `received_bytes` counts
+  // everything the path delivered - probe padding included, the same
+  // accounting the session keeps (`rx_bytes` vs `rx_probe_bytes`) - so a
+  // read that excludes the probes can subtract one from the other.
   void FeedReport(const std::string& id) {
     data_bytes_ += static_cast<uint64_t>(data_kbps_) * 125 * 5 / 1000;
     expected_ += 20;
@@ -3834,7 +3878,7 @@ class ControllerHarness {
     report.first_seq = 1;
     report.expected = expected_;
     report.received = received_;
-    report.received_bytes = data_bytes_;
+    report.received_bytes = data_bytes_ + feeds_[id].bytes;
     report.probe_bytes = feeds_[id].bytes;
     report.report_time_us = static_cast<uint64_t>(now_ms_) * 1000;
     controller_.OnReport(id, report, Timestamp::Millis(now_ms_));
@@ -5397,6 +5441,8 @@ TEST(PathTransportTest, QuotaDropsAreNotCountedWhenAPathIsUnbound) {
   scheduler_paths.push_back(unbound);
   PathScheduler::Config config = MakeSchedulerConfig();
   config.frame_max_age_ms = 150;
+  // Same as the aging test: the connect grace is off here.
+  config.aging_grace_ms = 0;
   TransportPair pair(config, paths);
   pair.scheduler().SetPaths(scheduler_paths);
   pair.scheduler().SetErasureLoss(0.02);
