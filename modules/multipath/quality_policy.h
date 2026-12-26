@@ -271,6 +271,17 @@ struct QualityControllerConfig {
   // long: a famine that priced the ladder down is followed by a swing
   // that would climb it straight back into the next famine.
   int fps_protection_reclaim_ms = 10000;
+  // The trade, for a display-first session (start fps above the hold
+  // floor): this resolution cannot pay the next fps rung at the climb
+  // margin, but the resolution one rung down pays for it at
+  // `fps_trade_margin` - a wider margin than the climb's, the trade
+  // restarts the encoder and must not sit at the budget's edge. Confirmed
+  // over `fps_trade_confirm_windows` windows of `fps_up_window_ms`, the
+  // same restart-the-count-on-a-shortfall rule as the climb. One move,
+  // one encoder restart: resolution down one rung, fps up to the rung the
+  // session asked for.
+  double fps_trade_margin = 1.25;
+  int fps_trade_confirm_windows = 3;
   // Receive health, as reported by the receiving endpoint over its sliding
   // window (kReceiveHealthWindowMs). The bars were set from the harness
   // measurements this feedback path was built from; see the header comment
@@ -394,18 +405,22 @@ enum class QualityChangeReason {
   kBudgetDown,
   kHealth,
   kFpsProtection,
+  kFpsTrade,
   kCarried,
 };
 
 // Why an fps rung moved: the famine outlasted dwell + confirm, it
 // collapsed under the resolution's own margin (immediate), the
-// consecutive surplus windows filled, or the delivered frame rate fell
-// under what the rung claimed (kCarried).
+// consecutive surplus windows filled, the delivered frame rate fell
+// under what the rung claimed (kCarried), or the resolution was traded
+// one rung down for a framerate the display-first session was asked for
+// (kFpsTrade - one encoder restart, both rungs).
 enum class FpsChangeReason {
   kFamine,
   kCollapse,
   kSurplus,
   kFpsProtection,
+  kFpsTrade,
   kCarried,
 };
 
@@ -516,6 +531,10 @@ class QualityController {
   // update without the surplus restarts both.
   Timestamp fps_up_window_start_ = Timestamp::MinusInfinity();
   int fps_up_windows_ = 0;
+  // The trade's own confirm windows, same shape as the climb's: a
+  // shortfall restarts the count.
+  Timestamp fps_trade_window_start_ = Timestamp::MinusInfinity();
+  int fps_trade_windows_ = 0;
   // The fps protection: since when the famine has asked for a resolution
   // rung instead of the framerate (`fps_protection_since_`), and how
   // long the rung it gave up stays unclimbed

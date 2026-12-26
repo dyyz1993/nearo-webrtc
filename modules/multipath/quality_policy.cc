@@ -265,6 +265,8 @@ const char* FpsChangeReasonName(FpsChangeReason reason) {
       return "surplus";
     case FpsChangeReason::kFpsProtection:
       return "fps-protection";
+    case FpsChangeReason::kFpsTrade:
+      return "fps-trade";
     case FpsChangeReason::kCarried:
       return "carried";
   }
@@ -281,6 +283,8 @@ const char* QualityChangeReasonName(QualityChangeReason reason) {
       return "health";
     case QualityChangeReason::kFpsProtection:
       return "fps-protection";
+    case QualityChangeReason::kFpsTrade:
+      return "fps-trade";
     case QualityChangeReason::kCarried:
       return "carried";
   }
@@ -562,7 +566,7 @@ const QualityTarget& QualityController::Update(int usable_kbps,
         } else if (now - realized_low_since_ >=
                    TimeDelta::Millis(config_.realized_down_dwell_ms)) {
           if (resolution_ > VideoResolution::k720p &&
-              fps_ > protected_fps_floor) {
+              (display_first || fps_ > protected_fps_floor)) {
             changes_.push_back({now, resolution_, NextLower(resolution_),
                                 usable, budget, QualityChangeReason::kCarried,
                                 delivered_fps});
@@ -630,7 +634,7 @@ const QualityTarget& QualityController::Update(int usable_kbps,
         const bool dwell_held =
             now - under_fps_margin_since_ >=
             TimeDelta::Millis(config_.fps_down_dwell_ms);
-        if (dwell_held && fps_ > protected_fps_floor &&
+        if (dwell_held && (display_first || fps_ > protected_fps_floor) &&
             resolution_ > VideoResolution::k720p) {
           if (fps_protection_since_.IsMinusInfinity()) {
             fps_protection_since_ = now;
@@ -727,6 +731,68 @@ const QualityTarget& QualityController::Update(int usable_kbps,
         } else {
           fps_up_window_start_ = Timestamp::MinusInfinity();
           fps_up_windows_ = 0;
+        }
+        // The trade: a display-first session was asked for a framerate
+        // this resolution stops short of, and the resolution one rung
+        // down pays for the full ask with margin to spare. The framerate
+        // is the product here - the user's rule is that dropping is a
+        // means, not an end, and that a session asked for 60 must get 60
+        // whenever something on the ladder can pay for it. The trade is
+        // one encoder restart doing both halves: resolution down one
+        // rung, fps up to the next rung. Priced wider than the climb
+        // (`fps_trade_margin` over `fps_up_margin`) so it never sits at
+        // the budget's edge, and held off while any of the reclaim
+        // holds, the protection hold, or the receive health hold is on -
+        // the same guards the climb answers to.
+        const bool trade_wanted =
+            display_first && resolution_ > VideoResolution::k720p &&
+            next_fps > fps_ &&
+            budget < static_cast<int>(FpsNeedKbps(resolution_, next_fps) *
+                                      config_.fps_up_margin) &&
+            budget >= static_cast<int>(
+                FpsNeedKbps(NextLower(resolution_), next_fps) *
+                config_.fps_trade_margin) &&
+            now >= realized_reclaim_until_ &&
+            now >= fps_protection_hold_until_ && !health_hold_;
+        if (trade_wanted) {
+          if (fps_trade_window_start_.IsMinusInfinity()) {
+            fps_trade_window_start_ = now;
+            fps_trade_windows_ = 0;
+          }
+          if (now - fps_trade_window_start_ >=
+              TimeDelta::Millis(config_.fps_up_window_ms)) {
+            ++fps_trade_windows_;
+            fps_trade_window_start_ = now;
+          }
+          if (fps_trade_windows_ >= config_.fps_trade_confirm_windows) {
+            fps_changes_.push_back(
+                {now, fps_, next_fps, usable, budget,
+                 FpsNeedKbps(NextLower(resolution_), next_fps), overhead_kbps,
+                 FpsChangeReason::kFpsTrade});
+            changes_.push_back({now, resolution_, NextLower(resolution_),
+                                usable, budget,
+                                QualityChangeReason::kFpsTrade});
+            resolution_ = NextLower(resolution_);
+            fps_ = next_fps;
+            fps_trade_window_start_ = Timestamp::MinusInfinity();
+            fps_trade_windows_ = 0;
+            // The rung(s) this move left behind stay unclimbed for the
+            // reclaim time - the swing that follows a restart must not
+            // price them straight back - and the carried bar holds off
+            // for the settle time.
+            const Timestamp reclaim =
+                now + TimeDelta::Millis(config_.fps_protection_reclaim_ms);
+            fps_protection_hold_until_ =
+                std::max(fps_protection_hold_until_, reclaim);
+            realized_reclaim_until_ =
+                std::max(realized_reclaim_until_, reclaim);
+            higher_since_ = Timestamp::MinusInfinity();
+            fps_protection_since_ = Timestamp::MinusInfinity();
+            famine_confirmed_ = false;
+          }
+        } else {
+          fps_trade_window_start_ = Timestamp::MinusInfinity();
+          fps_trade_windows_ = 0;
         }
       }
     }
