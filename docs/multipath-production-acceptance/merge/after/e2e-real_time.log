@@ -1,0 +1,24 @@
+running real_time ...
+=== real_time (VP9, real time, 8.4 s session, 8.6 s wall clock) ===
+connect: first path ready   320 ms, first frame   484 ms (0.48 s) on 'direct'
+candidates: 20 relays, rtt 40-201 ms, capacity 3147-9634 kbps, usable rtt span 158 ms, direct rtt 28 ms
+selection: up to 10 active (7 in the first second), active rtt 35-62 ms (median 53, span 27 ms), loss median 0.000 of 0.000 candidates
+evictions: 0 (0 for loss alone)
+   720p    0.5-   1.1 s:  27.8 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 5871 kbps
+  1080p    1.1-   1.5 s:  19.7 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 8628 kbps
+  1440p    1.5-   8.4 s:  30.3 fps (steady  30.0), hitches 0, freezes 0, max gap 47 ms, latency avg 216 p95 223 ms, peak 10240 kbps
+quality: settled 1440p @ 30 fps (start fps 30)
+input: sent 505, received 504, expired 0, latency p50 15 p99 27 max 55 ms
+wire: 24 packets lost, 15 recovered by parity, 13 frames repaired, 1 incomplete, 2 stale dropped
+queue: 0 packets left (0 ms), reassembler: 238 released, 237 complete, stragglers passed 0, hold max 150 ms
+decode: 235 decoded (4 key), 0 dropped by receiver, 0 freezes, jitter buffer 50 ms
+parity: 944 packets sent, 0 groups went out short
+frames: 253 captured, 239 encoded, 235 displayed (13 dropped by sender)
+decode: 235 decoded (4 key), 0 dropped by receiver, 0 freezes, jitter buffer 50 ms
+parity: 944 packets sent, 0 groups went out short
+checks: 4 of 4 passed
+
+  PASS first_frame: first displayed frame at 484 ms after connect on 'direct'
+  PASS path_ready: first path ready at 320 ms, up to 10 paths active
+  PASS control_input: sent 505, received 504 (90% bar), expired 0
+  PASS display_follows_encode: 235 of 239 encoded frames displayed (80% bar)

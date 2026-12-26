@@ -1,0 +1,36 @@
+ENV: OK (load1 0.40)
+running for 35s (receiver=679828 sender=679833) ...
+
+=== nearo demo summary (/tmp/nearo-demo) ===
+session            : demo
+sender lease       : True  receiver lease: True
+sender policy      : 720p @ 60 fps (frames encoded 2025)
+receiver display   : 1836 frames, decoded 1836, dropped 126, freezes 0
+display fps [10 s+]: mean 58.3, min 38.8, max 69.6 over 22 s
+measured RTT       : 205-317 ms
+wire loss          : 0.13-0.30 (mean 0.19)
+paths used         : 10 of 10 leased
+per path contribution of received bytes:
+  relay-40003:  18.0%  (12.1 MB rx, rtt 215 ms, loss 14.1%)
+  relay-40000:  17.7%  (11.9 MB rx, rtt 210 ms, loss 23.3%)
+  relay-40009:  10.8%  (7.2 MB rx, rtt 205 ms, loss 16.1%)
+  relay-40002:  10.1%  (6.8 MB rx, rtt 317 ms, loss 20.1%)
+  relay-40008:   8.8%  (5.9 MB rx, rtt 310 ms, loss 20.9%)
+  relay-40006:   8.2%  (5.5 MB rx, rtt 205 ms, loss 20.5%)
+  relay-40001:   8.0%  (5.4 MB rx, rtt 289 ms, loss 13.0%)
+  relay-40004:   6.7%  (4.5 MB rx, rtt 289 ms, loss 13.9%)
+  relay-40005:   5.9%  (4.0 MB rx, rtt 314 ms, loss 29.8%)
+  relay-40007:   5.9%  (3.9 MB rx, rtt 290 ms, loss 13.7%)
+estimate counters : backoffs_hard=82, backoffs_soft=131, blackout_holds=48, cap_writes_saturated=10, demand_cap_waits=10, group_probes_carried=7, group_probes_failed=1, group_probes_unissued=2, probe_burst_exemptions=87
+
+per resolution phase:
+  resolution  from_s   to_s  dur_s  enc_fps  disp_fps  usable_median_kbps
+        720p  129914.2  129916.7    2.5     19.4      18.3                3120
+       1080p  129916.8  129919.3    2.5     59.9      57.5               35896
+       1440p  129919.4  129926.4    6.9     61.4      50.7               43633
+       1080p  129926.5  129943.1   16.7     62.3      58.4               55510
+        720p  129943.2  129949.2    5.9     56.8      63.7               60800
+note: display/encoded 89.9% < 95%
+note: usable fell to 0.40 of its median (collapse)
+VERDICT: PASS
+reports: /tmp/nearo-demo/receiver.json /tmp/nearo-demo/sender.json

@@ -1,0 +1,43 @@
+running vp8 ...
+=== vp8 (VP8, simulated time, 20.4 s session, 17.5 s wall clock) ===
+connect: first path ready   295 ms, first frame   205 ms (0.20 s) on 'direct'
+candidates: 20 relays, rtt 40-201 ms, capacity 3147-9634 kbps, usable rtt span 176 ms, direct rtt 28 ms
+selection: up to 10 active (7 in the first second), active rtt 30-94 ms (median 84, span 64 ms), loss median 0.000 of 0.000 candidates
+evictions: 6 (0 for loss alone) [sustained overload below 2 Mbps]
+   720p    0.2-   0.9 s:   4.1 fps (steady   8.6), hitches 1, freezes 0, max gap 72 ms, latency avg 84 p95 88 ms, peak 3346 kbps
+  1080p    0.9-   1.5 s:  24.5 fps (steady  27.8), hitches 0, freezes 0, max gap 35 ms, latency avg 187 p95 188 ms, peak 6606 kbps
+  1440p    1.5-   2.4 s:  28.7 fps (steady  27.0), hitches 0, freezes 0, max gap 39 ms, latency avg 210 p95 223 ms, peak 11104 kbps
+  1080p    2.4-   6.6 s:  30.3 fps (steady  29.8), hitches 1, freezes 0, max gap 51 ms, latency avg 191 p95 203 ms, peak 12406 kbps
+  1440p    6.6-   8.8 s:  30.0 fps (steady  29.5), hitches 3, freezes 0, max gap 60 ms, latency avg 184 p95 202 ms, peak 18170 kbps
+  1080p    8.8-   9.6 s:  30.4 fps (steady  26.9), hitches 0, freezes 0, max gap 33 ms, latency avg 174 p95 175 ms, peak 13877 kbps
+  1440p    9.6-  12.7 s:  29.8 fps (steady  29.3), hitches 1, freezes 0, max gap 56 ms, latency avg 193 p95 201 ms, peak 19147 kbps
+     4k   12.7-  13.3 s:  30.3 fps (steady  23.4), hitches 0, freezes 0, max gap 33 ms, latency avg 192 p95 193 ms, peak 20993 kbps
+  1440p   13.3-  14.0 s:  30.1 fps (steady  26.1), hitches 0, freezes 0, max gap 34 ms, latency avg 189 p95 190 ms, peak 17288 kbps
+     4k   14.0-  14.4 s:  30.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 16565 kbps
+  1440p   14.4-  15.3 s:  30.2 fps (steady  28.1), hitches 0, freezes 0, max gap 34 ms, latency avg 181 p95 182 ms, peak 16775 kbps
+     4k   15.3-  15.6 s:  30.0 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 17193 kbps
+  1440p   15.6-  16.6 s:  21.0 fps (steady  10.0), hitches 1, freezes 0, max gap 55 ms, latency avg 186 p95 202 ms, peak 17649 kbps
+     4k   16.6-  16.6 s: 183.7 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 15559 kbps
+  1440p   16.6-  16.8 s:  23.5 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 15847 kbps
+  1080p   16.8-  20.4 s:  30.0 fps (steady  29.7), hitches 0, freezes 0, max gap 40 ms, latency avg 192 p95 200 ms, peak 14513 kbps
+quality: settled 1080p @ 30 fps (start fps 30)
+  switch sweep-up-1440p     expect 1440p: shown at 6576 ms (576 ms ok)
+  switch sweep-up-4k        expect 4k   : shown at 12654 ms (654 ms ok)
+  switch sweep-down-1080p   expect 1080p: shown at 16791 ms (791 ms ok)
+input: sent 1225, received 1224, expired 0, latency p50 15 p99 22 max 25 ms
+wire: 109 packets lost, 105 recovered by parity, 90 frames repaired, 11 incomplete, 2 stale dropped
+queue: 4 packets left (5 ms), reassembler: 580 released, 569 complete, stragglers passed 263, hold max 150 ms
+decode: 582 decoded (16 key), 0 dropped by receiver, 1 freezes, jitter buffer 108 ms
+parity: 2788 packets sent, 0 groups went out short
+frames: 605 captured, 588 encoded, 582 displayed (16 dropped by sender)
+decode: 582 decoded (16 key), 0 dropped by receiver, 1 freezes, jitter buffer 108 ms
+parity: 2788 packets sent, 0 groups went out short
+checks: 7 of 7 passed
+
+  PASS switch:sweep-up-1440p: expected 1440p after sweep-up-1440p at 6000 ms, shown at 6576 ms (576 ms)
+  PASS switch:sweep-up-4k: expected 4k after sweep-up-4k at 12000 ms, shown at 12654 ms (654 ms)
+  PASS switch:sweep-down-1080p: expected 1080p after sweep-down-1080p at 16000 ms, shown at 16791 ms (791 ms)
+  PASS first_frame: first displayed frame at 205 ms after connect on 'direct'
+  PASS path_ready: first path ready at 295 ms, up to 10 paths active
+  PASS control_input: sent 1225, received 1224 (90% bar), expired 0
+  PASS display_follows_encode: 582 of 588 encoded frames displayed (80% bar)

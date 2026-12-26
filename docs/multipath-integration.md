@@ -178,6 +178,15 @@ LeaseClient client(client_config, &server /*你的 LeaseServer*/, &pool);
 | 成长探测 | 有空闲带宽迹象时再探一档 | `probe_growth_percent`、`probe_duration_ms` |
 | 组探测 | 多条路径疑似共享瓶颈时整组一起探 | `group_probe_step_percent` |
 
+共享瓶颈的组 cap 有一个来源值得知道：多条路径第一次同时拥塞时，cap
+先保守地取成员整形速率之和（"安静合并"）。这份 cap 从未经过链路检验，
+所以紧随其后的过驱 sighting 会用 300 ms 窗口对齐比较"推出去的"和
+"到达的"（`group_overdrive_ratio`，默认 1.5 倍）——推送远超送达说明
+各路自己的估计加起来根本不是这条链路的容量，cap 直接按 1.1×送达写
+（计数 `EstimateCounters::cap_writes_overdrive`）。没有它，一个把十条
+各自诚实的路径估计加总到一条 9 Mbps 上游上的启动会把阶梯送进链路
+扛不住的档，直到真正的丢包来纠正。
+
 **结果从 `MultipathSession::GetStats()` 读。** 它返回 `SessionStats`（可从
 任意线程调用），带宽相关字段：
 
@@ -210,6 +219,34 @@ LeaseClient client(client_config, &server /*你的 LeaseServer*/, &pool);
 `PathController` 内部持有 `QualityController`，按可用带宽在
 720p → 1080p → 1440p → 4K 的阶梯上选择分辨率，并在预算不足时沿
 60 → 50 → 40 → 30 → 25 → 20 fps 的阶梯降帧率（20 fps 是硬底），带迟滞。
+**起始帧率高于 50 时，帧率先受保护**（`fps_hold_floor`，默认 50）：
+显示帧率是产品目标，帧率降档只改采集节拍，分辨率降档却是编码器重启
+（关键帧突发）——所以帧率还在地板之上、分辨率还有得让（高于 720p）时，
+一次饥荒降的是分辨率档，帧率保持。`fps_protected_resolution_confirm_ms`
+（默认 1750，加 250 ms 停留合计 2 s）是这条路的确认时间。到 720p 或帧率
+已到地板，才按下面的规则降帧率。为保护帧率而放弃的分辨率档，
+`fps_protection_reclaim_ms`（默认 10 s）内不回升。起始帧率 ≤50 的会话
+地板等于起始帧率，这条保护不生效。三条规则约束换档：
+
+- **升分辨率要按 `start_fps` 定价**：预算付不起下一档在起始帧率下的需求
+  （`FpsNeedKbps(下一档, start_fps)`）就不升档。否则一次升档会让帧率阶梯
+  往下走——采集帧率在没有带宽问题的网络条件下下降。4K 档另按
+  `transmitted_peak_kbps`（默认 40 Mbps 的发送峰值）定价。
+- **降帧率档带 250 ms 停留加 500 ms 确认**（`fps_down_dwell_ms` +
+  `fps_down_confirm_ms`）：码率立即跟随预算，但降档是需求收缩，
+  探针摆动造成的瞬时低预算不该触发它。同一场饥荒的第一档走完
+  停留 + 确认（750 ms）之后饥荒被锁定（`famine_confirmed`），后续各档
+  只等 250 ms；预算回到 margin 之上连续 250 ms 后锁定解除。当预算同时
+  跌破分辨率档的 margin（真崩溃）时只等停留。
+- **升帧率档要连续富余**：连续 3 个 500 ms 窗（`fps_up_window_ms` ×
+  `fps_up_confirm_windows`，合计 1.5 s ≈ 300 ms RTT 下的两个组探测周期）
+  里每一拍预算都 ≥ 下一档全需的 1.1 倍（`fps_up_margin`）才升一档；
+  任何一拍不富余，计数清零重来。不对称是故意的：降档是安全，升档是赌注。
+- **媒体就绪前帧率阶梯不动**：路径未就绪时 usable 读零，那不是测量。
+  分辨率阶梯照常（启动时的 margin 判断不依赖带宽）。
+
+媒体未就绪时帧率阶梯整体冻结（不计时、不记录）；
+
 调用方唯一能给的开关都在 `PathControllerConfig::quality`
 （`QualityControllerConfig`）里：
 
@@ -223,6 +260,20 @@ LeaseClient client(client_config, &server /*你的 LeaseServer*/, &pool);
 调整采集分辨率与编码器配置；码率本身不用你管，`MultipathRateSource` 已经
 把它送进 `Call`。分辨率/高度换算用模块提供的 `ResolutionWidth` /
 `ResolutionHeight` / `ResolutionName`（`quality_policy.h`）。
+帧率档的每次变化都记录在 `SessionStats::fps_changes` 里
+（时间、from→to、当时的可用带宽、滤波预算、被放弃/采取档的需求
+`need_kbps`、该拍定价的 `overhead_kbps`、原因 `reason`：kFamine / 
+kCollapse / kSurplus）；分辨率档的每次变化记录在 `SessionStats::
+quality_changes`（含 `budget_kbps` 与 `reason`：kBudgetUp / kBudgetDown /
+kHealth / kFpsProtection）：降档在线上不可见，报告里必须能查到它为什么降。
+
+健康降档会置一个 hold（`health_hold()`），它在位时分辨率阶梯不得爬升，
+直到接收端证据连续 `health_recovery_dwell_ms`（默认 8 s）达标。有一个
+提前解除：恢复达标、且**过滤预算已经低于本次生病放弃的最高档的需求**
+（`FpsNeedKbps(被放弃档, start_fps)`）连续 `health_hold_release_ms`
+（默认 500 ms）时，hold 提前解除——预算付不起死掉的那一档时，带宽阶梯
+本身就是闸门，升档本来就回不去；预算仍然付得起时 8 s 照旧，那正是 hold
+存在的场景。任一拍不满足（生病、证据未知、预算回到需求之上）计数清零。
 
 ### 5.2 纠错（FEC）
 
@@ -240,6 +291,19 @@ LeaseClient client(client_config, &server /*你的 LeaseServer*/, &pool);
 （`cumulative_rendered` 是解码器累计已渲染帧数）。session 把它与自身
 释放出去的帧数对比，经 `kHealth` 消息发给对端，画质策略据此强制降档或
 解锁升档。这是接收端调用方**唯一**必须提供的媒体侧输入。
+
+接收端还有一个模块自己兜底、调用方可选加强的环节：**死洞看门狗**。
+一帧带着洞被释放（校验和 RTX 都没补上）后，RTX 路径有
+`2×最小活动 RTT + 200 ms` 的窗口把它补齐；超时的洞意味着这个包没了，
+洞之后的所有帧在下一个关键帧之前都无法解码——标准 WebRTC 的
+"3 s 无可解码帧"超时会让接收端一次丢掉积压的整段画面（实测一次停顿
+3.2 s、帧缓冲一次丢 90 帧）。看门狗按 `dead_gap_timeout_ms`
+（`ReassemblerConfig`，session 每 control pass 按
+`2×MinActiveRttMs + 200` 跟随）检测这种洞，限频（一个窗口最多一次）地调
+`MultipathSessionConfig::request_key_frame`。接收端调用方应把它接到
+`VideoReceiveStreamInterface::GenerateKeyFrame()`（在 session 的队列上
+调，即接收流的包序；产生的 PLI 经 transport 发出，deferred 发送即可，
+不要在回调里同步发包）。不接也能跑——只是纠不回来的洞退化为标准超时。
 
 ## 6. 浏览器操控端的兼容约束
 
@@ -366,3 +430,26 @@ session->Stop();           // 停掉全部周期工作，之后不再收包
 | `LeaseRequest`、`LeaseResponse`、`LeasedPath`、`LeasePathKind`、`LeaseEndpointRole`、`LeaseValidity`、`ValidateLeaseResponse`、`UsageReport`、`UsagePathReport`、`UsageCounters`、`EvictionCause`、`EvictionCauseToString`、`EvictionCauseFromString` | `lease_types.h` |
 | `UsageTracker` | `usage_tracker.h` |
 | `FakeLeaseServer`（仅测试） | `testing/fake_lease_server.h` |
+
+## 11. 链路变化时的行为（M8 轮）
+
+**估计侧：先问再动。** 共享瓶颈组的 cap 由组探测的判决维护。探测的要价有界
+（抬升后的 cap 与「约 2×当前推送 + 10 Mbps」取小），所以一次探测在健康链路上
+是「carried」（cap 保留抬升），在缩水的链路上是「queued」——链路把要价拒绝了，
+判决读探测窗口内链路的峰值送达（`PeakDeliveredKbps`，50 ms 滑窗、跳过报告间隔
+污染的窗口），按共享瓶颈的余量系数（1.10，与 saturated sighting 同语义）写回
+cap。`estimate_counters.cap_writes_refused_reask` / `group_probes_refused`
+是它的证据链；verbose 日志里是 `refused-reask` 行。已收敛的钉点（写入重复原值）
+回到 `demand_cap_recheck_ms`（500 ms）的复问节奏；纠正中的组按探测冷却轮转。
+需求受限的组停在安全天花板（`kMaxGroupCapKbps`）上时继续按 500 ms 复问——
+天花板是对要价的界，不是链路的证据。租约天花板照旧封嘴。
+
+**会话侧：全集合静默得宽限。** 全部路径在同一窗口内失去反馈是网络闪断，不是
+路径死亡：判死等待 `feedback_lost_grace_ms`（默认 1000 ms）在常规定时之上。
+宽限期间路径保留相位、容量估计和组 cap，ping 以空闲间隔继续发；回声一回来，
+下一个控制拍重新选中，不握手。超过宽限的断连走完整的驱逐 + 重握手路径。
+
+**质量侧不变。** 阶梯、health hold、fps 保护都保持 r4 的行为。链路收缩的纠正
+现在是探测判决直接写 cap（不丢包也纠正），预算环跟在后面降档；链路扩张时
+carried 判决保留抬升、峰值送达按余量写入，升档时间在诚实 cap 下约为
+1.0-1.4 s（1500 ms 门槛内）。

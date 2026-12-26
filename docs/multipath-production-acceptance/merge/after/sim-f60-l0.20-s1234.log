@@ -1,0 +1,28 @@
+running loss20 ...
+=== loss20 (VP9, simulated time, 30.4 s session, 31.7 s wall clock) ===
+connect: first path ready  1170 ms, first frame  1888 ms (1.89 s) on 'relay-4'
+candidates: 20 relays, rtt 204-293 ms, capacity 2298-9376 kbps, usable rtt span 94 ms
+selection: up to 10 active (0 in the first second), active rtt 264-299 ms (median 274, span 35 ms), loss median 0.204 of 0.204 candidates
+evictions: 0 (0 for loss alone)
+   720p    1.9-  22.9 s:  50.2 fps (steady  50.8), hitches 2, freezes 1, max gap 1151 ms, latency avg 1759 p95 1786 ms, peak 12394 kbps
+  1080p   22.9-  30.4 s:  58.4 fps (steady  58.8), hitches 0, freezes 0, max gap 39 ms, latency avg 1771 p95 1776 ms, peak 22307 kbps
+quality: settled 1080p @ 60 fps (start fps 60)
+  fps rung     1920 ms:  60 ->  50 (usable 16284 kbps, budget 3469 kbps, need 6000, ovh 6224, famine)
+  fps rung     3820 ms:  50 ->  60 (usable 27673 kbps, budget 18381 kbps, need 6000, ovh 4931, surplus)
+  fps rung    12370 ms:  60 ->  50 (usable 30986 kbps, budget 20572 kbps, need 6000, ovh 4914, carried, delivered 20 fps)
+  fps rung    23870 ms:  50 ->  60 (usable 32128 kbps, budget 19838 kbps, need 9000, ovh 7635, surplus)
+input: sent 1825, received 1818, expired 1770, latency p50 103 p99 125 max 147 ms
+wire: 5283 packets lost, 1939 recovered by parity, 1048 frames repaired, 2 incomplete, 16 stale dropped
+queue: 5 packets left (1 ms), reassembler: 1607 released, 1605 complete, stragglers passed 0, hold max 150 ms
+decode: 1493 decoded (5 key), 89 dropped by receiver, 1 freezes, jitter buffer 62 ms
+parity: 16257 packets sent, 1557 groups went out short
+frames: 1691 captured, 1621 encoded, 1493 displayed (69 dropped by sender)
+decode: 1493 decoded (5 key), 89 dropped by receiver, 1 freezes, jitter buffer 62 ms
+parity: 16257 packets sent, 1557 groups went out short
+checks: 5 of 5 passed
+
+  PASS first_frame: first displayed frame at 1888 ms after connect on 'relay-4'
+  PASS path_ready: first path ready at 1170 ms, up to 10 paths active
+  PASS control_input: sent 1825, received 1818 (90% bar), expired 1770
+  PASS display_follows_encode: 1493 of 1621 encoded frames displayed (80% bar)
+  PASS no_loss_only_evictions: 0 of 0 evictions were for loss alone at a uniform 20%

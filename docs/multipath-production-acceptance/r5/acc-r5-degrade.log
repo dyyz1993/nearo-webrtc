@@ -1,0 +1,60 @@
+running degrade_hold ...
+=== degrade_hold (VP9, simulated time, 24.4 s session, 20.0 s wall clock) ===
+connect: first path ready   295 ms, first frame   446 ms (0.45 s) on 'direct'
+candidates: 20 relays, rtt 40-201 ms, capacity 3147-9634 kbps, usable rtt span 193 ms, direct rtt 28 ms
+selection: up to 10 active (8 in the first second), active rtt 29-60 ms (median 46, span 31 ms), loss median 0.190 of 0.197 candidates
+evictions: 7 (0 for loss alone) [sustained overload below 2 Mbps]
+   720p    0.4-   0.9 s:  32.3 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 5866 kbps
+  1080p    0.9-   1.3 s:  23.1 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 8997 kbps
+  1440p    1.3-   2.0 s:  29.1 fps (steady  16.0), hitches 0, freezes 0, max gap 35 ms, latency avg 193 p95 195 ms, peak 11411 kbps
+     4k    2.0-   2.4 s:   7.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 11815 kbps
+  1440p    2.4-   2.5 s:  65.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 11575 kbps
+  1080p    2.5-   4.6 s:  28.5 fps (steady  26.8), hitches 0, freezes 0, max gap 50 ms, latency avg 190 p95 214 ms, peak 11995 kbps
+  1440p    4.6-   5.5 s:  34.9 fps (steady  26.9), hitches 0, freezes 0, max gap 44 ms, latency avg 206 p95 213 ms, peak 10490 kbps
+  1080p    5.5-   7.3 s:  30.4 fps (steady  29.7), hitches 0, freezes 0, max gap 34 ms, latency avg 198 p95 208 ms, peak 12575 kbps
+  1440p    7.3-   7.5 s:  29.0 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 12949 kbps
+     4k    7.5-   7.7 s:  30.2 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 13594 kbps
+  1440p    7.7-   9.4 s:  28.2 fps (steady  26.6), hitches 2, freezes 0, max gap 99 ms, latency avg 193 p95 242 ms, peak 15192 kbps
+     4k    9.4-   9.6 s:  36.0 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 14690 kbps
+  1440p    9.6-  10.1 s:  30.2 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 13930 kbps
+  1080p   10.1-  11.1 s:  20.9 fps (steady   9.8), hitches 0, freezes 0, max gap 34 ms, latency avg 246 p95 246 ms, peak 18392 kbps
+  1440p   11.1-  12.5 s:  32.2 fps (steady  30.2), hitches 0, freezes 0, max gap 35 ms, latency avg 250 p95 256 ms, peak 17803 kbps
+  1080p   12.5-  12.7 s:  29.8 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 18428 kbps
+  1440p   12.7-  13.4 s:  30.4 fps (steady  25.3), hitches 0, freezes 0, max gap 34 ms, latency avg 238 p95 238 ms, peak 22303 kbps
+     4k   13.4-  13.8 s:  30.2 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 22246 kbps
+  1440p   13.8-  14.7 s:  30.0 fps (steady  27.5), hitches 0, freezes 0, max gap 34 ms, latency avg 232 p95 233 ms, peak 20682 kbps
+     4k   14.7-  16.9 s:  28.1 fps (steady  26.9), hitches 2, freezes 1, max gap 183 ms, latency avg 229 p95 300 ms, peak 22992 kbps
+  1440p   16.9-  17.2 s:  45.9 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 14722 kbps
+  1080p   17.2-  17.7 s:  19.0 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 12249 kbps
+   720p   17.7-  20.5 s:  21.9 fps (steady  23.2), hitches 6, freezes 1, max gap 113 ms, latency avg 293 p95 471 ms, peak 10931 kbps
+  1080p   20.5-  21.3 s:  11.7 fps (steady  18.7), hitches 0, freezes 0, max gap 50 ms, latency avg 0 p95 0 ms, peak 11779 kbps
+   720p   21.3-  22.9 s:  20.1 fps (steady  19.2), hitches 2, freezes 0, max gap 51 ms, latency avg 0 p95 0 ms, peak 12043 kbps
+  1080p   22.9-  23.5 s:   7.4 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 13721 kbps
+  1440p   23.5-  23.5 s: 133.3 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 14043 kbps
+  1080p   23.5-  23.7 s:  26.9 fps (steady   0.0), hitches 0, freezes 0, max gap 0 ms, latency avg 0 p95 0 ms, peak 14075 kbps
+   720p   23.7-  24.4 s:  19.0 fps (steady  21.7), hitches 0, freezes 0, max gap 50 ms, latency avg 0 p95 0 ms, peak 13191 kbps
+quality: settled 1080p @ 20 fps (start fps 30)
+  fps rung    18595 ms:  30 ->  25 (usable 3630 kbps, budget 777 kbps, need 3000, ovh 2735, famine)
+  fps rung    18845 ms:  25 ->  20 (usable 3602 kbps, budget 1105 kbps, need 2500, ovh 1790, famine)
+input: sent 1465, received 1464, expired 0, latency p50 15 p99 35 max 55 ms
+wire: 920 packets lost, 354 recovered by parity, 170 frames repaired, 31 incomplete, 16 stale dropped
+queue: 0 packets left (0 ms), reassembler: 653 released, 622 complete, stragglers passed 354, hold max 150 ms
+decode: 633 decoded (33 key), 11 dropped by receiver, 7 freezes, jitter buffer 158 ms
+parity: 4495 packets sent, 0 groups went out short
+frames: 676 captured, 660 encoded, 633 displayed (16 dropped by sender)
+decode: 633 decoded (33 key), 11 dropped by receiver, 7 freezes, jitter buffer 158 ms
+parity: 4495 packets sent, 0 groups went out short
+checks: 7 of 9 passed
+  FAIL degrade_freezes: 8 freezes (>100 ms gaps) in [16300, 24421] ms
+  FAIL degrade_fps: 101 frames over [19000, 24421] ms = 18.6312 fps (bar 20, the fps hard floor)
+
+  PASS first_frame: first displayed frame at 446 ms after connect on 'direct'
+  PASS path_ready: first path ready at 295 ms, up to 10 paths active
+  PASS control_input: sent 1465, received 1464 (90% bar), expired 0
+  PASS display_follows_encode: 633 of 660 encoded frames displayed (80% bar)
+  PASS degrade_no_stall: max displayed gap 382 ms, 8 freezes (>100 ms) in [16300, 24421] ms
+  FAIL degrade_freezes: 8 freezes (>100 ms gaps) in [16300, 24421] ms
+  FAIL degrade_fps: 101 frames over [19000, 24421] ms = 18.6312 fps (bar 20, the fps hard floor)
+  PASS degrade_no_blackout: 0 usable == 0 samples after 17000 ms
+  PASS degrade_record: rung before 4k, rung at end 1080p, final rung reached at 24145 ms (1080p), blackout holds 0
+degrade_hold: 2 of 9 checks failed

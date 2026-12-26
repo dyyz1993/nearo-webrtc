@@ -1,0 +1,27 @@
+[12-26 02:16:28] start head=1ecadb7  02:16:28 up 2 days, 16:01,  0 user,  load average: 0.15, 0.55, 0.50
+[12-26 02:16:28] demo 1 start load1=0.15
+[12-26 02:17:06] demo 1 rc=0 VERDICT: PASS
+[12-26 02:18:06] demo 2 start load1=0.35
+[12-26 02:18:44] demo 2 rc=0 VERDICT: PASS
+[12-26 02:20:14] demo 3 start load1=0.39
+[12-26 02:20:52] demo 3 rc=0 VERDICT: PASS
+[12-26 02:21:52] demo 4 start load1=0.36
+[12-26 02:22:30] demo 4 rc=0 VERDICT: PASS
+[12-26 02:23:40] demo 5 start load1=0.38
+[12-26 02:24:17] demo 5 rc=0 VERDICT: PASS
+[12-26 02:25:17] demo 6 start load1=0.40
+[12-26 02:25:55] demo 6 rc=0 VERDICT: PASS
+[12-26 02:27:35] demo 7 start load1=0.36
+[12-26 02:28:13] demo 7 rc=0 VERDICT: PASS
+[12-26 02:36:24] demo 8 start load1=0.39
+[12-26 02:37:04] demo 8 rc=0 VERDICT: PASS
+[12-26 02:38:04] demo 9 start load1=0.38
+[12-26 02:38:42] demo 9 rc=0 VERDICT: PASS
+[12-26 02:40:22] demo 10 start load1=0.35
+[12-26 02:41:00] demo 10 rc=0 VERDICT: PASS
+[12-26 02:42:20] demo 11 start load1=0.35
+[12-26 02:42:58] demo 11 rc=0 VERDICT: PASS
+[12-26 02:44:08] demo 12 start load1=0.39
+[12-26 02:44:46] demo 12 rc=0 VERDICT: FAIL (steady display fps 34.3 < 50)
+[12-26 02:44:46] first FAIL at run 12; its JSON reports are kept in run-12
+HUNT_DONE_FAIL

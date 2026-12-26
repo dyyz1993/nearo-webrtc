@@ -337,6 +337,10 @@ void PathScheduler::CloseGroup(bool last_of_frame, Timestamp now) {
   group_.reset();
 }
 
+// A path that has not carried media for this long counts as idle, and its
+// probe padding may use the whole bucket.
+constexpr int64_t kProbeIdleMediaGapMs = 50;
+
 void PathScheduler::Refill(Timestamp now) {
   for (PathSlot& slot : slots_) {
     const int64_t elapsed =
@@ -445,6 +449,7 @@ bool PathScheduler::Emit(PathSlot& slot, QueuedPacket& packet, Timestamp now) {
   }
   const size_t wire_bytes = packet.data.size() + kPathFrameHeaderSize;
   slot.credits -= wire_bytes;
+  slot.last_media_ms = now.ms();
   // A path with a full bucket may take one larger packet and go into debt
   // (`PickSlot`). That burst is the only legitimate way a shaped path can
   // exceed its rate - here it is counted, per path and in total, so the
@@ -595,7 +600,12 @@ Timestamp PathScheduler::Pump(Timestamp now) {
     }
     probing = true;
     const size_t padding_bytes = config_.padding_packet_bytes;
-    while (slot.credits - slot.bucket / 2.0 >=
+    const double reserved =
+        slot.last_media_ms >= 0 &&
+                now.ms() - slot.last_media_ms <= kProbeIdleMediaGapMs
+            ? slot.bucket / 2.0
+            : 0.0;
+    while (slot.credits - reserved >=
            static_cast<double>(padding_bytes + kPathFrameHeaderSize)) {
       // Probe padding is exempt from the aggregate media cap: a capacity
       // probe exists to push past the current estimate, and the cap is

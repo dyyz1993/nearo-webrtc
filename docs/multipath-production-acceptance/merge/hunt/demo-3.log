@@ -1,0 +1,36 @@
+ENV: OK (load1 0.39)
+running for 35s (receiver=1317609 sender=1317614) ...
+
+=== nearo demo summary (/tmp/nearo-demo) ===
+session            : demo
+sender lease       : True  receiver lease: True
+sender policy      : 720p @ 50 fps (frames encoded 1980)
+receiver display   : 1870 frames, decoded 1870, dropped 54, freezes 0
+display fps [10 s+]: mean 60.1, min 35.0, max 71.9 over 22 s
+measured RTT       : 216-323 ms
+wire loss          : 0.14-0.23 (mean 0.19)
+paths used         : 10 of 10 leased
+per path contribution of received bytes:
+  relay-40003:  19.7%  (12.6 MB rx, rtt 222 ms, loss 23.4%)
+  relay-40001:  14.8%  (9.5 MB rx, rtt 271 ms, loss 20.0%)
+  relay-40000:  12.8%  (8.2 MB rx, rtt 225 ms, loss 18.1%)
+  relay-40006:  11.0%  (7.1 MB rx, rtt 217 ms, loss 17.8%)
+  relay-40007:   8.0%  (5.2 MB rx, rtt 276 ms, loss 22.2%)
+  relay-40002:   7.1%  (4.6 MB rx, rtt 323 ms, loss 15.7%)
+  relay-40004:   6.9%  (4.4 MB rx, rtt 267 ms, loss 20.5%)
+  relay-40005:   6.8%  (4.4 MB rx, rtt 319 ms, loss 18.5%)
+  relay-40008:   6.6%  (4.2 MB rx, rtt 322 ms, loss 13.8%)
+  relay-40009:   6.2%  (4.0 MB rx, rtt 216 ms, loss 22.2%)
+estimate counters : backoffs_hard=93, backoffs_soft=23, blackout_holds=50, cap_writes_saturated=154, demand_cap_waits=22, dissolves=6, group_probes_failed=24, group_probes_unissued=7, probe_burst_exemptions=278
+
+per resolution phase:
+  resolution  from_s   to_s  dur_s  enc_fps  disp_fps  usable_median_kbps
+        720p  230715.9  230718.6    2.7     24.0      16.7                6503
+       1080p  230718.7  230720.2    1.5     48.0      47.4               35885
+       1440p  230720.3  230728.8    8.4     61.2      53.8               45438
+       1080p  230728.9  230736.4    7.5     62.0      62.9               31545
+        720p  230736.5  230750.8   14.3     58.3      61.4               15566
+note: display/encoded 93.7% < 95%
+note: usable fell to 0.41 of its median (collapse)
+VERDICT: PASS
+reports: /tmp/nearo-demo/receiver.json /tmp/nearo-demo/sender.json

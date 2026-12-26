@@ -1450,10 +1450,16 @@ TEST(QualityPolicyTest, The720pStepCapsTheBitrate) {
 TEST(QualityControllerTest, FpsWalksDownOneRungPerUpdateAndBackUpOnDwell) {
   QualityControllerConfig config;
   config.start_fps = 60;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  config.fps_protected_resolution_confirm_ms = 0;
+  config.fps_up_window_ms = 200;
+  config.fps_up_confirm_windows = 1;
   QualityController controller(config);
 
-  // Starved: 720p, and the fps ladder steps 60 -> 50 -> 40 -> 30 -> 25 -> 20
-  // one rung per update.
+  // Starved: the first update takes the resolution to its floor (the
+  // budget is under the 1080p margin by far) and the fps ladder steps
+  // 60 -> 50 -> 40 -> 30 -> 25 -> 20 one rung per update.
   const int starved_update_ms = 100;
   for (int fps = 50; fps >= 20; fps -= (fps > 30 ? 10 : 5)) {
     controller.Update(1000, 0,
@@ -1465,20 +1471,778 @@ TEST(QualityControllerTest, FpsWalksDownOneRungPerUpdateAndBackUpOnDwell) {
   controller.Update(1000, 0, Timestamp::Millis(5000));
   EXPECT_EQ(controller.target().fps, 20);
 
-  // A rich budget: the rungs come back, but only after the dwell.
-  controller.Update(100000, 0, Timestamp::Millis(5100));
+  // A rich budget: the rungs come back, one per filled surplus window.
+  // 40000 usable is a 32000 media budget - over 1.1x of every 720p rung's
+  // need up to 60 fps, but not of the 4k one.
+  controller.Update(40000, 0, Timestamp::Millis(5100));
   EXPECT_EQ(controller.target().fps, 20);
-  controller.Update(100000, 0, Timestamp::Millis(5300));
+  controller.Update(40000, 0, Timestamp::Millis(5300));
   EXPECT_EQ(controller.target().fps, 25);
-  controller.Update(100000, 0, Timestamp::Millis(5500));
+  controller.Update(40000, 0, Timestamp::Millis(5500));
   EXPECT_EQ(controller.target().fps, 30);
-  controller.Update(100000, 0, Timestamp::Millis(5700));
+  controller.Update(40000, 0, Timestamp::Millis(5700));
   EXPECT_EQ(controller.target().fps, 40);
-  controller.Update(100000, 0, Timestamp::Millis(5900));
+  controller.Update(40000, 0, Timestamp::Millis(5900));
   EXPECT_EQ(controller.target().fps, 50);
-  controller.Update(100000, 0, Timestamp::Millis(6100));
+  controller.Update(40000, 0, Timestamp::Millis(6100));
   EXPECT_EQ(controller.target().fps, 60);
-  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+  // Even a 40000 kbps budget cannot take the 4k step at a 60 fps start:
+  // the transmitted peak of 40 Mbps prices the 4k media budget at 32000,
+  // and 4k at 60 fps needs 50000. The stream holds 1440p at the full 60.
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+}
+
+// The regression this guards against: a 60 fps session upgrades the
+// resolution to a step the budget carries only at a lower framerate, and
+// the fps ladder walks down with no bandwidth problem to show for it. The
+// step up has to pay for the start framerate, and after the upgrade the
+// framerate holds.
+TEST(QualityControllerTest, ResolutionUpgradeNeverCostsFramerate) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+
+  // 24000 kbps of usable, no overhead: a media budget of 19200. That is
+  // above the 1440p threshold (12000) - the old policy upgraded to 1440p -
+  // but 1440p at 60 fps needs 24000, so the step waits and the session
+  // stays at 1080p@60.
+  controller.Update(24000, 0, Timestamp::Millis(0));
+  controller.Update(24000, 0, Timestamp::Millis(200));
+  controller.Update(24000, 0, Timestamp::Millis(400));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_EQ(controller.target().fps, 60);
+
+  // The same budget far above the 4k threshold, at a bandwidth the
+  // transmitted peak caps: the 4k step still waits, at any dwell.
+  QualityController rich(config);
+  rich.Update(100000, 0, Timestamp::Millis(0));
+  rich.Update(100000, 0, Timestamp::Millis(200));
+  rich.Update(100000, 0, Timestamp::Millis(400));
+  EXPECT_EQ(rich.target().resolution, VideoResolution::k1440p);
+  EXPECT_EQ(rich.target().fps, 60);
+
+  // A budget that does pay for the next step at 60 fps takes it, and the
+  // framerate stays: 40000 usable is a 32000 media budget, 1440p@60 needs
+  // 24000.
+  QualityController affordable(config);
+  affordable.Update(40000, 0, Timestamp::Millis(0));
+  affordable.Update(40000, 0, Timestamp::Millis(200));
+  affordable.Update(40000, 0, Timestamp::Millis(400));
+  EXPECT_EQ(affordable.target().resolution, VideoResolution::k1440p);
+  EXPECT_EQ(affordable.target().fps, 60);
+}
+
+// A budget below the next step's need at the start framerate parks the
+// stream on the step below, at the full framerate, instead of taking the
+// step and giving the framerate away.
+TEST(QualityControllerTest, StaysBelowWhenTheStepCannotPayTheStartFps) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  config.fps_protected_resolution_confirm_ms = 0;
+  QualityController controller(config);
+  // 26000 usable, a 20800 budget: 1440p is above its threshold but 1440p
+  // at 60 fps needs 24000. The stream holds 1080p@60 (1080p@60 needs 9000).
+  controller.Update(26000, 0, Timestamp::Millis(0));
+  controller.Update(26000, 0, Timestamp::Millis(200));
+  controller.Update(26000, 0, Timestamp::Millis(400));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_EQ(controller.target().fps, 60);
+  EXPECT_EQ(controller.bandwidth_limited(), true);
+  // A real famine prices the resolution first while the framerate is
+  // above the protected floor: 6000 usable is a 4800 budget, under the
+  // 1080p@60 margin (7200) - the fps protection gives up the 1080p rung
+  // and keeps the 60.
+  controller.Update(6000, 0, Timestamp::Millis(1000));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.target().fps, 60);
+  ASSERT_FALSE(controller.changes().empty());
+  EXPECT_EQ(controller.changes().back().reason,
+            QualityChangeReason::kFpsProtection);
+  // With the resolution at its floor, the next famine update takes the
+  // framerate: a deeper famine (4000 usable is a 3200 budget, under the
+  // 720p@60 margin of 4800 - the 6000 usable one converges to 4800 from
+  // above and never crosses) sheds the rung.
+  controller.Update(4000, 0, Timestamp::Millis(2000));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.target().fps, 50);
+}
+
+// Every rung the ladder gives up or climbs is recorded with the budget
+// that decided it: a downgrade is invisible on the wire, so the report
+// carries the reason.
+// A probe swing that pushes the budget under the rung's margin for less
+// than the down dwell must not start an encoder restart: the bitrate
+// follows the budget immediately, the rung only goes when the famine
+// outlasts the swing.
+TEST(QualityControllerTest, FpsDownStepWaitsForTheDownDwell) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  // Settle at 1080p@60: 11250 usable, a 9000 budget, exactly the
+  // 1080p@60 need (and below the 1440p threshold, so no step up waits).
+  controller.Update(11250, 0, Timestamp::Millis(0));
+  controller.Update(11250, 0, Timestamp::Millis(100));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_EQ(controller.target().fps, 60);
+  // A dip under the fps margin but above the 1080p rung's own margin
+  // (3600) - a probe swing the resolution survives - whose filtered
+  // budget stays under the margin for less than the 250 ms dwell: no rung
+  // moves. (The budget is the ~200 ms filtered one; a 40 ms dip at 6000
+  // usable keeps the filter under 7200 for about 150 ms.)
+  controller.Update(6000, 0, Timestamp::Millis(200));
+  controller.Update(6000, 0, Timestamp::Millis(240));
+  controller.Update(11250, 0, Timestamp::Millis(300));
+  controller.Update(11250, 0, Timestamp::Millis(400));
+  EXPECT_EQ(controller.target().fps, 60);
+  // A famine that outlasts the dwell starts the confirms: at 1651 the
+  // dwell (250 ms) is outlived but neither the fps confirm (dwell + 500)
+  // nor the fps protection's own longer one has run, so no rung moves.
+  controller.Update(6000, 0, Timestamp::Millis(1400));
+  controller.Update(6000, 0, Timestamp::Millis(1450));
+  controller.Update(6000, 0, Timestamp::Millis(1651));
+  EXPECT_EQ(controller.target().fps, 60);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  controller.Update(6000, 0, Timestamp::Millis(2000));
+  EXPECT_EQ(controller.target().fps, 60)
+      << "the fps confirm is dwell + 500, which ends at 2150";
+  // At 3450 the fps protection's confirm (dwell + 1750) is outlived: the
+  // 1080p rung goes, the 60 stays.
+  controller.Update(6000, 0, Timestamp::Millis(3450));
+  ASSERT_EQ(controller.changes().size(), 1u);
+  EXPECT_EQ(controller.changes().back().from, VideoResolution::k1080p);
+  EXPECT_EQ(controller.changes().back().to, VideoResolution::k720p);
+  EXPECT_EQ(controller.changes().back().reason,
+            QualityChangeReason::kFpsProtection);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.target().fps, 60);
+}
+
+TEST(QualityControllerTest, FpsChangesAreRecorded) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  config.fps_protected_resolution_confirm_ms = 0;
+  config.fps_up_window_ms = 200;
+  config.fps_up_confirm_windows = 1;
+  QualityController controller(config);
+  // Walk down: 3750 usable is the 720p@30 budget, from a 60 fps start.
+  controller.Update(3750, 0, Timestamp::Millis(0));
+  controller.Update(3750, 0, Timestamp::Millis(100));
+  controller.Update(3750, 0, Timestamp::Millis(200));
+  EXPECT_EQ(controller.target().fps, 30);
+  ASSERT_FALSE(controller.fps_changes().empty());
+  for (const FpsChange& change : controller.fps_changes()) {
+    EXPECT_LT(change.to, change.from);
+    EXPECT_EQ(change.budget_kbps, 3000);
+    // Every recorded rung carries the numbers the decision compared.
+    EXPECT_EQ(change.need_kbps, FpsNeedKbps(VideoResolution::k720p,
+                                            change.from));
+    EXPECT_EQ(change.overhead_kbps, 0);
+    EXPECT_EQ(change.reason, FpsChangeReason::kFamine);
+  }
+  const size_t down_count = controller.fps_changes().size();
+  // Walk back up, one rung per filled surplus window: 9000 usable is a
+  // 7200 budget, over 1.1x of the 720p@60 need (6600).
+  controller.Update(9000, 0, Timestamp::Millis(5000));
+  controller.Update(9000, 0, Timestamp::Millis(5200));
+  controller.Update(9000, 0, Timestamp::Millis(5400));
+  controller.Update(9000, 0, Timestamp::Millis(5600));
+  controller.Update(9000, 0, Timestamp::Millis(5800));
+  controller.Update(9000, 0, Timestamp::Millis(6000));
+  EXPECT_EQ(controller.target().fps, 60);
+  ASSERT_GT(controller.fps_changes().size(), down_count);
+  for (size_t i = down_count; i < controller.fps_changes().size(); ++i) {
+    EXPECT_GT(controller.fps_changes()[i].to,
+              controller.fps_changes()[i].from);
+    EXPECT_LE(controller.fps_changes()[i].to, 60);
+    EXPECT_EQ(controller.fps_changes()[i].reason, FpsChangeReason::kSurplus);
+    EXPECT_EQ(controller.fps_changes()[i].need_kbps,
+              FpsNeedKbps(VideoResolution::k720p,
+                          controller.fps_changes()[i].to));
+  }
+}
+
+// The climb needs three consecutive 500 ms windows of surplus: 1.5 s of
+// it moves one rung, anything shorter moves nothing - an estimate swing
+// across the rung's need lasts well under a second, and every swing
+// bought climb used to be paid back on the way down.
+TEST(QualityControllerTest, FpsUpStepNeedsConsecutiveSurplusWindows) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  // Off so the famine below walks the framerate, not the resolution.
+  config.fps_hold_floor = 0;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  QualityController controller(config);
+  // Settle at 1080p@50: 8000 usable is a 6400 budget, under the 60 rung's
+  // margin (7200) but above the 50 rung's (4000).
+  controller.Update(8000, 0, Timestamp::Millis(0));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_EQ(controller.target().fps, 50);
+
+  // Surplus from here on: 14000 usable is a 11200 budget, over 1.1x of
+  // the 60 rung's need (9900). 1400 ms of it fills two windows and part
+  // of the third - no rung.
+  for (int64_t t = 1000; t <= 2400; t += 100) {
+    controller.Update(14000, 0, Timestamp::Millis(t));
+    ASSERT_EQ(controller.target().fps, 50) << "t=" << t;
+  }
+  // The third window fills at 2500: one rung.
+  controller.Update(14000, 0, Timestamp::Millis(2500));
+  EXPECT_EQ(controller.target().fps, 60);
+  ASSERT_EQ(controller.fps_changes().size(), 2u);  // the settle + the climb
+  EXPECT_EQ(controller.fps_changes().back().reason, FpsChangeReason::kSurplus);
+  EXPECT_GT(controller.fps_changes().back().budget_kbps, 0);
+  EXPECT_EQ(controller.fps_changes().back().need_kbps,
+            FpsNeedKbps(VideoResolution::k1080p, 60));
+}
+
+// One update without the surplus restarts the count from zero: the rung
+// waits for three whole windows again.
+TEST(QualityControllerTest, FpsUpWindowsRestartOnADip) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_hold_floor = 0;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  QualityController controller(config);
+  controller.Update(8000, 0, Timestamp::Millis(0));
+  EXPECT_EQ(controller.target().fps, 50);
+
+  // 900 ms of surplus (two windows' worth and a bit), then one dip.
+  for (int64_t t = 1000; t <= 1900; t += 100) {
+    controller.Update(14000, 0, Timestamp::Millis(t));
+  }
+  controller.Update(8000, 0, Timestamp::Millis(2000));
+  EXPECT_EQ(controller.target().fps, 50);
+  // Surplus again from 2100: the full 1500 ms is owed from scratch.
+  for (int64_t t = 2100; t <= 3500; t += 100) {
+    controller.Update(14000, 0, Timestamp::Millis(t));
+    ASSERT_EQ(controller.target().fps, 50) << "t=" << t;
+  }
+  controller.Update(14000, 0, Timestamp::Millis(3600));
+  EXPECT_EQ(controller.target().fps, 60);
+}
+
+// A budget at the rung's need but under the surplus margin never climbs:
+// the margin is what the windows are asked for.
+TEST(QualityControllerTest, FpsUpStepNeedsTheSurplusMargin) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_hold_floor = 0;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  QualityController controller(config);
+  controller.Update(8000, 0, Timestamp::Millis(0));
+  EXPECT_EQ(controller.target().fps, 50);
+
+  // 11250 usable is a 9000 budget - exactly the 1080p@60 need, under the
+  // 1.1x margin. Three seconds of it move nothing beyond the settle rung
+  // the test started with.
+  for (int64_t t = 1000; t <= 4000; t += 200) {
+    controller.Update(11250, 0, Timestamp::Millis(t));
+    ASSERT_EQ(controller.target().fps, 50) << "t=" << t;
+  }
+  ASSERT_EQ(controller.fps_changes().size(), 1u);
+  EXPECT_EQ(controller.fps_changes()[0].reason, FpsChangeReason::kFamine);
+}
+
+// The confirm on top of the dwell: the first rung of a famine waits
+// dwell + confirm (750 ms here), the next ones only the dwell - the
+// famine is latched until the budget holds above the margin again.
+TEST(QualityControllerTest, FpsDownStepWaitsForTheConfirm) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_hold_floor = 0;
+  QualityController controller(config);
+  // Settle at 1080p@60: 11250 usable is a 9000 budget, exactly the rung's
+  // need and above its margin.
+  controller.Update(11250, 0, Timestamp::Millis(0));
+  controller.Update(11250, 0, Timestamp::Millis(200));
+  EXPECT_EQ(controller.target().fps, 60);
+
+  // The famine starts at 1000: the first rung goes at 1750 (750 ms of
+  // famine), the second 250 ms later (latched). 5000 usable keeps the
+  // filter above the resolution's own margin, so only fps rungs move.
+  controller.Update(5000, 0, Timestamp::Millis(1000));
+  controller.Update(5000, 0, Timestamp::Millis(1749));
+  EXPECT_EQ(controller.target().fps, 60);
+  controller.Update(5000, 0, Timestamp::Millis(1750));
+  EXPECT_EQ(controller.target().fps, 50);
+  ASSERT_EQ(controller.fps_changes().size(), 1u);
+  EXPECT_EQ(controller.fps_changes().back().reason, FpsChangeReason::kFamine);
+  EXPECT_GT(controller.fps_changes().back().budget_kbps, 0);
+  EXPECT_EQ(controller.fps_changes().back().need_kbps,
+            FpsNeedKbps(VideoResolution::k1080p, 60));
+  controller.Update(5000, 0, Timestamp::Millis(1999));
+  EXPECT_EQ(controller.target().fps, 50);
+  controller.Update(5000, 0, Timestamp::Millis(2000));
+  EXPECT_EQ(controller.target().fps, 40);
+  EXPECT_EQ(controller.fps_changes().back().reason, FpsChangeReason::kFamine);
+}
+
+// Before the media flows the usable bandwidth is not a measurement: the
+// fps ladder holds its rung and its timers, however long the zeros last.
+TEST(QualityControllerTest, FpsLadderHoldsUntilMediaIsReady) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  config.fps_protected_resolution_confirm_ms = 0;
+  QualityController controller(config);
+  for (int64_t t = 0; t <= 3000; t += 500) {
+    controller.Update(1000, 0, Timestamp::Millis(t), std::nullopt,
+                      /*fps_ladder_ready=*/false);
+    EXPECT_EQ(controller.target().fps, 60) << "t=" << t;
+    EXPECT_TRUE(controller.fps_changes().empty()) << "t=" << t;
+  }
+  // The resolution ladder still ran (its evidence is the resolution
+  // margin, which a zero budget is under); the first ready update moves
+  // the framerate, one rung.
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  controller.Update(1000, 0, Timestamp::Millis(3500), std::nullopt,
+                    /*fps_ladder_ready=*/true);
+  EXPECT_EQ(controller.target().fps, 50);
+  ASSERT_EQ(controller.fps_changes().size(), 1u);
+}
+
+// The fps protection's evidence trail: a famine above the floor gives up
+// resolution rungs, and each is recorded with its reason - the budget
+// down step from the resolution's own margin, the protection step, and
+// the famine step the framerate finally pays with.
+TEST(QualityControllerTest, FpsChangeCarriesItsEvidence) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  config.fps_hold_floor = 0;
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  QualityController controller(config);
+  // A famine priced with overhead: 5000 usable minus 1000 of parity and
+  // retransmission is a 3200 budget. The first update drops the
+  // resolution to its floor and sheds a rung; the rung's record carries
+  // the budget it read, the need it gave up and the overhead the budget
+  // was priced against.
+  controller.Update(5000, 1000, Timestamp::Millis(0));
+  ASSERT_EQ(controller.fps_changes().size(), 1u);
+  const FpsChange& famine = controller.fps_changes()[0];
+  EXPECT_EQ(famine.reason, FpsChangeReason::kFamine);
+  EXPECT_EQ(famine.budget_kbps, 3200);
+  EXPECT_EQ(famine.need_kbps, FpsNeedKbps(VideoResolution::k720p, 60));
+  EXPECT_EQ(famine.overhead_kbps, 1000);
+
+  // A collapse: climb to 1440p on a rich budget, then crash so deep that
+  // the fps rung goes under the resolution's own margin in the same
+  // update the resolution shed (1440p -> 1080p): the fps record says
+  // kCollapse.
+  for (int64_t t = 500; t <= 1000; t += 100) {
+    controller.Update(40000, 0, Timestamp::Millis(t));
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  controller.Update(2000, 0, Timestamp::Millis(2000));
+  ASSERT_GE(controller.fps_changes().size(), 2u);
+  EXPECT_EQ(controller.fps_changes().back().reason,
+            FpsChangeReason::kCollapse);
+  EXPECT_GT(controller.fps_changes().back().budget_kbps, 0);
+  EXPECT_EQ(controller.changes().back().reason,
+            QualityChangeReason::kBudgetDown);
+
+  // And a surplus: recover, hold the windows, climb - the record names
+  // the rung taken.
+  for (int64_t t = 3000; t <= 5000; t += 100) {
+    controller.Update(40000, 0, Timestamp::Millis(t));
+  }
+  ASSERT_GE(controller.fps_changes().size(), 3u);
+  const FpsChange& climb = controller.fps_changes().back();
+  EXPECT_EQ(climb.reason, FpsChangeReason::kSurplus);
+  EXPECT_GT(climb.to, climb.from);
+  EXPECT_GT(climb.need_kbps, 0);
+}
+
+// The order the product gives way above the floor: famine at 1440p@60
+// first gives up resolution rungs (one confirm each), the framerate
+// stays at 60 until the resolution is at its floor.
+TEST(QualityControllerTest, FamineGivesUpResolutionBeforeTheProtectedFramerate) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  // Climb to 1440p: 40000 usable is a 32000 budget, over the 1440p@60
+  // need (24000).
+  controller.Update(40000, 0, Timestamp::Millis(0));
+  controller.Update(40000, 0, Timestamp::Millis(200));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  EXPECT_EQ(controller.target().fps, 60);
+  ASSERT_EQ(controller.changes().size(), 1u);
+  EXPECT_EQ(controller.changes()[0].reason, QualityChangeReason::kBudgetUp);
+
+  // Famine from 1000 on, fed every 100 ms so the confirms run on the
+  // design timings: 5000 usable is a 4000 budget - under the 1440p
+  // resolution margin, so the resolution sheds to 1080p at once (its own
+  // immediate rule), but above the 1080p one, so nothing fires twice.
+  controller.Update(5000, 0, Timestamp::Millis(1000));
+  ASSERT_EQ(controller.changes().size(), 2u);
+  EXPECT_EQ(controller.changes()[1].from, VideoResolution::k1440p);
+  EXPECT_EQ(controller.changes()[1].to, VideoResolution::k1080p);
+  EXPECT_EQ(controller.changes()[1].reason, QualityChangeReason::kBudgetDown);
+  for (int64_t t = 1100; t <= 3000; t += 100) {
+    controller.Update(5000, 0, Timestamp::Millis(t));
+    ASSERT_EQ(controller.target().fps, 60) << "t=" << t;
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+  }
+  // The fps protection's confirm (dwell 250 + 1750, from the famine
+  // start at 1000) is out at 3100: the 1080p rung goes, the 60 keeps.
+  controller.Update(5000, 0, Timestamp::Millis(3100));
+  ASSERT_EQ(controller.changes().size(), 3u);
+  EXPECT_EQ(controller.changes()[2].from, VideoResolution::k1080p);
+  EXPECT_EQ(controller.changes()[2].to, VideoResolution::k720p);
+  EXPECT_EQ(controller.changes()[2].reason,
+            QualityChangeReason::kFpsProtection);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.target().fps, 60);
+  // At the floor resolution the latched famine finally takes the
+  // framerate, the next update.
+  controller.Update(5000, 0, Timestamp::Millis(3200));
+  EXPECT_EQ(controller.target().fps, 50);
+  ASSERT_EQ(controller.fps_changes().size(), 1u);
+  EXPECT_EQ(controller.fps_changes()[0].reason, FpsChangeReason::kFamine);
+  EXPECT_GT(controller.fps_changes()[0].budget_kbps, 0);
+  EXPECT_GT(controller.fps_changes()[0].need_kbps, 0);
+}
+
+// The rung the protection gave up stays unclimbed for the reclaim hold:
+// the swing that follows the famine would otherwise price it straight
+// back into the next one.
+TEST(QualityControllerTest, ProtectedRungIsNotRetakenBeforeTheReclaimHold) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  controller.Update(40000, 0, Timestamp::Millis(0));
+  controller.Update(40000, 0, Timestamp::Millis(200));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+
+  // The famine of the previous test: the protection gives 1440p then
+  // 1080p up (immediate rule, then the confirm) and holds the rung for
+  // 10 s from 3100.
+  controller.Update(5000, 0, Timestamp::Millis(1000));
+  for (int64_t t = 1100; t <= 3000; t += 100) {
+    controller.Update(5000, 0, Timestamp::Millis(t));
+  }
+  controller.Update(5000, 0, Timestamp::Millis(3100));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  controller.Update(5000, 0, Timestamp::Millis(3200));
+  EXPECT_EQ(controller.target().fps, 50);
+
+  // Rich again from 4000, fed every 100 ms: the framerate climbs back
+  // after its own surplus windows, the resolution stays at its floor
+  // until the hold ends at 13100.
+  for (int64_t t = 4000; t <= 12000; t += 100) {
+    controller.Update(40000, 0, Timestamp::Millis(t));
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k720p)
+        << "t=" << t;
+  }
+  EXPECT_EQ(controller.target().fps, 60);
+  // The hold is over at 13100; the ladder climbs one rung per dwell:
+  // 1080p at 13300 and 1440p at 13500. The 4k step stays out of reach:
+  // the transmitted peak of 40 Mbps prices the 4k@60 media budget at
+  // 32000, under its 50000 need.
+  controller.Update(40000, 0, Timestamp::Millis(13100));
+  controller.Update(40000, 0, Timestamp::Millis(13300));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  controller.Update(40000, 0, Timestamp::Millis(13500));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+}
+
+// The carried frame rate bar (M6-3): delivered evidence only ever steps
+// the ladder down, one dwell to the first step and one settle per step
+// after, through 1440p -> 1080p -> 720p and then the fps rungs.
+TEST(QualityControllerTest, RealizedFrameRateOnlyEverStepsDown) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  // 50000 usable is a 40000 budget: it pays 1440p@60 (24000) and cannot
+  // pay the 4k step at the transmitted peak (32000 < 50000), so the
+  // ladder parks at 1440p.
+  controller.Update(50000, 0, Timestamp::Millis(0), std::nullopt, true, 40);
+  controller.Update(50000, 0, Timestamp::Millis(200), std::nullopt, true, 40);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  ASSERT_EQ(controller.target().fps, 60);
+
+  // The wire only ever showed 40 fps. The climb to 1440p at 200 is a
+  // rung move itself - its own encoder restart reads as a low rate, so
+  // the carried bar settles until 2200 and its dwell starts at 2300.
+  // The low rate was already held when the settle ended, so the first
+  // step lands at 2200 (settle end), then one per settle (2000 ms):
+  // 1440p, 1080p, 720p, fps 50, fps 40 - where the delivered 40 meets
+  // the 40 rung's own bar (34) and the ladder stops.
+  struct Step {
+    int64_t at_ms;
+    VideoResolution res;
+    int fps;
+  };
+  const Step step_table[] = {{2200, VideoResolution::k1080p, 60},
+                             {4200, VideoResolution::k720p, 60},
+                             {6200, VideoResolution::k720p, 50},
+                             {8200, VideoResolution::k720p, 40}};
+  const std::vector<Step> pending(std::begin(step_table),
+                                  std::end(step_table));
+  Step current{0, VideoResolution::k1440p, 60};
+  auto expected = pending;
+  int64_t t = 200;
+  while (t <= 8400) {
+    t += 100;
+    controller.Update(50000, 0, Timestamp::Millis(t), std::nullopt, true, 40);
+    if (!expected.empty() && t >= expected.front().at_ms) {
+      current = expected.front();
+      expected.erase(expected.begin());
+    }
+    // At its step time and after, the rung the ladder is at - before it,
+    // the rung it came from. Past the last step nothing moves either,
+    // however rich the budget stays.
+    EXPECT_EQ(controller.target().resolution, current.res) << "t=" << t;
+    EXPECT_EQ(controller.target().fps, current.fps) << "t=" << t;
+  }
+  ASSERT_EQ(controller.changes().size(), 3u);
+  EXPECT_EQ(controller.changes()[0].reason, QualityChangeReason::kBudgetUp);
+  EXPECT_EQ(controller.changes()[1].reason, QualityChangeReason::kCarried);
+  EXPECT_EQ(controller.changes()[2].reason, QualityChangeReason::kCarried);
+  ASSERT_EQ(controller.fps_changes().size(), 2u);
+  EXPECT_EQ(controller.fps_changes()[0].reason, FpsChangeReason::kCarried);
+  EXPECT_EQ(controller.fps_changes()[1].reason, FpsChangeReason::kCarried);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.target().fps, 40);
+}
+
+TEST(QualityControllerTest, RealizedRateNeedsTheDwellAndTheSettle) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  // The warm-up delivers 60: the carried bar never arms, so the low
+  // rate's dwell starts fresh when it begins.
+  controller.Update(50000, 0, Timestamp::Millis(0), std::nullopt, true, 60);
+  controller.Update(50000, 0, Timestamp::Millis(200), std::nullopt, true, 60);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  // The climb's own settle runs to 2200. 900 ms of low delivered rate
+  // after it (2300..3200) is under the dwell: nothing moves.
+  for (int64_t t = 2300; t <= 3200; t += 100) {
+    controller.Update(50000, 0, Timestamp::Millis(t), std::nullopt, true, 40);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p)
+        << "t=" << t;
+    ASSERT_EQ(controller.target().fps, 60) << "t=" << t;
+  }
+  // The dwell is out at 3300: the first step.
+  controller.Update(50000, 0, Timestamp::Millis(3300), std::nullopt, true, 40);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  // The settle holds the bar off for 2000 ms: no second step inside it,
+  // whatever the delivered rate reads.
+  for (int64_t t = 3400; t <= 5200; t += 100) {
+    controller.Update(50000, 0, Timestamp::Millis(t), std::nullopt, true, 40);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+  }
+  controller.Update(50000, 0, Timestamp::Millis(5300), std::nullopt, true, 40);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+}
+
+TEST(QualityControllerTest, RealizedRateNeverBlocksAClimbAfterItsReclaim) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  // The rung backoff off: this pins the reclaim gate of the carried step
+  // alone (the rung ban is `HealthOrCarriedDowngradeBarsTheRung`).
+  config.rung_backoff_ms = 0;
+  QualityController controller(config);
+  controller.Update(50000, 0, Timestamp::Millis(0), std::nullopt, true, 60);
+  controller.Update(50000, 0, Timestamp::Millis(200), std::nullopt, true, 60);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  // Low delivered 2300..3300 (dwell): the carried step at 3300,
+  // 1440p -> 1080p, reclaim to 13300.
+  for (int64_t t = 2300; t <= 3200; t += 100) {
+    controller.Update(50000, 0, Timestamp::Millis(t), std::nullopt, true, 40);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p)
+        << "t=" << t;
+  }
+  controller.Update(50000, 0, Timestamp::Millis(3300), std::nullopt, true, 40);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  // The wire recovers; the rung still does not come back inside the
+  // reclaim, however rich the budget.
+  for (int64_t t = 3400; t <= 13400; t += 100) {
+    controller.Update(50000, 0, Timestamp::Millis(t), std::nullopt, true, 60);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+  }
+  // The reclaim is over at 13300: one dwell later the climb runs.
+  controller.Update(50000, 0, Timestamp::Millis(13600), std::nullopt, true, 60);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+}
+
+// A rung a health downgrade gave up stays unclimbed 30 s; the next
+// downgrade of the same rung doubles it to 60 s. The ban rides the same
+// display-first switch as the protection, so a 30 fps session - the
+// calibration world - is never barred.
+TEST(QualityControllerTest, HealthOrCarriedDowngradeBarsTheRung) {
+  const ReceiveHealthInput sick = [] {
+    ReceiveHealthInput h;
+    h.decode_ratio = 0.2;
+    h.window_frames = 100;
+    h.health_share = 1.0;
+    return h;
+  }();
+  const ReceiveHealthInput healthy = [] {
+    ReceiveHealthInput h;
+    h.decode_ratio = 1.0;
+    h.window_frames = 100;
+    h.health_share = 1.0;
+    return h;
+  }();
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  controller.Update(40000, 0, Timestamp::Millis(0));
+  controller.Update(40000, 0, Timestamp::Millis(200));
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  // Health downgrade at 1500 (500 ms dwell): 1440p -> 1080p, strike 1.
+  for (int64_t t = 1000; t <= 1500; t += 100) {
+    controller.Update(40000, 0, Timestamp::Millis(t), sick);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  // Healthy: the hold clears after the 8 s recovery dwell, and the
+  // budget pays - but the rung is out until 31500 (strike 1: 30 s from
+  // the downgrade at 1500).
+  for (int64_t t = 1600; t <= 10000; t += 100) {
+    controller.Update(40000, 0, Timestamp::Millis(t), healthy);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+  }
+  for (int64_t t = 10100; t <= 31400; t += 1000) {
+    controller.Update(40000, 0, Timestamp::Millis(t), healthy);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+  }
+  controller.Update(40000, 0, Timestamp::Millis(31500), healthy);
+  controller.Update(40000, 0, Timestamp::Millis(31700), healthy);
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  // The second downgrade of the same rung doubles the ban: strike 2 is
+  // 60 s from 31700 - out until 91700, however healthy the recovery.
+  for (int64_t t = 31800; t <= 32300; t += 100) {
+    controller.Update(40000, 0, Timestamp::Millis(t), sick);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  for (int64_t t = 32400; t <= 42000; t += 1000) {
+    controller.Update(40000, 0, Timestamp::Millis(t), healthy);
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+  }
+  EXPECT_GT(controller.rung_backoff_remaining_ms(VideoResolution::k1440p,
+                                                 Timestamp::Millis(42000)),
+            0);
+  EXPECT_EQ(controller.rung_backoff_remaining_ms(VideoResolution::k1080p,
+                                                 Timestamp::Millis(42000)),
+            0);
+}
+
+TEST(QualityControllerTest, CarriedChangeCarriesItsEvidence) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  controller.Update(50000, 0, Timestamp::Millis(0), std::nullopt, true);
+  controller.Update(50000, 0, Timestamp::Millis(200), std::nullopt, true);
+  for (int64_t t = 300; t <= 9100; t += 100) {
+    controller.Update(50000, 0, Timestamp::Millis(t), std::nullopt, true, 40);
+  }
+  bool saw_carried_res = false;
+  for (const QualityChange& change : controller.changes()) {
+    if (change.reason == QualityChangeReason::kCarried) {
+      saw_carried_res = true;
+      EXPECT_GT(change.delivered_fps, 0);
+      EXPECT_GT(change.budget_kbps, 0);
+    } else {
+      EXPECT_EQ(change.delivered_fps, -1);
+    }
+  }
+  ASSERT_TRUE(saw_carried_res);
+  bool saw_carried_fps = false;
+  for (const FpsChange& change : controller.fps_changes()) {
+    if (change.reason == FpsChangeReason::kCarried) {
+      saw_carried_fps = true;
+      EXPECT_GT(change.delivered_fps, 0);
+      EXPECT_GT(change.budget_kbps, 0);
+      EXPECT_GT(change.need_kbps, 0);
+    } else {
+      EXPECT_EQ(change.delivered_fps, -1);
+    }
+  }
+  ASSERT_TRUE(saw_carried_fps);
+}
+
+TEST(QualityControllerTest, UnknownBudgetHoldsRungsAndTheFilter) {
+  QualityControllerConfig config;
+  config.start_fps = 60;
+  QualityController controller(config);
+  controller.Update(40000, 0, Timestamp::Millis(0));
+  controller.Update(40000, 0, Timestamp::Millis(200));
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  // A famine starts: 4000 budget is under the 1440p margin - the
+  // resolution goes at once, the protection confirm starts.
+  controller.Update(5000, 0, Timestamp::Millis(1000));
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  for (int64_t t = 1100; t <= 2000; t += 100) {
+    controller.Update(5000, 0, Timestamp::Millis(t));
+  }
+
+  // The path set blacks out: no budget evidence at all. The rung holds,
+  // the filter keeps its value, the bitrate follows the raw budget to
+  // the floor.
+  controller.Update(0, 0, Timestamp::Millis(2100), std::nullopt, true, -1,
+                    false);
+  EXPECT_TRUE(controller.blackout_hold());
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  EXPECT_EQ(controller.target().fps, 60);
+  EXPECT_NEAR(controller.filtered_budget_kbps(), 4000, 100);
+  EXPECT_EQ(controller.target().bitrate_kbps, 0);
+
+  // The paths are back: the famine timers start from zero, so the
+  // protection's confirm is not out at its pre-blackout deadline (3000)
+  // but a full dwell + confirm after the famine resumed (2200 + 250 +
+  // 1750 = 4200).
+  for (int64_t t = 2200; t <= 4100; t += 100) {
+    controller.Update(5000, 0, Timestamp::Millis(t));
+    ASSERT_FALSE(controller.blackout_hold()) << "t=" << t;
+    ASSERT_EQ(controller.target().resolution, VideoResolution::k1080p)
+        << "t=" << t;
+    ASSERT_EQ(controller.target().fps, 60) << "t=" << t;
+  }
+  controller.Update(5000, 0, Timestamp::Millis(4250));
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
+  EXPECT_EQ(controller.changes().back().reason,
+            QualityChangeReason::kFpsProtection);
+}
+
+// A session starting at or below the floor runs the old order: famine
+// sheds framerate rungs directly, the protection never fires.
+TEST(QualityControllerTest, FpsHoldFloorIsTheStartFramerateAtOrBelowFifty) {
+  // At 50 the famine sheds a rung directly (budget 3700 is under the 50
+  // rung's margin of 4000, above the resolution's own 3600 line), and at
+  // 30 it sheds the resolution and the rung in the same update - either
+  // way the protection never enters the story.
+  struct Case {
+    int start_fps;
+    int usable;
+  };
+  const Case cases[] = {{50, 4625}, {30, 2500}};
+  for (const Case& c : cases) {
+    QualityControllerConfig config;
+    config.start_fps = c.start_fps;
+    config.fps_down_dwell_ms = 0;
+    config.fps_down_confirm_ms = 0;
+    QualityController controller(config);
+    controller.Update(c.usable, 0, Timestamp::Millis(0));
+    EXPECT_LT(controller.target().fps, c.start_fps) << "start " << c.start_fps;
+    for (const QualityChange& change : controller.changes()) {
+      EXPECT_NE(change.reason, QualityChangeReason::kFpsProtection);
+    }
+  }
 }
 
 TEST(QualityControllerTest, ManualModeKeepsTheStartFramerate) {
@@ -1499,38 +2263,45 @@ TEST(QualityControllerTest, ManualModeKeepsTheStartFramerate) {
 TEST(QualityControllerTest, FpsDownStepWaitsForTheDownMargin) {
   QualityControllerConfig config;
   config.start_fps = 60;
+  // The margin band is what this test exercises; the dwell and the
+  // confirm have their own tests.
+  config.fps_down_dwell_ms = 0;
+  config.fps_down_confirm_ms = 0;
+  config.fps_protected_resolution_confirm_ms = 0;
+  config.fps_up_window_ms = 200;
+  config.fps_up_confirm_windows = 1;
   QualityController controller(config);
   // Settle at 720p@30: 3750 of usable budget minus no overhead is 3000 of
-  // media budget, exactly the 720p@30 need. The ladder comes down from the
-  // 60 start to meet it, one rung per update.
+  // media budget, exactly the 720p@30 need. The first update also drops
+  // the resolution to its floor (3000 is far under the 1080p margin);
+  // the rungs then come down from the 60 start one per update.
   controller.Update(3750, 0, Timestamp::Millis(0));
-  controller.Update(3750, 0, Timestamp::Millis(100));
-  controller.Update(3750, 0, Timestamp::Millis(200));
+  EXPECT_EQ(controller.target().fps, 50);
+  controller.Update(3750, 0, Timestamp::Millis(500));
+  EXPECT_EQ(controller.target().fps, 40);
+  controller.Update(3750, 0, Timestamp::Millis(1000));
   EXPECT_EQ(controller.target().resolution, VideoResolution::k720p);
   EXPECT_EQ(controller.target().fps, 30);
-  // A probe dip into the margin band (2400..3000) must not start an encoder
-  // restart: the rung is given up only below 80% of its need.
-  controller.Update(3375, 0, Timestamp::Millis(300));  // Budget 2700.
+  // A probe dip into the margin band (2400..3000) gives the rung up for
+  // nothing: the rung only goes below 80% of its need.
+  controller.Update(3375, 0, Timestamp::Millis(1500));  // Budget 2700.
+  controller.Update(3375, 0, Timestamp::Millis(1600));
   EXPECT_EQ(controller.target().fps, 30);
-  // A sustained famine below the margin (budget 2240 < 2400) takes the
-  // filter and then the rung a few updates later, one rung.
-  controller.Update(2800, 0, Timestamp::Millis(400));
+  // A famine below the margin (budget 2240 < 2400) takes the rung:
+  // with the confirm at 0, the update that reads under the margin sheds
+  // it.
+  controller.Update(2800, 0, Timestamp::Millis(2000));
+  EXPECT_EQ(controller.target().fps, 25);
+  // And back up only once the surplus has held a window: 4400 usable is a
+  // 3520 budget, over 1.1x of the 720p@30 need (3300). The filter has to
+  // climb out of the famine first; the window that fills then takes the
+  // rung, and 1.1x of the 720p@40 need (4400) is not reached, so 30
+  // holds.
+  controller.Update(4400, 0, Timestamp::Millis(2500));
+  EXPECT_EQ(controller.target().fps, 25);
+  controller.Update(4400, 0, Timestamp::Millis(2700));
   EXPECT_EQ(controller.target().fps, 30);
-  controller.Update(2800, 0, Timestamp::Millis(500));
-  EXPECT_EQ(controller.target().fps, 30);
-  controller.Update(2800, 0, Timestamp::Millis(600));
-  EXPECT_EQ(controller.target().fps, 25);
-  // And back up only after the full need of 30 holds, filtered and then for
-  // the dwell: 4000 of usable is 3200 of budget, above the 3000 need.
-  controller.Update(4000, 0, Timestamp::Millis(700));
-  EXPECT_EQ(controller.target().fps, 25);
-  controller.Update(4000, 0, Timestamp::Millis(800));
-  EXPECT_EQ(controller.target().fps, 25);
-  controller.Update(4000, 0, Timestamp::Millis(900));
-  EXPECT_EQ(controller.target().fps, 25);
-  controller.Update(4000, 0, Timestamp::Millis(1000));
-  EXPECT_EQ(controller.target().fps, 25);
-  controller.Update(4000, 0, Timestamp::Millis(1100));
+  controller.Update(4400, 0, Timestamp::Millis(3000));
   EXPECT_EQ(controller.target().fps, 30);
 }
 
@@ -1802,6 +2573,228 @@ TEST(QualityControllerTest, ReceiveHealthRecoveryNeedsTheLongDwell) {
   const QualityTarget& target =
       controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
   EXPECT_EQ(target.resolution, VideoResolution::k1440p);
+}
+
+// Two episodes of a 4k death. The budget that was on the wire when the
+// picture died paid for 4k; once the budget itself has fallen under the 4k
+// need, the bandwidth ladder is the gate that keeps the rung unclimbed, and
+// the hold releases early instead of sitting out the full dwell. This is
+// what keeps a startup collapse (a rich startup estimate that dies on the
+// shared link it summed over) from pinning the ladder for 8 s.
+TEST(QualityControllerTest, HealthHoldYieldsToABudgetThatExplainsIt) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  // Climb to 4k healthy, then let the picture die twice: 4k -> 1440p ->
+  // 1080p, hold on, the lost rung of the episode is 4k.
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 5; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (const VideoResolution expected :
+       {VideoResolution::k1440p, VideoResolution::k1080p}) {
+    for (int i = 0; i < 4; ++i) {
+      controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+      now += TimeDelta::Millis(100);
+    }
+    now += TimeDelta::Millis(100);
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+    ASSERT_EQ(controller.target().resolution, expected);
+  }
+  EXPECT_TRUE(controller.health_hold());
+
+  // Healthy again, but the budget collapsed with the picture: 10000 of
+  // usable is 8000 of media budget, far under the 25000 the 4k rung needs.
+  // The hold releases after its short release dwell, not anywhere near
+  // the 8 s.
+  int ticks_to_release = 0;
+  while (controller.health_hold() && ticks_to_release < 80) {
+    controller.Update(10000, 0, now, HealthAt(1.0, 0, 1.0));
+    ++ticks_to_release;
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_FALSE(controller.health_hold()) << "hold never released";
+  // First tick starts the count, the release dwell is 500 ms: six ticks.
+  EXPECT_LE(ticks_to_release, 7) << "released late";
+  EXPECT_LE(ticks_to_release * 100, 8000);
+
+  // The budget cannot pay for what was lost, so the ladder stays where it
+  // is: 8000 is 1080p room (4500), not 1440p room (12000), and no 4k.
+  for (int i = 0; i < 10; ++i) {
+    controller.Update(10000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+    EXPECT_EQ(controller.target().resolution, VideoResolution::k1080p);
+  }
+  // The wire widens again and the ladder climbs on its own dwell: the
+  // hold is really gone, not merely quiet.
+  for (int i = 0; i < 6; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k4k);
+}
+
+// The mirror case: the budget still pays for the rung the episode lost.
+// Nothing has changed about the wire the rung died on, so the hold sits
+// for the full recovery dwell - the early release must not loosen the
+// protection exactly where it matters.
+TEST(QualityControllerTest, HoldStaysWhileTheBudgetStillPaysTheLostRung) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 5; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (int i = 0; i < 4; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+  }
+  now += TimeDelta::Millis(100);
+  controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+  now += TimeDelta::Millis(100);
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k1440p);
+  EXPECT_TRUE(controller.health_hold());
+
+  // Healthy again at the same rich budget (32000 of media budget against
+  // the 25000 the lost 4k rung needs): the hold releases only when the
+  // 8 s dwell completes - 80 ticks of health is 7.9 s, one short.
+  for (int i = 0; i < 80; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    EXPECT_TRUE(controller.health_hold()) << "released early at "
+                                          << now.ms();
+    now += TimeDelta::Millis(100);
+  }
+  controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+  EXPECT_FALSE(controller.health_hold());
+}
+
+// The early release needs health AND budget continuously; either one
+// failing for a tick restarts the count.
+TEST(QualityControllerTest, ReleaseNeedsContinuousHealthAndBudget) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 5; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (const VideoResolution expected :
+       {VideoResolution::k1440p, VideoResolution::k1080p}) {
+    for (int i = 0; i < 4; ++i) {
+      controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+      now += TimeDelta::Millis(100);
+    }
+    now += TimeDelta::Millis(100);
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+    ASSERT_EQ(controller.target().resolution, expected);
+  }
+  EXPECT_TRUE(controller.health_hold());
+
+  // Four clean ticks at the collapsed budget, then one sick tick: the
+  // release count restarts, so the next four clean ticks must not release
+  // (they only reach 400 ms of the 500).
+  const auto clean = [&]() {
+    controller.Update(10000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  };
+  for (int i = 0; i < 4; ++i) {
+    clean();
+  }
+  controller.Update(10000, 0, now, HealthAt(1.0, 0, 0.2));  // Sick.
+  now += TimeDelta::Millis(100);
+  for (int i = 0; i < 4; ++i) {
+    clean();
+    EXPECT_TRUE(controller.health_hold()) << "released after an "
+                                             "interrupted run";
+  }
+  // The budget pays for the lost rung again: rich ticks push the filtered
+  // budget over the 4k need (25000) within a few ticks, and while it pays,
+  // the release count stays reset. A single rich tick cannot - the filter
+  // gets there over ~3 ticks - so start this segment from a fresh count.
+  controller.Update(10000, 0, now, HealthAt(1.0, 0, 0.2));  // Sick: resets.
+  now += TimeDelta::Millis(100);
+  for (int i = 0; i < 6 && controller.filtered_budget_kbps() < 25000; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_GE(controller.filtered_budget_kbps(), 25000);
+  controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+  now += TimeDelta::Millis(100);
+  for (int i = 0; i < 4; ++i) {
+    clean();
+    EXPECT_TRUE(controller.health_hold()) << "released while the budget "
+                                             "paid for the lost rung";
+  }
+  // Continuous from here: the first clean tick is back under the need
+  // (the filter answers within one tick) and starts the count; the six
+  // clean ticks of this tail - the four above are part of the same count
+  // - reach the 500 ms release dwell at the sixth.
+  clean();
+  EXPECT_TRUE(controller.health_hold()) << "released early at "
+                                        << now.ms();
+  clean();
+  EXPECT_FALSE(controller.health_hold());
+}
+
+// The release prices the budget against the highest rung of the episode,
+// not the one it landed on: a budget between the 1440p need and the 4k
+// need releases the hold only because the rung it lost was 4k.
+TEST(QualityControllerTest, LostRungIsTheTopOfTheEpisode) {
+  QualityControllerConfig config;
+  config.health_downgrade_dwell_ms = 500;
+  QualityController controller(config);
+
+  Timestamp now = Timestamp::Millis(0);
+  for (int i = 0; i < 5; ++i) {
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_EQ(controller.target().resolution, VideoResolution::k4k);
+  for (const VideoResolution expected :
+       {VideoResolution::k1440p, VideoResolution::k1080p}) {
+    for (int i = 0; i < 4; ++i) {
+      controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+      now += TimeDelta::Millis(100);
+    }
+    now += TimeDelta::Millis(100);
+    controller.Update(40000, 0, now, HealthAt(1.0, 0, 0.2));
+    now += TimeDelta::Millis(100);
+    ASSERT_EQ(controller.target().resolution, expected);
+  }
+  EXPECT_TRUE(controller.health_hold());
+
+  // 16000 of media budget: under the 4k need (25000), over the 1440p need
+  // (12000) and over the 1080p need (4500). The hold releases because the
+  // episode's top rung was 4k - against the rung it landed on the budget
+  // would pay and the hold would stay.
+  int ticks_to_release = 0;
+  while (controller.health_hold() && ticks_to_release < 80) {
+    controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+    ++ticks_to_release;
+    now += TimeDelta::Millis(100);
+  }
+  ASSERT_FALSE(controller.health_hold()) << "hold never released";
+  EXPECT_LE(ticks_to_release, 7) << "released late";
+
+  // The budget pays for 1440p: the ladder climbs there, on its own dwell,
+  // and stops under the 4k the budget cannot pay for.
+  for (int i = 0; i < 4; ++i) {
+    controller.Update(20000, 0, now, HealthAt(1.0, 0, 1.0));
+    now += TimeDelta::Millis(100);
+  }
+  EXPECT_EQ(controller.target().resolution, VideoResolution::k1440p);
 }
 
 TEST(QualityControllerTest, HealthyStreamNeverDowngrades) {
@@ -2424,6 +3417,86 @@ TEST(PathReassemblerTest, ReceiveHealthShareTracksWindowRunAndSlide) {
   EXPECT_EQ(health.incomplete_run, 2u);
 }
 
+// The dead gap watchdog: a released gap that RTX has not filled within the
+// timeout asks for a key frame - once per gap, not while the frames behind
+// it keep coming out with the same hole. A gap that fills in time never
+// fires.
+TEST(PathReassemblerTest, DeadGapAsksForAKeyFrame) {
+  ReassemblerConfig config;
+  config.frame_hold_ms = 60;
+  config.dead_gap_timeout_ms = 300;
+  ReassemblyRig rig(config);
+  std::vector<std::pair<uint32_t, int64_t>> fired;
+  rig.reassembler().set_dead_gap_callback(
+      [&fired](uint32_t sequence, Timestamp now) {
+        fired.emplace_back(sequence, now.ms());
+      });
+
+  // Frame 1 complete, so the release point starts ahead of the gap frame.
+  {
+    const uint32_t ts = 1000;
+    rig.reassembler().OnMediaPacket(MakeRtpPacket(0, ts, false, 1200),
+                                    Timestamp::Millis(800));
+    rig.reassembler().OnMediaPacket(MakeRtpPacket(1, ts, false, 1200),
+                                    Timestamp::Millis(801));
+    rig.reassembler().OnMediaPacket(MakeRtpPacket(2, ts, true, 700),
+                                    Timestamp::Millis(802));
+  }
+
+  // Frame 2: its middle packet is lost, no parity. The hold releases the
+  // frame with a hole at 1061; the gap is sequence 4.
+  const uint32_t ts2 = 4000;
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(3, ts2, false, 1200),
+                                  Timestamp::Millis(1000));
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(5, ts2, true, 700),
+                                  Timestamp::Millis(1002));
+  rig.reassembler().Pump(Timestamp::Millis(1061));
+  ASSERT_EQ(rig.reassembler().stats().frames_incomplete, 1u);
+  EXPECT_EQ(rig.reassembler().stats().open_gaps, 1u);
+
+  // A pump inside the timeout (the gap was released at 1061, the window
+  // runs to 1361): nothing fires yet.
+  rig.reassembler().Pump(Timestamp::Millis(1300));
+  EXPECT_TRUE(fired.empty());
+
+  // The timeout passes: one fire for the one gap, and it does not repeat -
+  // not on the next pump, and not while the later frames keep coming out.
+  rig.reassembler().Pump(Timestamp::Millis(1400));
+  ASSERT_EQ(fired.size(), 1u);
+  EXPECT_EQ(fired[0].first, 4u);
+  EXPECT_EQ(fired[0].second, 1400);
+  rig.reassembler().Pump(Timestamp::Millis(1500));
+  EXPECT_EQ(fired.size(), 1u);
+  EXPECT_EQ(rig.reassembler().stats().dead_gaps, 1u);
+
+  // RTX fills the (already fired) hole inside a later gap's window: a
+  // second gap that fills in time never fires.
+  const uint32_t ts3 = 7000;
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(6, ts3, false, 1200),
+                                  Timestamp::Millis(3000));
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(8, ts3, true, 700),
+                                  Timestamp::Millis(3002));
+  rig.reassembler().Pump(Timestamp::Millis(3061));  // Releases with a gap (7).
+  EXPECT_EQ(rig.reassembler().stats().open_gaps, 1u);
+  rig.reassembler().OnRtxFilled(7);
+  EXPECT_EQ(rig.reassembler().stats().open_gaps, 0u);
+  rig.reassembler().Pump(Timestamp::Millis(3500));
+  EXPECT_EQ(fired.size(), 1u);
+
+  // A very late original of a dead gap closes it the same way.
+  const uint32_t ts4 = 10000;
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(9, ts4, false, 1200),
+                                  Timestamp::Millis(4000));
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(11, ts4, true, 700),
+                                  Timestamp::Millis(4002));
+  rig.reassembler().Pump(Timestamp::Millis(4061));  // Releases with a gap (10).
+  EXPECT_EQ(rig.reassembler().stats().open_gaps, 1u);
+  rig.reassembler().OnMediaPacket(MakeRtpPacket(10, ts4, false, 1200),
+                                  Timestamp::Millis(4100));
+  EXPECT_EQ(rig.reassembler().stats().open_gaps, 0u);
+  EXPECT_EQ(fired.size(), 1u);
+}
+
 // ---------------------------------------------------------------------------
 // Transport level: reorder and the aggregate media rate cap
 // ---------------------------------------------------------------------------
@@ -2607,19 +3680,50 @@ class ControllerHarness {
       now_ms_ += 5;
       const Timestamp now = Timestamp::Millis(now_ms_);
       for (const std::string& id : path_ids_) {
+        if (muted_.count(id) > 0) {
+          continue;
+        }
         // Round trip echoes at a fixed 40 ms.
         PingEchoMessage echo;
         echo.seq = ++echo_seq_;
         echo.send_time_us = (now_ms_ - 40) * 1000;
         echo.recv_time_us = now_ms_ * 1000;
         controller_.OnPingEcho(id, echo, now);
-        IntegrateProbe(id, now);
+        ModelProbe(id, now);
         FeedReport(id);
+        if (sent_kbps_ > 0) {
+          controller_.OnSent(id,
+                             static_cast<size_t>(sent_kbps_) * 125 * 5 / 1000,
+                             now);
+        }
+        if (group_padding_kbps_ > 0) {
+          for (const SchedulerPath& scheduled :
+               controller_.SchedulerPaths(now)) {
+            if (scheduled.id == id && scheduled.padding) {
+              controller_.OnProbeSent(
+                  id, static_cast<size_t>(group_padding_kbps_) * 125 * 5 / 1000,
+                  now);
+              break;
+            }
+          }
+        }
       }
       controller_.FastTick(now);
       controller_.Tick(now);
     }
   }
+
+  // Data-sent accounting fed on every tick, kbps per path: what the
+  // shared overload check reads as the group's push. 0 (the default)
+  // feeds nothing, which keeps every other test's behavior untouched.
+  int sent_kbps_ = 0;
+
+  // Probe padding fed on every tick a group probe has a member's padding
+  // flag on, kbps per padding path: what the scheduler would emit for the
+  // step. 0 (the default) feeds none, which makes every group probe
+  // inconclusive - the pre-M8 behavior the inconclusive-restores tests
+  // pin.
+  int group_padding_kbps_ = 0;
 
   // Brings `id` from a candidate to an active path at the capacity its
   // connect probe measured. The activation time sits between the end of
@@ -2646,10 +3750,18 @@ class ControllerHarness {
   int data_kbps_ = 2400;
   double loss_ratio_ = 0.0;
 
+  // Path ids whose feedback the harness stops feeding - no echo, no
+  // report, no sent accounting. This is how a path goes silent on the
+  // controller, which is what a feedback-lost eviction and a blackout of
+  // the whole set are made of.
+  std::set<std::string> muted_;
+
  private:
   struct ProbeFeed {
     uint64_t bytes = 0;      // Cumulative probe bytes "received".
+    uint64_t emitted = 0;    // Probe bytes "sent" on the step so far.
     Timestamp step_start = Timestamp::MinusInfinity();
+    int64_t step_emit_until_ms = -1;
     uint64_t step_base = 0;
     uint64_t step_bytes = 0;  // Bytes the current step delivers.
     int rate_kbps = -1;
@@ -2657,46 +3769,59 @@ class ControllerHarness {
     bool was_probing = false;
   };
 
-  // The receiver's cumulative probe byte counter, integrated for the step
-  // that is running: the step begins arriving one round trip in and is
-  // fully counted by its end. A delivered step feeds twice its own wire
-  // bytes, because the verdict window is duration plus serialization.
-  void IntegrateProbe(const std::string& id, Timestamp now) {
+  ProbeStep StepOf(const ProbeFeed& feed) const {
+    return feed.step_index < static_cast<int>(
+                                 config_.connect_probe_steps.size())
+               ? config_.connect_probe_steps[feed.step_index]
+               : ProbeStep{0, config_.probe_duration_ms};
+  }
+
+  // What the scheduler and the wire do with a running probe step. The
+  // scheduler emits the step at its rate for its duration - `OnProbeSent`
+  // records the emission, which is what makes a step's verdict conclusive -
+  // and a link at least as fast as the step delivers the burst inside the
+  // step's own duration, which is the window the verdict reads. A delivered
+  // step therefore lands the capacity estimate at 0.97x the step rate, the
+  // growth the verdict applies.
+  void ModelProbe(const std::string& id, Timestamp now) {
     ProbeFeed& feed = feeds_[id];
     const PathSnapshot snapshot = SnapshotOf(id);
-    const bool step_changed = snapshot.probing &&
-                              (snapshot.rate_kbps != feed.rate_kbps ||
-                               !feed.was_probing);
-    if (step_changed) {
+    if (!snapshot.probing) {
+      feed.was_probing = false;
+      return;
+    }
+    const bool fresh_step =
+        !feed.was_probing ||
+        (snapshot.rate_kbps != feed.rate_kbps &&
+         now.ms() >= feed.step_emit_until_ms);
+    if (fresh_step) {
       feed.step_start = now;
       feed.step_base = feed.bytes;
-      feed.step_index++;
-      int duration_ms = config_.probe_duration_ms;
-      if (feed.step_index < static_cast<int>(
-                                config_.connect_probe_steps.size())) {
-        duration_ms = config_.connect_probe_steps[feed.step_index].duration_ms;
-      }
-      feed.step_bytes = static_cast<uint64_t>(snapshot.rate_kbps) * 125 * 2 *
-                        static_cast<uint64_t>(duration_ms) / 1000;
+      feed.emitted = 0;
+      ++feed.step_index;
+      const ProbeStep step = StepOf(feed);
+      feed.step_emit_until_ms = now.ms() + step.duration_ms;
+      feed.step_bytes = static_cast<uint64_t>(snapshot.rate_kbps) * 125 *
+                        static_cast<uint64_t>(step.duration_ms) / 1000;
       feed.rate_kbps = snapshot.rate_kbps;
     }
-    feed.was_probing = snapshot.probing;
-    if (snapshot.probing && feed.step_start.IsFinite()) {
-      const ProbeStep& step =
-          feed.step_index < static_cast<int>(
-                                config_.connect_probe_steps.size())
-              ? config_.connect_probe_steps[feed.step_index]
-              : ProbeStep{0, config_.probe_duration_ms};
-      const int64_t since = (now - feed.step_start).ms() - 40;
-      // The rise completes a little before the verdict window ends, so
-      // the few ms between the real probe start and the first feed tick
-      // cannot dilute the verdict.
-      const double t =
-          std::clamp(static_cast<double>(since) /
-                         std::max(1, step.duration_ms - 10),
-                     0.0, 1.0);
-      feed.bytes = feed.step_base + static_cast<uint64_t>(feed.step_bytes * t);
+    feed.was_probing = true;
+    const ProbeStep step = StepOf(feed);
+    if (now.ms() <= feed.step_emit_until_ms) {
+      const uint64_t delta =
+          static_cast<uint64_t>(snapshot.rate_kbps) * 125 * 5 / 1000;
+      controller_.OnProbeSent(id, delta, now);
+      feed.emitted += delta;
     }
+    const int64_t since = (now - feed.step_start).ms() - 40;
+    // The rise completes a little before the verdict window ends, so
+    // the few ms between the real probe start and the first feed tick
+    // cannot dilute the verdict.
+    const double t =
+        std::clamp(static_cast<double>(since) /
+                       std::max(1, step.duration_ms - 10),
+                   0.0, 1.0);
+    feed.bytes = feed.step_base + static_cast<uint64_t>(feed.step_bytes * t);
   }
 
   // Feeds a receive report of `id`: a steady media rate, the configured
@@ -2727,6 +3852,72 @@ class ControllerHarness {
   std::vector<std::string> path_ids_;
   std::map<std::string, ProbeFeed> feeds_;
 };
+
+// The scheduler counters price the media budget's overhead (parity +
+// retransmissions + the control allowance). Two properties matter: a
+// same millisecond second sample has a zero span and must not divide by
+// it (the old per tick code produced inf, and after the int truncation
+// a wrapped ~1e9 kbps that threw the encoder target to 300 kbps for a
+// second), and a parity burst must reach the rate as a window average,
+// not as a per tick spike.
+TEST(PathControllerEstimateTest, CounterRatesIgnoreSameMillisecondTicks) {
+  ControllerHarness h(PathControllerConfig{});
+  // Steady 10 Mbps of parity, one 25 ms counter sample at a time: the
+  // priced overhead settles at the parity rate plus the fixed 200 kbps
+  // control allowance.
+  uint64_t parity_total = 0;
+  for (int i = 0; i < 24; ++i) {
+    h.Advance(h.now_ms() + 25);
+    parity_total += 31250;
+    h.controller().OnSchedulerCounters(
+        0, parity_total, 0, 0, Timestamp::Millis(h.now_ms()));
+  }
+  h.Advance(h.now_ms() + 25);
+  EXPECT_NEAR(h.controller().PricedOverheadKbps(), 10200, 300);
+  // The same millisecond again, carrying a 300 KB parity burst. Zero
+  // span: no new rate, and the window average (which now contains the
+  // burst) stays bounded.
+  parity_total += 300 * 1024;
+  h.controller().OnSchedulerCounters(
+      0, parity_total, 0, 0, Timestamp::Millis(h.now_ms()));
+  h.Advance(h.now_ms() + 25);
+  const int priced = h.controller().PricedOverheadKbps();
+  EXPECT_GE(priced, 8000);
+  EXPECT_LE(priced, 20000);
+}
+
+TEST(PathControllerEstimateTest, CounterRateIsTheWindowAverage) {
+  ControllerHarness h(PathControllerConfig{});
+  uint64_t parity_total = 0;
+  auto feed = [&h, &parity_total](uint64_t extra) {
+    parity_total += extra;
+    h.controller().OnSchedulerCounters(
+        0, parity_total, 0, 0, Timestamp::Millis(h.now_ms()));
+  };
+  for (int i = 0; i < 24; ++i) {
+    h.Advance(h.now_ms() + 25);
+    feed(31250);
+  }
+  h.Advance(h.now_ms() + 25);
+  EXPECT_NEAR(h.controller().PricedOverheadKbps(), 10200, 300);
+  // One 260 KB parity burst inside a single tick. The old per tick span
+  // read it as ~84 Mbps; over the window it is ~3.5 Mbps of error for as
+  // long as the burst stays inside the window.
+  h.Advance(h.now_ms() + 25);
+  feed(260 * 1024);
+  h.Advance(h.now_ms() + 25);
+  const int bursty = h.controller().PricedOverheadKbps();
+  EXPECT_GT(bursty, 10200);
+  EXPECT_LT(bursty, 10200 + 8000);
+  // A window later the burst has left it: the reading is the steady rate
+  // again, within the quantization of the 25 ms samples.
+  for (int i = 0; i < 24; ++i) {
+    h.Advance(h.now_ms() + 25);
+    feed(31250);
+  }
+  h.Advance(h.now_ms() + 25);
+  EXPECT_NEAR(h.controller().PricedOverheadKbps(), 10200, 1500);
+}
 
 TEST(PathControllerQuotaTest, QuotaCapsRateAndDrain) {
   ControllerHarness h(PathControllerConfig{});
@@ -2916,14 +4107,17 @@ namespace {
 // Brings two paths up, congests them together for one stretch (which
 // merges them into a shared bottleneck group with a cap), lets the queue
 // calm down and reports whether any probe padding went out afterwards -
-// the observable of a group probe. With `with_quota` the first path is
-// quota bound below its capacity, which must suppress the probe.
-void RunGroupProbe(bool with_quota, bool* saw_probe) {
+// the observable of a group probe. A quota above 0 is applied to the
+// path of the same letter; 0 leaves it unquotaed.
+void RunGroupProbe(int quota_a, int quota_b, bool* saw_probe) {
   ControllerHarness h(PathControllerConfig{});
   h.AddCandidate("a");
   h.AddCandidate("b");
-  if (with_quota) {
-    h.controller().SetPathQuota("a", 1000);
+  if (quota_a > 0) {
+    h.controller().SetPathQuota("a", quota_a);
+  }
+  if (quota_b > 0) {
+    h.controller().SetPathQuota("b", quota_b);
   }
   h.Start();
   h.CompleteHandshake("a");
@@ -2971,18 +4165,1123 @@ void RunGroupProbe(bool with_quota, bool* saw_probe) {
 
 }  // namespace
 
-TEST(PathControllerQuotaTest, GroupProbeSuppressedWhenAnyMemberQuotaBound) {
+TEST(PathControllerQuotaTest, GroupProbeSuppressedWhenTheCapUsesTheGroupsQuota) {
   // The control run shows the group probe really fires without a quota,
   // so the assertion below can detect it.
   bool control_probed = false;
-  RunGroupProbe(/*with_quota=*/false, &control_probed);
+  RunGroupProbe(/*quota_a=*/0, /*quota_b=*/0, &control_probed);
   EXPECT_TRUE(control_probed) << "control run never group probed";
 
+  // Both members quotaed: the shared cap (the congestion verdict lands it
+  // at the backoff floor here) is past what the group's quotas together
+  // pay for, so pushing further is past the lease and the probe stays
+  // silent. One quotaed member is not enough to silence the group any
+  // more - that gate was the leased session's estimate ratchet.
   bool quota_probed = false;
-  RunGroupProbe(/*with_quota=*/true, &quota_probed);
+  RunGroupProbe(/*quota_a=*/1000, /*quota_b=*/1000, &quota_probed);
   EXPECT_FALSE(quota_probed)
-      << "group probe ran while a member was quota bound";
+      << "group probe ran while the cap used the group's whole quota";
+
+  // One member at its own ceiling, the other unlimited: the group has
+  // room left, its probe runs, and the quota clamps the member's share
+  // where it always did.
+  bool half_quota_probed = false;
+  RunGroupProbe(/*quota_a=*/1000, /*quota_b=*/0, &half_quota_probed);
+  EXPECT_TRUE(half_quota_probed)
+      << "one quotaed member silenced the whole group's probe";
 }
+
+TEST(PathControllerQuotaTest, GroupProbeRunsWhenMembersSitAtTheirQuotaCeiling) {
+  // The demo's shape: every member leased at kMaxPathBandwidthKbps, the
+  // estimates grown up against that ceiling. The group's quota sum is
+  // far above the cap the congestion verdict wrote, so the probe - the
+  // only thing that can ever raise the cap - runs.
+  bool ceiling_probed = false;
+  RunGroupProbe(/*quota_a=*/kMaxPathBandwidthKbps,
+                /*quota_b=*/kMaxPathBandwidthKbps, &ceiling_probed);
+  EXPECT_TRUE(ceiling_probed)
+      << "members at their quota ceiling silenced the group probe";
+}
+
+namespace {
+
+// One shared-overload sighting: 250 ms of a 60 ms echo delay on both
+// paths - the recipe that flags congestion on both members of a group
+// in the same ticks (the RunGroupProbe fixture's) without tripping the
+// jitter rules of the stability check. With `loss` (the default) the
+// reports also carry 60% loss, which is what turns the per member
+// backoffs hard and the delivery-loss sighting on.
+void CongestBoth(ControllerHarness& h, bool loss = true) {
+  h.loss_ratio_ = loss ? 0.6 : 0.0;
+  const int64_t end = h.now_ms() + 250;
+  while (h.now_ms() < end) {
+    h.Advance(h.now_ms() + 5);
+    PingEchoMessage echo;
+    echo.seq = 1;
+    echo.send_time_us = (h.now_ms() - 60) * 1000;
+    echo.recv_time_us = h.now_ms() * 1000;
+    h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+    h.controller().OnPingEcho("b", echo, Timestamp::Millis(h.now_ms()));
+  }
+  h.loss_ratio_ = 0.0;
+}
+
+// The summed shaping rate of the group: with a cap written, the shares
+// sum to it no matter how the per path capacities moved.
+int64_t GroupRateSum(ControllerHarness& h) {
+  int64_t sum = 0;
+  for (const std::string& id : {"a", "b"}) {
+    sum += h.SnapshotOf(id).rate_kbps;
+  }
+  return sum;
+}
+
+// Delay-only congestion stimulus on the paths in `ids`: short pulses of
+// echoes at `delay_ms` (150 against the harness's 40 ms base), no loss.
+// The pulse form is forced by the two lines the stimulus has to walk
+// between: the queue delay must settle over the 30 ms congestion line,
+// which a held mix only does at echoes past ~118 ms, while the jitter
+// the same mix feeds the stability check converges to the echo jump
+// itself - 110 ms at 150 - and the limit is 60. A held stimulus cannot
+// satisfy both; a 25 ms pulse crosses the congestion line on its third
+// tick with the jitter only a third of the way there, and the calm
+// after lets both decay back. One pulse is one backoff: the hold the
+// backoff sets (2 rtt + 60) outlives the pulse it fired in.
+void DelayEcho(ControllerHarness& h, std::initializer_list<const char*> ids,
+               int64_t ms, int delay_ms = 150) {
+  const int64_t end = h.now_ms() + ms;
+  while (h.now_ms() < end) {
+    const int64_t pulse_end = h.now_ms() + 25;
+    while (h.now_ms() < pulse_end) {
+      h.Advance(h.now_ms() + 5);
+      PingEchoMessage echo;
+      echo.seq = 1;
+      echo.send_time_us = (h.now_ms() - delay_ms) * 1000;
+      echo.recv_time_us = h.now_ms() * 1000;
+      for (const char* id : ids) {
+        h.controller().OnPingEcho(id, echo, Timestamp::Millis(h.now_ms()));
+      }
+    }
+    h.Advance(h.now_ms() + 300);
+  }
+}
+
+// Merges the paths into one bottleneck group with delay-only pulses
+// (no loss: CongestBoth's loss stays in the 1500 ms window for over two
+// seconds and the delivery-loss sighting would keep rewriting the cap
+// under it). A pulse whose tick lands on an in-flight growth probe
+// carries no congestion at all, so the pulses retry until the sighting
+// has landed.
+void MergeByPulses(ControllerHarness& h) {
+  const int64_t deadline = h.now_ms() + 6000;
+  while (h.SnapshotOf("a").bottleneck_group !=
+             h.SnapshotOf("b").bottleneck_group &&
+         h.now_ms() < deadline) {
+    DelayEcho(h, {"a", "b"}, 60);
+  }
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the sighting never merged the paths";
+}
+
+// True while a group probe step has its padding on the wire (the
+// members' scheduler entries carry `padding`).
+bool SawGroupPadding(ControllerHarness& h) {
+  for (const SchedulerPath& path :
+       h.controller().SchedulerPaths(Timestamp::Millis(h.now_ms()))) {
+    if (path.padding) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A demand limited first sighting: both members shaped to their
+// estimates (9700 each), the group pushes 6000 - under 90% of what the
+// members were shaped to, and its loss folds into the 1500 ms window
+// far under the delivery loss line. The quiet merge keeps what the
+// members were shaped to; it does not write 1.1x of a demand the link
+// never saw.
+TEST(PathControllerSharedOverloadTest, QuietMergeKeepsWhatMembersWereShapedTo) {
+  ControllerHarness h(PathControllerConfig{});
+  // Quotas at the members' measured capacity: the shaping rates are
+  // pinned at 9700 each, so growth probes (which a loopback calm walks
+  // to the ceiling) cannot move the fixture's shape under the test.
+  h.AddCandidate("a", false, 9700);
+  h.AddCandidate("b", false, 9700);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  const int64_t shaped_before = GroupRateSum(h);
+  ASSERT_EQ(shaped_before, 19400) << "the fixture's shape moved";
+  // Delay only, no loss: both members cross the 30 ms queue delay line
+  // on the same tick, before any backoff has touched their rates, and
+  // the 1500 ms loss window stays clean for the rest of the test.
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 600);
+  EXPECT_EQ(h.controller().estimate_counters().cap_keeps_quiet_merge, 1u);
+  EXPECT_EQ(h.controller().estimate_counters().cap_writes_saturated, 0u);
+  // The merge keeps what the members were shaped to (within the noise
+  // of the stimulus' own tick); it does not write 1.1x of the pushed
+  // demand, which is 6600 here.
+  EXPECT_NEAR(GroupRateSum(h), shaped_before, 250)
+      << "the quiet merge did not keep the shaped rates";
+}
+
+TEST(PathControllerSharedOverloadTest,
+     SharedOverloadKeepsTheCapOfADemandLimitedGroup) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 9700);
+  h.AddCandidate("b", false, 9700);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+
+  // First sighting, demand limited: the merge keeps the shaped rates
+  // (see QuietMergeKeepsWhatMembersWereShapedTo) - the cap is 19400, not
+  // 1.1x of the pushed 6000. Delay only, so no loss rides the window.
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 600);
+  const int64_t cap_after_sighting = GroupRateSum(h);
+  ASSERT_GT(cap_after_sighting, 15000)
+      << "the quiet merge did not keep the shaped rates (1.1x of the "
+         "pushed 6000 would be 6600)";
+
+  // Demand limited sighting: the group now pushes 500 kbps against a
+  // cap of ~19400. The congestion is the probes' padding queueing, not
+  // the link shrinking - the cap keeps. Delay only again: a lossy
+  // sighting here would be a delivery loss sighting, which is the other
+  // test's business.
+  h.sent_kbps_ = 250;
+  h.data_kbps_ = 250;
+  h.Advance(h.now_ms() + 600);
+  DelayEcho(h, {"a", "b"}, 60);
+  h.Advance(h.now_ms() + 5);
+  EXPECT_GT(GroupRateSum(h), cap_after_sighting * 2 / 3)
+      << "a demand limited sighting cut the cap (a cut would land at "
+         "1.1x the pushed ~1000, not within a third of the cap)";
+  h.Advance(h.now_ms() + 600);
+  EXPECT_GT(GroupRateSum(h), cap_after_sighting * 2 / 3)
+      << "the calm after the sighting rewrote the cap";
+}
+
+TEST(PathControllerSharedOverloadTest,
+     SharedOverloadCutsTheCapOfASaturatedGroup) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  // Quotas of 2500 make both members saturate at 5000 of push: the
+  // first sighting is a saturated one at small numbers.
+  h.controller().SetPathQuota("a", 2500);
+  h.controller().SetPathQuota("b", 2500);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 2500;
+  h.data_kbps_ = 2500;
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 200);
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the sighting never merged the paths";
+  // The quota view of the cap: the shares are 2750 each, clamped to the
+  // 2500 the members are paid for.
+  ASSERT_EQ(GroupRateSum(h), 5000);
+
+  // The quota is gone and the members push 10000 - well past 90% of the
+  // 5500 the first sighting wrote. The link really is the limit now and
+  // the cap is rewritten from the delivery: 1.1x 10000 = 11000. The
+  // second sighting runs back to back with the first - no calm in
+  // between for a probe to walk the cap past the push.
+  h.controller().SetPathQuota("a", 0);
+  h.controller().SetPathQuota("b", 0);
+  h.sent_kbps_ = 5000;
+  h.data_kbps_ = 2500;
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 5);
+  EXPECT_NEAR(GroupRateSum(h), 11000, 50)
+      << "a saturated sighting did not rewrite the cap";
+}
+
+// The rate-weighted delivery loss of a sighting cuts a quiet group's
+// cap even though the group was nowhere near it: the wire really did
+// shrink under them.
+TEST(PathControllerSharedOverloadTest, DeliveryLossCutsAQuietGroupsCap) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 9700);
+  h.AddCandidate("b", false, 9700);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 600);
+  ASSERT_GT(GroupRateSum(h), 15000)
+      << "the quiet merge did not keep the shaped rates";
+
+  // Real, sustained delivery loss: 60% above the paths' floor for a
+  // window and a half, with the shared echo delay that keeps the
+  // sighting alive. The weighted excess is 0.6 of the push - far over
+  // the 15% line - so the cap is cut to 1.1x what the members delivered.
+  h.loss_ratio_ = 0.6;
+  const int64_t end = h.now_ms() + 1600;
+  while (h.now_ms() < end) {
+    h.Advance(h.now_ms() + 5);
+    PingEchoMessage echo;
+    echo.seq = 1;
+    echo.send_time_us = (h.now_ms() - 60) * 1000;
+    echo.recv_time_us = h.now_ms() * 1000;
+    h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+    h.controller().OnPingEcho("b", echo, Timestamp::Millis(h.now_ms()));
+  }
+  h.loss_ratio_ = 0.0;
+  h.Advance(h.now_ms() + 200);
+  EXPECT_GE(h.controller().estimate_counters().cap_writes_delivery, 1u);
+  const int64_t after = GroupRateSum(h);
+  EXPECT_GT(after, 2 * kMinPathBandwidthKbps);
+  EXPECT_LT(after, 19400) << "the delivery loss never cut the cap";
+}
+
+// A group probe whose padding never goes out has no verdict: the cap is
+// restored, the group stays, and nothing counts as a failure.
+// The first shared overload of an unproven cap, overdriven: the members
+// push far more than the wire carries (the startup that sums ten honest
+// per path estimates over one shared uplink). The quiet merge would keep
+// the shaped sum - a bound nothing ever tested - and the overload pools
+// in a queue the cap never sees. The overdrive sighting writes the cap
+// from what came through instead.
+TEST(PathControllerSharedOverloadTest,
+     OverdrivenFirstSightingWritesTheDelivery) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 9700);
+  h.AddCandidate("b", false, 9700);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  // Push 6000 per member, deliver 1500 (the fixture feeds both paths
+  // from shared counters, so the windows read a push of 12000 against a
+  // delivery of 6000 - twice over the 1.5x ratio). Delay only - a lossy
+  // first sighting is the delivery-loss sighting's business, and its
+  // counter is a different one. The media flows for 600 ms before the
+  // overload starts, which is what the real startup looks like too: the
+  // sighting windows are full when the first shared congestion fires.
+  h.sent_kbps_ = 6000;
+  h.data_kbps_ = 1500;
+  h.Advance(h.now_ms() + 600);
+  // The first joint congested tick reads full windows: the overdrive
+  // sighting writes the delivery instead of the quiet merge keeping the
+  // shaped sum.
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 300);
+  // The cap is 1.1x of what came through (2 x 3000 x 1.1 = 6600), not
+  // the shaped 19400 and not 1.1x of the pushed 12000.
+  EXPECT_NEAR(GroupRateSum(h), 6600, 350)
+      << "the overdriven sighting kept the shaped sum or wrote the push";
+  EXPECT_EQ(h.controller().estimate_counters().cap_writes_overdrive, 1u);
+  // The cap is proven now: more overload sightings do not rewrite it
+  // (and the counter does not grow).
+  DelayEcho(h, {"a", "b"}, 300);
+  h.Advance(h.now_ms() + 300);
+  EXPECT_EQ(h.controller().estimate_counters().cap_writes_overdrive, 1u);
+}
+
+TEST(PathControllerSharedOverloadTest, UnissuedStepIsInconclusive) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 600);
+  const int64_t cap_written = GroupRateSum(h);
+  ASSERT_GT(cap_written, 2 * kMinPathBandwidthKbps);
+
+  // Four seconds of calm with media flowing: the group probes over and
+  // over, the scheduler gives the media priority, and none of the asked
+  // padding goes out (the fixture feeds no probe bytes). Every verdict
+  // is inconclusive: the cap is where the sighting put it, the group is
+  // still a group, and nothing was counted as failed.
+  h.Advance(h.now_ms() + 4000);
+  // Settle one probe cycle: a cap write that landed inside a running
+  // step keeps the raised cap until that step's restore.
+  h.Advance(h.now_ms() + 500);
+  EXPECT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group);
+  EXPECT_NEAR(GroupRateSum(h), cap_written, 200);
+  EXPECT_EQ(h.controller().estimate_counters().group_probes_failed, 0u);
+  EXPECT_GE(h.controller().estimate_counters().group_probes_unissued, 1u);
+  EXPECT_EQ(h.controller().estimate_counters().dissolves, 0u);
+}
+
+// Holds an 80 ms echo delay on both members for `ms` - not the 25 ms
+// pulse the sighting uses, but a stretch long enough that a probe step
+// whose verdict falls inside it reads a queue that grew (~27 ms of
+// queue delay over the mixed echoes). The delay is bounded by the
+// stability check's jitter limit: a held 150 ms delay converges the
+// jitter past it and evicts both members mid-step.
+void HoldEchoDelay(ControllerHarness& h, int64_t ms, int64_t delay_ms = 80) {
+  const int64_t end = h.now_ms() + ms;
+  while (h.now_ms() < end) {
+    h.Advance(h.now_ms() + 5);
+    PingEchoMessage echo;
+    echo.seq = 1;
+    echo.send_time_us = (h.now_ms() - delay_ms) * 1000;
+    echo.recv_time_us = h.now_ms() * 1000;
+    h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+    h.controller().OnPingEcho("b", echo, Timestamp::Millis(h.now_ms()));
+  }
+}
+
+// The refused re-ask (M8-A): a demand limited group's step whose padding
+// went out and whose queue the link could not drain reads the link's own
+// delivery instead of restoring the cap. This is the correction that
+// does not wait for a loss window to fill - the ask went out, the answer
+// came back, the cap moves at once.
+TEST(PathControllerSharedOverloadTest, RefusedReaskWritesTheLinksDelivery) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  // The quiet merge keeps the shaped 19400 - a cap nothing has tested
+  // against a shared link, exactly the demand limited population the
+  // re-ask reads.
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 1500;
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 600);
+  const int64_t cap_before = GroupRateSum(h);
+  ASSERT_GT(cap_before, 15000)
+      << "the quiet merge did not keep the shaped rates";
+
+  // The link changed under the cap: the members push 300 apiece while
+  // the reports deliver 6000 together, the step's padding goes out, and
+  // the echoes come back through the queue the step filled. The verdict
+  // reads a delivery peak of 6000 and writes it at the shared
+  // bottleneck's headroom - no loss window in between.
+  h.sent_kbps_ = 300;
+  h.data_kbps_ = 1500;
+  h.group_padding_kbps_ = 12000;
+  const int64_t deadline = h.now_ms() + 4000;
+  bool stepped = false;
+  while (h.controller().estimate_counters().cap_writes_refused_reask == 0 &&
+         h.now_ms() < deadline) {
+    if (SawGroupPadding(h)) {
+      stepped = true;
+      // The step is up; hold the queue deep until its verdict falls.
+      HoldEchoDelay(h, 200);
+    } else {
+      h.Advance(h.now_ms() + 5);
+    }
+  }
+  ASSERT_TRUE(stepped) << "no group probe ever pushed padding";
+  ASSERT_GE(h.controller().estimate_counters().cap_writes_refused_reask, 1u)
+      << "the queued re-ask never read the delivery";
+  EXPECT_GE(h.controller().estimate_counters().group_probes_refused, 1u);
+  // 1.1 x the 6000 the link delivered - the sighting's own semantics.
+  // The members' shares follow the cap, so the shaping rates sum to it.
+  EXPECT_NEAR(GroupRateSum(h), 6600, 400)
+      << "the refused re-ask did not write the delivery at the headroom";
+  EXPECT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the refused re-ask took the group apart";
+}
+
+// The same verdict on a group whose members ARE pushing against the cap
+// is not the re-ask's business: the sightings own that evidence, and the
+// step stays a non-answer (the cap is restored, nothing is counted).
+TEST(PathControllerSharedOverloadTest, SaturatedReaskStillRestoresTheCap) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 1500;
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 600);
+  const int64_t cap_before = GroupRateSum(h);
+  ASSERT_GT(cap_before, 15000);
+
+  // Push 18000 apiece - at 90% of the 19400 cap - with the reports
+  // delivering 6000: the step queues, but the group is not demand
+  // limited, so the verdict is the old one. (The members' own backoffs
+  // cut their estimates; the shares still sum to the cap.)
+  h.sent_kbps_ = 18000;
+  h.data_kbps_ = 1500;
+  h.group_padding_kbps_ = 12000;
+  const int64_t deadline = h.now_ms() + 4000;
+  while (!SawGroupPadding(h) && h.now_ms() < deadline) {
+    h.Advance(h.now_ms() + 5);
+  }
+  ASSERT_TRUE(SawGroupPadding(h)) << "no group probe ever pushed padding";
+  // The step is up; hold the queue deep until its verdict falls.
+  HoldEchoDelay(h, 200);
+  EXPECT_EQ(h.controller().estimate_counters().cap_writes_refused_reask, 0u)
+      << "a saturated group's queued step wrote the cap";
+  EXPECT_EQ(h.controller().estimate_counters().group_probes_refused, 0u);
+  EXPECT_NEAR(GroupRateSum(h), cap_before, 700)
+      << "the saturated group's cap moved on a queued step";
+  EXPECT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group);
+}
+
+// A re-ask that outruns what the link delivers - and does not queue -
+// cannot bank its claim: the cap is clamped to what the link delivered
+// (the step's own failed write). In this fixture the reports deliver a
+// fixed rate and no queue ever forms, so every step whose ask passes the
+// delivery lands here; the carried side of the verdict (the link's peak
+// covering the ask) needs a real link to carry it and is pinned by the
+// end to end runs.
+TEST(PathControllerSharedOverloadTest, ReaskThatOvershootsClampsToDelivery) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 1500;
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 600);
+  const int64_t cap_before = GroupRateSum(h);
+  ASSERT_GT(cap_before, 15000);
+
+  // The reports deliver 12000 together; the step asks the raised cap
+  // (19400 + 1.3x the delivery) with its padding going out cleanly, no
+  // delay rides the echoes. The delivery never covers the ask: the cap
+  // is clamped to the delivery at the headroom instead of keeping the
+  // raise.
+  h.sent_kbps_ = 300;
+  h.data_kbps_ = 3000;
+  h.group_padding_kbps_ = 12000;
+  const int64_t deadline = h.now_ms() + 3000;
+  while (h.controller().estimate_counters().group_probes_carried == 0 &&
+         h.controller().estimate_counters().group_probes_failed == 0 &&
+         h.now_ms() < deadline) {
+    h.Advance(h.now_ms() + 5);
+  }
+  EXPECT_GE(h.controller().estimate_counters().group_probes_failed +
+                h.controller().estimate_counters().group_probes_carried,
+            1u)
+      << "no conclusive verdict ever fell";
+  EXPECT_EQ(h.controller().estimate_counters().cap_writes_refused_reask, 0u)
+      << "a non-queued step wrote the refused cap";
+  // The delivery (12000) at the headroom, within the step's noise - not
+  // the 19400 claim and not the raised ask.
+  EXPECT_LT(GroupRateSum(h), cap_before)
+      << "an ask the delivery never covered kept its raise";
+  EXPECT_GT(GroupRateSum(h), kMinPathBandwidthKbps)
+      << "the clamp fell to the floor";
+  EXPECT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group);
+}
+
+// A group that decays - long without a shared sighting - carries its cap
+// into its members: each keeps at least its share instead of falling
+// back to whatever its individual estimate had been eroded to.
+TEST(PathControllerSharedOverloadTest, DisbandCarriesTheCapIntoThePaths) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  MergeByPulses(h);
+  h.Advance(h.now_ms() + 600);
+  const int64_t cap_written = GroupRateSum(h);
+  ASSERT_GT(cap_written, 2 * kMinPathBandwidthKbps);
+
+  // Erode both members with a hard sighting: their estimates come down
+  // to what they delivered, well under their share of the cap. (One
+  // member alone would be read as divergence and evicted - the
+  // stability check hunts exactly that.)
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 200);
+  ASSERT_LT(h.SnapshotOf("a").bandwidth_kbps, cap_written / 2);
+  ASSERT_LT(h.SnapshotOf("b").bandwidth_kbps, cap_written / 2);
+  const int64_t a_eroded = h.SnapshotOf("a").bandwidth_kbps;
+  const int64_t b_eroded = h.SnapshotOf("b").bandwidth_kbps;
+
+  // Eleven seconds without a sighting: the group decays. The members
+  // come out with their share of the cap, not their eroded estimates.
+  h.Advance(h.now_ms() + 11000);
+  EXPECT_NE(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the group never decayed";
+  EXPECT_GT(h.SnapshotOf("a").bandwidth_kbps, a_eroded);
+  EXPECT_GT(h.SnapshotOf("b").bandwidth_kbps, b_eroded);
+}
+
+// A group probe's burst flags its own members: the echoes come back
+// through the step's own queue for a round trip and a tail. Inside the
+// window the delay evidence is exempt - the estimates and the group
+// hold; the same stimulus after the window backs them off again.
+TEST(PathControllerProbeBurstTest, GroupProbeBurstDoesNotFlagItsMembers) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  // The merge rides a delay-only sighting: loss would leave its 1500 ms
+  // window congested for over a second after the merge, and loss
+  // evidence is exactly what the exemption must not silence. A pulse
+  // whose tick lands on an in-flight growth probe carries no congestion
+  // at all (a probing path flags nothing), so the pulses retry until the
+  // sighting has landed.
+  const int64_t merge_deadline = h.now_ms() + 6000;
+  while (h.SnapshotOf("a").bottleneck_group !=
+             h.SnapshotOf("b").bottleneck_group &&
+         h.now_ms() < merge_deadline) {
+    DelayEcho(h, {"a", "b"}, 60);
+  }
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the sighting never merged the paths";
+  h.Advance(h.now_ms() + 600);
+  const int before = static_cast<int>(GroupRateSum(h));
+  ASSERT_GT(before, 2 * kMinPathBandwidthKbps);
+  const int group = h.SnapshotOf("a").bottleneck_group;
+
+  // A probe starts on the next tick; wait until its padding is on the
+  // wire, then feed the members their own burst's echo delay. The
+  // estimates must not move.
+  const int64_t deadline = h.now_ms() + 2000;
+  while (!SawGroupPadding(h) && h.now_ms() < deadline) {
+    h.Advance(h.now_ms() + 5);
+  }
+  ASSERT_TRUE(SawGroupPadding(h)) << "no group probe started";
+  const int64_t capacity_before =
+      h.SnapshotOf("a").bandwidth_kbps + h.SnapshotOf("b").bandwidth_kbps;
+  DelayEcho(h, {"a", "b"}, 100);
+  h.Advance(h.now_ms() + 100);
+  EXPECT_EQ(h.SnapshotOf("a").bandwidth_kbps + h.SnapshotOf("b").bandwidth_kbps,
+            capacity_before)
+      << "the burst backed its members off";
+  EXPECT_EQ(h.SnapshotOf("a").bottleneck_group, group);
+  EXPECT_GE(h.controller().estimate_counters().probe_burst_exemptions, 1u);
+
+  // The same stimulus well after the window: the delay and the loss
+  // are real evidence now, and the estimates come down.
+  h.Advance(h.now_ms() + 600);
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 100);
+  EXPECT_LT(h.SnapshotOf("a").bandwidth_kbps + h.SnapshotOf("b").bandwidth_kbps,
+            capacity_before);
+  EXPECT_GE(h.controller().estimate_counters().backoffs_hard +
+                h.controller().estimate_counters().backoffs_soft,
+            1u);
+}
+
+// The boundary of the burst window: inside it the evidence is still
+// exempt; held past it, the same delay bites.
+TEST(PathControllerProbeBurstTest, DelayAfterTheBurstWindowStillFlags) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  // Delay-only merge, as in the burst test above: no loss residue, and
+  // the pulses retry past any growth probe in flight.
+  const int64_t merge_deadline = h.now_ms() + 6000;
+  while (h.SnapshotOf("a").bottleneck_group !=
+             h.SnapshotOf("b").bottleneck_group &&
+         h.now_ms() < merge_deadline) {
+    DelayEcho(h, {"a", "b"}, 60);
+  }
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the sighting never merged the paths";
+  h.Advance(h.now_ms() + 600);
+  const int before = static_cast<int>(GroupRateSum(h));
+  ASSERT_GT(before, 2 * kMinPathBandwidthKbps);
+
+  const int64_t deadline = h.now_ms() + 2000;
+  while (!SawGroupPadding(h) && h.now_ms() < deadline) {
+    h.Advance(h.now_ms() + 5);
+  }
+  ASSERT_TRUE(SawGroupPadding(h));
+  // The window is step (40) + RTT (40) + tail (150) = 230 ms after the
+  // step began. A stimulus inside it does not bite; the same delay
+  // held past the window does.
+  const int64_t capacity_before =
+      h.SnapshotOf("a").bandwidth_kbps + h.SnapshotOf("b").bandwidth_kbps;
+  DelayEcho(h, {"a", "b"}, 100);
+  h.Advance(h.now_ms() + 100);
+  EXPECT_EQ(h.SnapshotOf("a").bandwidth_kbps + h.SnapshotOf("b").bandwidth_kbps,
+            capacity_before);
+  h.Advance(h.now_ms() + 600);
+  CongestBoth(h);
+  h.Advance(h.now_ms() + 100);
+  EXPECT_LT(h.SnapshotOf("a").bandwidth_kbps + h.SnapshotOf("b").bandwidth_kbps,
+            capacity_before);
+}
+
+// A cap at the group's quota sum is the lease's word, not the link's:
+// the probe stops asking (no padding for the recheck period) and the
+// members' rates stay at what the lease pays for.
+TEST(PathControllerGroupProbeTest, NoProbeAtTheGroupsCeiling) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  // No quota yet: the quiet merge writes the shaped sum and the group
+  // probes run - the fixture sees their padding. The merge rides
+  // delay-only pulses (no loss: its 1500 ms window would outlive the
+  // setup), retried past any growth probe a pulse's tick lands on.
+  h.sent_kbps_ = 1000;
+  h.data_kbps_ = 1000;
+  const int64_t merge_deadline = h.now_ms() + 6000;
+  while (h.SnapshotOf("a").bottleneck_group !=
+             h.SnapshotOf("b").bottleneck_group &&
+         h.now_ms() < merge_deadline) {
+    DelayEcho(h, {"a", "b"}, 60);
+  }
+  ASSERT_EQ(h.SnapshotOf("a").bottleneck_group,
+            h.SnapshotOf("b").bottleneck_group)
+      << "the sighting never merged the paths";
+  const int64_t deadline = h.now_ms() + 2000;
+  bool saw_padding = false;
+  while (h.now_ms() < deadline) {
+    h.Advance(h.now_ms() + 5);
+    saw_padding = saw_padding || SawGroupPadding(h);
+  }
+  ASSERT_TRUE(saw_padding) << "the group never probed below the ceiling";
+
+  // The lease caps the group at 6000. The cap (19400) is past it: the
+  // probes go quiet - no padding for a second and a half - and the
+  // members' rates are the quota sum. A step that began before the quota
+  // landed still has its padding on the wire for one step; let it
+  // finish, and its inconclusive verdict restore the cap, first.
+  h.controller().SetPathQuota("a", 3000);
+  h.controller().SetPathQuota("b", 3000);
+  h.Advance(h.now_ms() + 300);
+  const int64_t quiet_from = h.now_ms();
+  bool padding_in_quiet = false;
+  while (h.now_ms() < quiet_from + 1500) {
+    h.Advance(h.now_ms() + 5);
+    padding_in_quiet = padding_in_quiet || SawGroupPadding(h);
+  }
+  EXPECT_FALSE(padding_in_quiet) << "the group probed past its lease";
+  EXPECT_EQ(GroupRateSum(h), 6000);
+}
+
+// The four backoff tests below run a single leased path whose quota
+// (1900) sits under the backoff floor: the quota binds at every estimate
+// the tests can reach, so neither a growth probe nor a group probe can
+// ever run and the only thing that can move the estimate is the
+// stimulus. The connect probe is exempt from the quota, so the estimate
+// starts at the measured 9700.
+
+// A path that is not using its rate and is not losing takes the soft
+// step: the estimate multiplies by the backoff factor once, holds, and
+// earns no eviction credit.
+TEST(PathControllerBackoffTest, QuietPathKeepsItsEstimateThroughAFlag) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 1900);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.Advance(600);
+  ASSERT_EQ(h.SnapshotOf("a").bandwidth_kbps, 9700)
+      << "the connect probe did not measure 9700";
+
+  DelayEcho(h, {"a"}, 120);
+  h.Advance(h.now_ms() + 5);
+  const PathSnapshot after = h.SnapshotOf("a");
+  EXPECT_EQ(after.bandwidth_kbps, 8245)
+      << "the quiet path did not take the soft step (0.85 x 9700)";
+  EXPECT_EQ(h.controller().estimate_counters().backoffs_soft, 1u);
+  EXPECT_EQ(h.controller().estimate_counters().backoffs_hard, 0u);
+  EXPECT_EQ(after.overuse_events, 0)
+      << "a soft backoff earned an eviction credit";
+  EXPECT_TRUE(after.active);
+  EXPECT_EQ(after.evictions, 0);
+}
+
+// A path that used its credit is pushing a real queue: the backoff cuts
+// to what it delivered, not to its own estimate.
+TEST(PathControllerBackoffTest, SaturatedPathBacksOffToWhatItDelivers) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 1900);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.Advance(600);
+  ASSERT_EQ(h.SnapshotOf("a").bandwidth_kbps, 9700);
+  // The offer starts here: with the 1900 quota pinning the shaping rate,
+  // an earlier offer would read as saturation and walk the estimate to
+  // the ceiling before the stimulus. The quarter second fills the 100 ms
+  // sent window the credit check reads, so the path is using its rate
+  // when the pulse arrives. (The estimate climbs to the ceiling meanwhile
+  // - the backoff cuts to the delivery, so where it started from does
+  // not matter.)
+  h.data_kbps_ = 3000;
+  h.sent_kbps_ = 3000;
+  h.Advance(h.now_ms() + 250);
+
+  // One pulse, read at its last tick. The estimator's ambient growth
+  // reopens the estimate for a path that keeps pushing - the offer stays
+  // past 85% of the quota-clamped rate after any cut - so the exact
+  // target is readable only while the pulse lasts; a held stimulus would
+  // read the recovery, not the cut.
+  const int64_t pulse_end = h.now_ms() + 25;
+  while (h.now_ms() < pulse_end) {
+    h.Advance(h.now_ms() + 5);
+    PingEchoMessage echo;
+    echo.seq = 1;
+    echo.send_time_us = (h.now_ms() - 150) * 1000;
+    echo.recv_time_us = h.now_ms() * 1000;
+    h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+  }
+  const PathSnapshot after = h.SnapshotOf("a");
+  EXPECT_GE(after.bandwidth_kbps, 2550)
+      << "the cut went under what the path delivered";
+  EXPECT_LE(after.bandwidth_kbps, 2950)
+      << "the saturated path did not cut to 0.85 x the 3000 it delivered "
+         "(a soft backoff from the ceiling would land near 8500)";
+  EXPECT_EQ(h.controller().estimate_counters().backoffs_hard, 1u);
+  EXPECT_EQ(h.controller().estimate_counters().backoffs_soft, 0u);
+  EXPECT_EQ(after.overuse_events, 1)
+      << "a hard backoff did not earn its eviction credit";
+}
+
+// Loss above the floor with a queue is hard evidence even on a path that
+// uses none of its rate: the backoff cuts to what it delivered, to the
+// floor here, and a single one does not evict.
+TEST(PathControllerBackoffTest, LossMakesTheBackoffHard) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 1900);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.data_kbps_ = 1000;
+  h.Advance(600);
+  ASSERT_EQ(h.SnapshotOf("a").bandwidth_kbps, 9700);
+
+  // The loss feeds continuously: the 1500 ms window reads it long before
+  // it decays, and the pulses keep the queue deep enough (the > 5 ms the
+  // loss evidence asks for) for the evidence to count. The first pulse's
+  // window is still too thin to clear the 5% line; the second's is not.
+  h.loss_ratio_ = 0.6;
+  DelayEcho(h, {"a"}, 700);
+  h.loss_ratio_ = 0.0;
+  h.Advance(h.now_ms() + 5);
+  const PathSnapshot after = h.SnapshotOf("a");
+  EXPECT_EQ(after.bandwidth_kbps, 2000)
+      << "the loss evidence did not cut the estimate to the floor";
+  EXPECT_GE(h.controller().estimate_counters().backoffs_hard, 1u);
+  // The first pulse flags by delay alone - the loss window is still too
+  // thin to clear the 5% line - so one soft step precedes the hard ones.
+  EXPECT_LE(h.controller().estimate_counters().backoffs_soft, 1u);
+  EXPECT_TRUE(after.active) << "one hard backoff evicted the path";
+  EXPECT_EQ(after.evictions, 0);
+}
+
+// Soft backoffs never enter the eviction ledger: as many of them as the
+// sustained-overuse rule wants, and the path is still there. The same
+// ledger fed by hard backoffs evicts - the contrast pins both halves of
+// the rule.
+TEST(PathControllerBackoffTest, SoftBackoffNeverCountsTowardEviction) {
+  ControllerHarness h(PathControllerConfig{});
+  // Two paths, both under the floor-pinned quota: the contrast needs a
+  // peer, because a load verdict on the last live path is demoted rather
+  // than evicted (see LastLivePathIsDemotedNotEvicted).
+  h.AddCandidate("a", false, 1900);
+  h.AddCandidate("b", false, 1900);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  ASSERT_EQ(h.SnapshotOf("a").bandwidth_kbps, 9700);
+  ASSERT_EQ(h.SnapshotOf("b").bandwidth_kbps, 9700);
+
+  // Eight soft pulses: the estimate steps down by the backoff factor
+  // each time (the backoff hold outlives its pulse, and the next pulse
+  // comes after it), never leaving the usable band, never counting
+  // toward an eviction.
+  DelayEcho(h, {"a", "b"}, 8 * 325);
+  EXPECT_GE(h.controller().estimate_counters().backoffs_soft, 4u);
+  EXPECT_EQ(h.controller().estimate_counters().backoffs_hard, 0u);
+  for (const char* id : {"a", "b"}) {
+    const PathSnapshot soft = h.SnapshotOf(id);
+    EXPECT_EQ(soft.overuse_events, 0);
+    EXPECT_EQ(soft.evictions, 0);
+    EXPECT_TRUE(soft.active);
+    EXPECT_GE(soft.bandwidth_kbps, 2000);
+  }
+
+  // The contrast: the same ledger fed by hard backoffs evicts on the
+  // fourth one inside the sustained window. Both paths take it - a load
+  // verdict on the last live path is demoted, not evicted, so the
+  // eviction has to land on a path whose peer is still up. The pulses
+  // come every 200 ms (a cadence `DelayEcho`'s calm cannot make), and
+  // the hold a backoff sets (2 x 66 + 60) just fits under it, so the
+  // ledger accumulates faster than its 600 ms window forgets.
+  h.data_kbps_ = 1000;
+  h.loss_ratio_ = 0.6;
+  const int64_t deadline = h.now_ms() + 4000;
+  while (h.now_ms() < deadline && h.SnapshotOf("a").active &&
+         h.SnapshotOf("b").active) {
+    const int64_t pulse_end = h.now_ms() + 25;
+    while (h.now_ms() < pulse_end) {
+      h.Advance(h.now_ms() + 5);
+      PingEchoMessage echo;
+      echo.seq = 1;
+      echo.send_time_us = (h.now_ms() - 100) * 1000;
+      echo.recv_time_us = h.now_ms() * 1000;
+      h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+      h.controller().OnPingEcho("b", echo, Timestamp::Millis(h.now_ms()));
+    }
+    h.Advance(h.now_ms() + 175);
+  }
+  const bool a_evicted = !h.SnapshotOf("a").active;
+  const bool b_evicted = !h.SnapshotOf("b").active;
+  EXPECT_TRUE(a_evicted || b_evicted)
+      << "four hard backoffs at the floor did not evict";
+  const PathSnapshot& out = a_evicted ? h.SnapshotOf("a") : h.SnapshotOf("b");
+  EXPECT_EQ(out.last_evict_reason, "sustained overload below 2 Mbps");
+  EXPECT_GE(h.controller().estimate_counters().backoffs_hard, 4u)
+      << "the eviction did not run through the hard backoffs";
+}
+
+// A load verdict on the last live path is demoted, not evicted: the
+// estimate goes to the floor, the ledger clears, and the path - the only
+// thing between the session and a blackout - stays.
+TEST(PathControllerEvictionTest, LastLivePathIsDemotedNotEvicted) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 1900);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.Advance(600);
+  ASSERT_EQ(h.SnapshotOf("a").bandwidth_kbps, 9700);
+
+  // The same recipe the soft/hard contrast uses: sustained loss at a
+  // thin delivery walks the estimate to the floor and accumulates the
+  // sustained-overuse ledger, which evicts at the fourth mark. On the
+  // last live path every such verdict demotes instead.
+  h.data_kbps_ = 1000;
+  h.loss_ratio_ = 0.6;
+  const int64_t deadline = h.now_ms() + 4000;
+  int pulses = 0;
+  while (h.now_ms() < deadline && pulses < 12) {
+    const int64_t pulse_end = h.now_ms() + 25;
+    while (h.now_ms() < pulse_end) {
+      h.Advance(h.now_ms() + 5);
+      PingEchoMessage echo;
+      echo.seq = 1;
+      echo.send_time_us = (h.now_ms() - 100) * 1000;
+      echo.recv_time_us = h.now_ms() * 1000;
+      h.controller().OnPingEcho("a", echo, Timestamp::Millis(h.now_ms()));
+    }
+    h.Advance(h.now_ms() + 175);
+    ++pulses;
+  }
+  const PathSnapshot after = h.SnapshotOf("a");
+  EXPECT_TRUE(after.active)
+      << "the last live path was evicted by a load verdict";
+  EXPECT_EQ(after.evictions, 0);
+  EXPECT_GE(h.controller().estimate_counters().demotions, 1u);
+  EXPECT_EQ(after.bandwidth_kbps, 2000)
+      << "the demotion did not leave the estimate at the floor";
+}
+
+// A verdict about the path itself - feedback lost - is not a load
+// verdict: it evicts even the last live path, and the way back is the
+// full cooldown plus a fresh handshake, not the fast readmission.
+TEST(PathControllerEvictionTest, FeedbackLostPathStillTakesTheFullHandshake) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a", false, 1900);
+  h.Start();
+  h.CompleteHandshake("a");
+  h.Advance(600);
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  const int handshakes_at_eviction = h.sink().handshakes("a");
+
+  // The feedback dies: nothing reaches the controller for this path
+  // again. The path is the last live one, and it still goes.
+  h.muted_.insert("a");
+  // The selection drops a feedback-dead path at once; the verdict itself
+  // lands after the death timer, and marks the path failed.
+  const int64_t deadline = h.now_ms() + 3000;
+  while (h.now_ms() < deadline &&
+         h.SnapshotOf("a").phase != PathPhase::kFailed) {
+    h.Advance(h.now_ms() + 20);
+  }
+  const PathSnapshot evicted = h.SnapshotOf("a");
+  EXPECT_FALSE(evicted.active) << "a feedback-lost path was kept alive";
+  EXPECT_EQ(evicted.phase, PathPhase::kFailed)
+      << "the feedback never ran out";
+  EXPECT_EQ(evicted.last_evict_reason, "feedback lost");
+  EXPECT_EQ(h.controller().estimate_counters().demotions, 0u)
+      << "a hard verdict was demoted";
+
+  // Past the full cooldown the recovery restarts the handshake.
+  h.Advance(h.now_ms() + 2500);
+  EXPECT_GT(h.sink().handshakes("a"), handshakes_at_eviction)
+      << "the recovery skipped the handshake";
+}
+
+// The whole set going silent at once - every path's feedback dying in the
+// same window - is a link blink, not one path going bad. The verdict
+// waits out the set-wide grace: the paths keep their phases and their
+// capacities, and when the echoes come back the set is reselected at the
+// next control pass without a handshake. (One path alone still takes the
+// full death path - that is the test above.)
+TEST(PathControllerEvictionTest, SetWideSilenceKeepsThePathsReady) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  ASSERT_TRUE(h.SnapshotOf("b").active);
+  const int handshakes_before = h.sink().handshakes("a") +
+                                h.sink().handshakes("b");
+
+  // Both paths lose feedback in the same window. Past the old death
+  // timer (250 ms) and well into the grace, they must still be paths of
+  // the set: not failed, not evicted, capacities untouched.
+  h.muted_.insert("a");
+  h.muted_.insert("b");
+  h.Advance(h.now_ms() + 1100);
+  const PathSnapshot a = h.SnapshotOf("a");
+  const PathSnapshot b = h.SnapshotOf("b");
+  EXPECT_NE(a.phase, PathPhase::kFailed)
+      << "a set-wide silence took the full death path";
+  EXPECT_NE(b.phase, PathPhase::kFailed)
+      << "a set-wide silence took the full death path";
+  EXPECT_EQ(a.evictions + b.evictions, 0)
+      << "a set-wide silence evicted";
+  EXPECT_GT(a.bandwidth_kbps, 0) << "the silence erased the capacity";
+  EXPECT_EQ(h.sink().handshakes("a") + h.sink().handshakes("b"),
+            handshakes_before)
+      << "the silence restarted a handshake";
+
+  // The echoes come back (the outage was a blink): the next control pass
+  // reselects both, without a handshake in between.
+  h.muted_.clear();
+  h.Advance(h.now_ms() + 100);
+  EXPECT_TRUE(h.SnapshotOf("a").active) << "the blink did not recover";
+  EXPECT_TRUE(h.SnapshotOf("b").active) << "the blink did not recover";
+  EXPECT_EQ(h.sink().handshakes("a") + h.sink().handshakes("b"),
+            handshakes_before)
+      << "the recovery shook hands";
+}
+
+// A silence that outlives the grace is a real outage: the verdict takes
+// the full death path - evict, fail, and a fresh handshake on the way
+// back.
+TEST(PathControllerEvictionTest, LongOutageStillTakesTheFullHandshake) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  const int handshakes_before = h.sink().handshakes("a");
+
+  h.muted_.insert("a");
+  h.muted_.insert("b");
+  // The grace is 1000 ms on top of the 250 ms death timer; hold the
+  // silence well past both.
+  const int64_t deadline = h.now_ms() + 4000;
+  while (h.now_ms() < deadline &&
+         h.SnapshotOf("a").phase != PathPhase::kFailed) {
+    h.Advance(h.now_ms() + 20);
+  }
+  EXPECT_EQ(h.SnapshotOf("a").phase, PathPhase::kFailed)
+      << "the outage never took the paths down";
+  EXPECT_EQ(h.SnapshotOf("a").last_evict_reason, "feedback lost");
+
+  // The links come back: the recovery restarts the handshake.
+  h.muted_.clear();
+  h.Advance(h.now_ms() + 2500);
+  EXPECT_GT(h.sink().handshakes("a"), handshakes_before)
+      << "the recovery skipped the handshake";
+}
+
+// A blackout of the whole set right after media had been flowing is not a
+// famine: for the hold window the ladders do not move; when the hold is
+// out and the set is still dark, the famine sheds a rung as usual.
+TEST(PathControllerBlackoutTest, BlackoutHoldsTheLaddersForItsHold) {
+  ControllerHarness h(PathControllerConfig{});
+  h.AddCandidate("a");
+  h.AddCandidate("b");
+  h.Start();
+  h.CompleteHandshake("a");
+  h.CompleteHandshake("b");
+  h.Advance(600);
+  h.sent_kbps_ = 3000;
+  h.data_kbps_ = 3000;
+  h.Advance(400);
+  ASSERT_TRUE(h.SnapshotOf("a").active);
+  const VideoResolution start_rung =
+      h.controller().quality().target().resolution;
+
+  // The whole set goes silent: both paths lose feedback within a window,
+  // both are evicted (a hard verdict each - the second one is the last
+  // live path and still goes), and the usable estimate falls to zero.
+  h.muted_.insert("a");
+  h.muted_.insert("b");
+  const int64_t deadline = h.now_ms() + 1500;
+  while (h.now_ms() < deadline &&
+         (h.SnapshotOf("a").active || h.SnapshotOf("b").active)) {
+    h.Advance(h.now_ms() + 20);
+  }
+  ASSERT_FALSE(h.SnapshotOf("a").active);
+  ASSERT_FALSE(h.SnapshotOf("b").active);
+  const int64_t blackout_started_at = h.now_ms();
+
+  // Inside the hold: the rung stays where it was, and the holds count.
+  h.Advance(blackout_started_at + 1200);
+  EXPECT_EQ(h.controller().quality().target().resolution, start_rung)
+      << "the ladders moved during the blackout hold";
+  EXPECT_GE(h.controller().estimate_counters().blackout_holds, 1u);
+
+  // The hold is 1500 ms; past it the zero usable is a famine again, and
+  // the famine sheds its first rung after its dwell and confirm
+  // (250 + 500 ms). Well past that the rung is down.
+  h.Advance(blackout_started_at + 3200);
+  EXPECT_NE(h.controller().quality().target().resolution, start_rung)
+      << "the famine never shed a rung after the hold was out";
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Quota counters in the scheduler
@@ -3882,8 +6181,8 @@ class MultipathSessionTest : public ::testing::Test {
 
   // `link` defaults to the accepting link; the usage and control plane
   // tests pass a link that stands in for the network instead.
-  void CreateSession(PathLink* link = nullptr) {
-    queue_.SendTask([this, link] {
+  void CreateSession(PathLink* link = nullptr, int start_fps = 30) {
+    queue_.SendTask([this, link, start_fps] {
       MultipathSessionConfig config;
       config.name = "test";
       config.session_id = 1;
@@ -3891,6 +6190,7 @@ class MultipathSessionTest : public ::testing::Test {
       config.queue = queue_.Get();
       config.field_trials = &field_trials_;
       config.link = link != nullptr ? link : &link_;
+      config.controller.quality.start_fps = start_fps;
       // Media the tests push through `SendRtp` (the transport the Call
       // uses) has to match what the scheduler strips and protects.
       config.send_media_payload_type = kTestMediaPayloadType;
@@ -4073,30 +6373,38 @@ class MultipathSessionTest : public ::testing::Test {
 
   // The peer's cumulative probe byte counter, integrated for the connect
   // probe step that is running: the same arithmetic the controller tests
-  // use, fed to the session through its wire reports.
+  // use, fed to the session through its wire reports. A delivered step
+  // feeds its own wire bytes - the verdict reads the burst over the step's
+  // own duration, the window the emitting scheduler fills at the step rate.
   void IntegrateProbe(const std::string& id, int64_t now_ms) {
     ProbeFeed& feed = probe_feeds_[id];
     const PathSnapshot snapshot = SnapshotOf(id);
-    const bool step_changed = snapshot.probing &&
-                              (snapshot.rate_kbps != feed.rate_kbps ||
-                               !feed.was_probing);
-    if (step_changed) {
+    if (!snapshot.probing) {
+      feed.was_probing = false;
+      return;
+    }
+    const bool fresh_step =
+        !feed.was_probing ||
+        (snapshot.rate_kbps != feed.rate_kbps &&
+         now_ms >= feed.step_emit_until_ms);
+    if (fresh_step) {
       feed.step_start_ms = now_ms;
       feed.step_base = feed.bytes;
       ++feed.step_index;
       const PathControllerConfig controller_config;
-      int duration_ms = controller_config.probe_duration_ms;
-      if (feed.step_index <
-          static_cast<int>(controller_config.connect_probe_steps.size())) {
-        duration_ms =
-            controller_config.connect_probe_steps[feed.step_index].duration_ms;
-      }
-      feed.step_bytes = static_cast<uint64_t>(snapshot.rate_kbps) * 125 * 2 *
+      const int duration_ms =
+          feed.step_index <
+                  static_cast<int>(controller_config.connect_probe_steps.size())
+              ? controller_config.connect_probe_steps[feed.step_index]
+                    .duration_ms
+              : controller_config.probe_duration_ms;
+      feed.step_emit_until_ms = now_ms + duration_ms;
+      feed.step_bytes = static_cast<uint64_t>(snapshot.rate_kbps) * 125 *
                         static_cast<uint64_t>(duration_ms) / 1000;
       feed.rate_kbps = snapshot.rate_kbps;
     }
     feed.was_probing = snapshot.probing;
-    if (snapshot.probing && feed.step_start_ms >= 0) {
+    if (feed.step_start_ms >= 0) {
       const PathControllerConfig controller_config;
       const ProbeStep& step =
           feed.step_index <
@@ -4197,6 +6505,7 @@ class MultipathSessionTest : public ::testing::Test {
   struct ProbeFeed {
     uint64_t bytes = 0;
     int64_t step_start_ms = -1;
+    int64_t step_emit_until_ms = -1;
     uint64_t step_base = 0;
     uint64_t step_bytes = 0;
     int rate_kbps = -1;
@@ -4389,6 +6698,26 @@ TEST_F(MultipathSessionTest, CollectUsageTxBytesMatchTheNetworkCount) {
           << "usage reported " << usage->paths[0].tx_bytes
           << " wire bytes, the network counted " << entered;
     }
+  });
+  DestroySession();
+}
+
+TEST_F(MultipathSessionTest, FpsLadderHoldsBeforeTheFirstPath) {
+  // Before the first path comes up the usable bandwidth reads zero - a
+  // famine that is not a measurement. A 60 fps session ticks without any
+  // candidate: the ladder holds its start rung and records nothing.
+  CreateSession(&network_link_, /*start_fps=*/60);
+  queue_.SendTask([this] {
+    for (int i = 0; i < 20; ++i) {
+      session->TickForTest();
+      DriveSession(clock_.CurrentTime().ms() + 50, {});
+    }
+    const SessionStats stats = session->GetStats();
+    EXPECT_FALSE(stats.media_ready);
+    EXPECT_EQ(stats.quality.fps, 60)
+        << "the startup famine moved the framerate";
+    EXPECT_TRUE(stats.fps_changes.empty())
+        << "the startup famine recorded a rung";
   });
   DestroySession();
 }
@@ -4634,17 +6963,18 @@ TEST_F(MultipathSessionTest, EvictedLeasedPathReportsTheWindowEvictionReason) {
     ASSERT_TRUE(SnapshotOf("relay-01").active);
 
     // The path breaks: no reports and no echoes come back. The controller
-    // waits out the feedback timeout and declares it dead.
+    // waits out the feedback timeout - plus the set-wide grace, which a
+    // one path session is always in (M8-B) - and declares it dead.
     DriveProfile dead;
     dead.on_tick = alive.on_tick;
-    DriveSession(t0 + 3200, dead);
+    DriveSession(t0 + 3600, dead);
     const PathSnapshot evicted = SnapshotOf("relay-01");
     EXPECT_EQ(evicted.phase, PathPhase::kFailed);
     EXPECT_EQ(evicted.evictions, 1);
     EXPECT_EQ(evicted.last_evict_reason, "feedback lost");
 
     // The window that saw it reports the eviction to the server.
-    DriveSession(t0 + 4400, dead);
+    DriveSession(t0 + 4800, dead);
     ASSERT_GE(server.usage_reports().size(), 2u);
     bool reported = false;
     for (const UsageReport& report : server.usage_reports()) {

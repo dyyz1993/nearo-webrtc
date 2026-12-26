@@ -70,6 +70,16 @@ struct ReassemblerConfig {
   // between the active paths, which the RTT similarity of the selected set
   // keeps small.
   int straggler_grace_ms = 10;
+  // Dead gap watchdog: a gap released to the RTP stack that RTX has not
+  // filled within this long never fills - the packet is gone and every
+  // frame behind it is undecodable until the next key frame. The session
+  // keeps this at twice the smallest active round trip plus a margin (see
+  // `MultipathSession::ApplyControllerOutput`); when a gap outlives it the
+  // reassembler fires `dead_gap_callback` once per gap. Without the
+  // watchdog a single unrepaired hole parks the receiver for the WebRTC
+  // 3 s no-decodable-frame timeout (measured: one 3.2 s stall, 90 frames
+  // dropped in the frame buffer at once).
+  int dead_gap_timeout_ms = 1000;
 };
 
 struct ReassemblerStats {
@@ -90,6 +100,10 @@ struct ReassemblerStats {
   int64_t total_hold_ms = 0;
   int64_t max_hold_ms = 0;
   size_t pending_packets = 0;
+  // Released gaps the watchdog gave up on (one fire per gap; a gap that
+  // fills later - a very late RTX - still shows as a dead gap fire).
+  uint64_t dead_gaps = 0;
+  size_t open_gaps = 0;
 };
 
 // Receiver side data plane of the multipath transport.
@@ -125,6 +139,10 @@ class PathReassembler {
   // receiver's dependency descriptor unwrapper - which cannot go
   // backwards - would corrupt the frame ids of everything after it.
   bool RtxStillNeeded(uint16_t sequence_number) const;
+  // The RTX path delivered a retransmission of `sequence_number` that was
+  // needed: a released gap it fills is closed, and the watchdog stops
+  // counting it towards a key frame rescue.
+  void OnRtxFilled(uint16_t sequence_number);
   // RTX (and any other RTP): passed through at once.
   void OnOtherRtp(std::span<const uint8_t> rtp, Timestamp arrival);
   // Payload of a kParity frame.
@@ -134,6 +152,16 @@ class PathReassembler {
   // spread of the active path set is waited out instead of being repaired
   // as if it were loss. The session follows the controller's selection.
   void set_straggler_grace_ms(int ms) { straggler_grace_ms_ = ms; }
+  // Dead gap watchdog (see `ReassemblerConfig::dead_gap_timeout_ms`). The
+  // session follows the round trip times of the active set. The callback
+  // fires on the session queue, in the middle of the datagram handling
+  // that ran the pump - it has to be cheap and non-reentrant (the session
+  // rate limits what it does with it).
+  void set_dead_gap_timeout_ms(int ms) { dead_gap_timeout_ms_ = ms; }
+  void set_dead_gap_callback(
+      std::function<void(uint32_t sequence, Timestamp now)> callback) {
+    dead_gap_callback_ = std::move(callback);
+  }
 
   // Runs deadline handling. Returns the next deadline or infinity.
   Timestamp Pump(Timestamp now);
@@ -185,6 +213,8 @@ class PathReassembler {
   const ReassemblerConfig config_;
   // Live view of `config_.straggler_grace_ms`, set by the session.
   int straggler_grace_ms_;
+  // Live view of `config_.dead_gap_timeout_ms`, set by the session.
+  int dead_gap_timeout_ms_;
   const DeliverRtp deliver_;
 
   uint32_t highest_sequence_ = 0;
@@ -195,6 +225,10 @@ class PathReassembler {
   // the time: holes the receiver can only fill with RTX. Everything else
   // behind `next_release_` was delivered.
   std::set<uint32_t> released_gaps_;
+  // The released gaps with the time each was released at: the watchdog
+  // state. An entry leaves when the gap fills (RTX or a very late
+  // original) or when the watchdog fires on it.
+  std::map<uint32_t, Timestamp> open_gaps_;
   std::map<uint32_t, PendingPacket> pending_;  // Keyed by extended sequence.
   std::map<uint32_t, Group> groups_;           // Keyed by first sequence.
 
@@ -209,6 +243,7 @@ class PathReassembler {
   };
   std::deque<FrameOutcome> frame_outcomes_;
   uint32_t consecutive_incomplete_ = 0;
+  std::function<void(uint32_t sequence, Timestamp now)> dead_gap_callback_;
 
   ReassemblerStats stats_;
 };

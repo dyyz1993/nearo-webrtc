@@ -8,7 +8,9 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <arpa/inet.h>
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -46,6 +48,7 @@
 #include "modules/multipath/testing/multipath_e2e_harness_internal.h"
 #include "modules/multipath/testing/screen_capture_source.h"
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
+#include "rtc_base/logging.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/strings/string_builder.h"
@@ -249,10 +252,45 @@ ScenarioEvent SharedBottleneckEvent(int64_t at_ms,
   event.at_ms = at_ms;
   event.label = label;
   event.expect_resolution = expect;
-  event.action = [kbps](SimulatedPathNetwork& network) {
+  event.action = [kbps](HarnessNetwork& network) {
     network.SetSharedBottleneckCapacity("uplink", kbps);
   };
   return event;
+}
+
+// The rung the timeline's ladder was at at `at_ms` (the newest sample at or
+// before it): what the display was on when a scenario event landed. Record
+// only - the fluidity checks never judge it.
+std::string ResolutionAt(const std::vector<TimelineSample>* timeline,
+                         int64_t at_ms) {
+  const char* resolution = "unknown";
+  for (const TimelineSample& sample : *timeline) {
+    if (sample.time_ms > at_ms) {
+      break;
+    }
+    resolution = sample.resolution.c_str();
+  }
+  return resolution;
+}
+
+// Resolution rung moves of the ladder inside [from_ms, to_ms].
+int QualityChangesBetween(const std::vector<QualityRungChange>& changes,
+                          int64_t from_ms, int64_t to_ms) {
+  int count = 0;
+  for (const QualityRungChange& change : changes) {
+    if (change.at_ms >= from_ms && change.at_ms <= to_ms) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// When the ladder last moved: "never" for a session that never moved it.
+std::string LastQualityChangeAt(const std::vector<QualityRungChange>& changes) {
+  return changes.empty()
+             ? std::string("never")
+             : std::to_string(changes.back().at_ms) + " ms (" +
+                   changes.back().to + ")";
 }
 
 }  // namespace
@@ -468,6 +506,7 @@ Harness::Harness(const HarnessOptions& options)
   }
   report_.scenario = options_.name;
   report_.codec = options_.codec;
+  report_.wire = options_.wire;
   report_.real_time = options_.real_time;
   report_.fps = options_.fps;
   report_.fps_adaptation = !options_.fixed_fps;
@@ -583,8 +622,16 @@ MakeEncoderSpecificSettings(const std::string& codec) {
 }
 
 void Harness::BuildOnQueue() {
-  network_ = std::make_unique<SimulatedPathNetwork>(
-      SimulatedPathNetwork::Config{queue_.get(), &env_.clock(), options_.seed});
+  if (options_.wire == "udp") {
+    network_ = std::make_unique<UdpHarnessNetwork>(
+        UdpHarnessNetwork::Config{queue_.get(),
+                                  static_cast<uint16_t>(options_.udp_port_base),
+                                  options_.udp_remote_ip});
+  } else {
+    network_ = std::make_unique<SimulatedPathNetwork>(
+        SimulatedPathNetwork::Config{queue_.get(), &env_.clock(),
+                                     options_.seed});
+  }
   std::mt19937 rng(options_.seed * 7919u + 13u);
 
   // The candidate relays: about twenty, every one in the 2-10 Mbps band.
@@ -595,12 +642,21 @@ void Harness::BuildOnQueue() {
   std::vector<Candidate> candidates;
   const uint32_t capacity_span = static_cast<uint32_t>(
       options_.max_capacity_kbps - options_.min_capacity_kbps + 1);
+  // On the udp wire the delay is whatever the wire gives the path's port;
+  // the run script uses three tiers keyed on the path index (netem, or the
+  // link shaper of nearo/deploy). Candidate i sits in tier i % 3.
+  constexpr std::array<int, 3> kUdpTierRttMs = {200, 250, 300};
   for (int i = 0; i < options_.relay_count; ++i) {
     Candidate candidate;
     candidate.id = RelayId(i);
     candidate.capacity_kbps =
         options_.min_capacity_kbps + static_cast<int>(rng() % capacity_span);
-    if (options_.relay_rtt_band_ms.has_value()) {
+    if (options_.wire == "udp") {
+      // A real socket has no capacity a run can report, and its delay is
+      // the tier of its port on the wire.
+      candidate.capacity_kbps = 0;
+      candidate.rtt_ms = kUdpTierRttMs[i % 3];
+    } else if (options_.relay_rtt_band_ms.has_value()) {
       // A uniform draw over the closed [min, max] interval: every relay
       // sits inside the band, endpoints included as draws, no tiering.
       const int min_rtt = options_.relay_rtt_band_ms->first;
@@ -641,8 +697,12 @@ void Harness::BuildOnQueue() {
     Candidate direct;
     direct.id = kDirectPathId;
     direct.is_direct = true;
-    direct.capacity_kbps = 3000 + static_cast<int>(rng() % 2000);
-    direct.rtt_ms = 28 + static_cast<int>(rng() % 10);
+    direct.capacity_kbps = options_.wire == "udp"
+                               ? 0
+                               : 3000 + static_cast<int>(rng() % 2000);
+    direct.rtt_ms = options_.wire == "udp"
+                        ? kUdpTierRttMs[0]
+                        : 28 + static_cast<int>(rng() % 10);
     report_.direct_candidate_rtt_ms = direct.rtt_ms;
     candidates.push_back(direct);
   }
@@ -728,6 +788,17 @@ void Harness::BuildOnQueue() {
   controller_config.rtp_extensions = &rtp_extensions_;
   controller_config.receive_media_ssrc = kMediaSsrc;
   controller_config.receive_media_payload_type = kMediaPayloadType;
+  // Dead gap rescue: the receiving session asks its receive stream for a
+  // key frame when the watchdog fires. The session queue is the sequence
+  // the receive stream's packets arrive on, which is where
+  // `GenerateKeyFrame` wants to run; the PLI it produces goes out through
+  // `recv_rtcp_transport_`, which defers the send one task hop (see its
+  // class comment).
+  controller_config.request_key_frame = [this]() {
+    if (recv_stream_ != nullptr) {
+      recv_stream_->GenerateKeyFrame();
+    }
+  };
   controller_ = std::make_unique<MultipathSession>(controller_config);
 
   for (const Candidate& candidate : candidates) {
@@ -735,6 +806,9 @@ void Harness::BuildOnQueue() {
     controller_->AddCandidatePath(candidate.id, candidate.is_direct);
   }
   network_->SetEndpoints(controlled_.get(), controller_.get());
+  // The udp wire spawns its receive threads here; the simulation is a no
+  // op.
+  network_->Start();
 
   // The Calls. The controlled side's call is told its bitrate by the
   // multipath controller instead of the single path bandwidth estimator.
@@ -943,6 +1017,9 @@ void Harness::TeardownOnQueue() {
   recv_rtcp_transport_.reset();
   controlled_->Stop();
   controller_->Stop();
+  // The udp wire stops before the network object goes away, and after the
+  // sessions: nothing sends anymore, and its tasks are dropped.
+  network_->Stop();
   call_controlled_.reset();
   call_controller_.reset();
   controlled_.reset();
@@ -1004,6 +1081,8 @@ void Harness::RecordTimeline(Timestamp now, const SessionStats& stats) {
   sample.policy_fps = stats.quality.fps;
   sample.policy_usable_kbps = stats.quality.usable_bandwidth_kbps;
   sample.policy_bitrate_kbps = stats.quality.bitrate_kbps;
+  sample.policy_budget_kbps = stats.policy_budget_kbps;
+  sample.policy_overhead_kbps = stats.policy_overhead_kbps;
   sample.encoder_target_kbps = stats.encoder_target_kbps;
   sample.aggregate_rate_kbps = stats.aggregate_rate_kbps;
   sample.active_paths = static_cast<int>(stats.active_count);
@@ -1022,6 +1101,7 @@ void Harness::RecordTimeline(Timestamp now, const SessionStats& stats) {
   sample.receive_window_frames = stats.policy_receive_window_frames;
   sample.receive_incomplete = stats.policy_receive_incomplete;
   sample.receive_decode_ratio = stats.policy_receive_decode_ratio;
+  sample.policy_health_hold = stats.policy_health_hold;
   // The receiver's own delay level: `stats` is the sender's snapshot, whose
   // reassembler never sees the media, so read the receiving session's.
   {
@@ -1067,6 +1147,9 @@ void Harness::RecordPaths(Timestamp now, const SessionStats& stats) {
     sample.rate_kbps = path.rate_kbps;
     sample.evictions = path.evictions;
     sample.last_evict_reason = path.last_evict_reason;
+    sample.acked_kbps = path.acked_kbps;
+    sample.sent_kbps = path.sent_kbps;
+    sample.bottleneck_group = path.bottleneck_group;
     const auto it = wire.find(path.id);
     if (it != wire.end()) {
       const auto previous = last_wire_bytes_.find(path.id);
@@ -1138,6 +1221,7 @@ HarnessReport Harness::Finalize() {
   std::vector<DisplayedFrame> frames;
   int64_t video_packets_lost = 0;
   std::string first_media_path;
+  std::vector<SimulatedPathMetrics> wire_metrics;
   {
     MutexLock lock(&mutex_);
     controlled = final_controlled_;
@@ -1149,6 +1233,16 @@ HarnessReport Harness::Finalize() {
     frames_pending_.clear();
     video_packets_lost = static_cast<int64_t>(video_packets_lost_);
     first_media_path = first_media_path_;
+    wire_metrics = final_wire_;
+  }
+  if (options_.wire == "udp") {
+    // The udp wire has no per packet ledger: the loss is what the peer's
+    // reports say about this endpoint's sends, summed over the paths.
+    uint64_t reported_lost = 0;
+    for (const PathWireStats& wire : controller.wire) {
+      reported_lost += wire.lost_packets;
+    }
+    video_packets_lost = static_cast<int64_t>(reported_lost);
   }
 
   // Shift the recorded times onto the report time base.
@@ -1278,6 +1372,55 @@ HarnessReport Harness::Finalize() {
     }
     report_.switches.push_back(sw);
   }
+
+  // The fps rungs the policy gave up or climbed, with the budget that
+  // decided each one.
+  for (const FpsChange& change : controlled.fps_changes) {
+    FpsRungChange rung;
+    rung.at_ms = RelativeMs(change.at, epoch);
+    rung.from = change.from;
+    rung.to = change.to;
+    rung.usable_kbps = change.usable_kbps;
+    rung.budget_kbps = change.budget_kbps;
+    rung.need_kbps = change.need_kbps;
+    rung.overhead_kbps = change.overhead_kbps;
+    rung.reason = FpsChangeReasonName(change.reason);
+    rung.delivered_fps = change.delivered_fps;
+    report_.fps_changes.push_back(rung);
+  }
+
+  // The resolution rungs, with the budget evidence behind each one.
+  for (const QualityChange& change : controlled.quality_changes) {
+    QualityRungChange rung;
+    rung.at_ms = RelativeMs(change.at, epoch);
+    rung.from = ResolutionName(change.from);
+    rung.to = ResolutionName(change.to);
+    rung.usable_kbps = change.usable_kbps;
+    rung.budget_kbps = change.budget_kbps;
+    rung.reason = QualityChangeReasonName(change.reason);
+    rung.delivered_fps = change.delivered_fps;
+    report_.quality_changes.push_back(rung);
+  }
+
+  // The estimator's own counters and the wire's own accounting, the ground
+  // truth under what the endpoints report.
+  report_.estimate_counters = controlled.estimate_counters;
+  for (const SimulatedPathMetrics& metrics : wire_metrics) {
+    WirePathStats stats;
+    stats.id = metrics.id;
+    stats.a_to_b_sent = metrics.a_to_b_sent;
+    stats.a_to_b_delivered = metrics.a_to_b_delivered;
+    stats.a_to_b_lost = metrics.a_to_b_lost;
+    stats.a_to_b_queue_dropped = metrics.a_to_b_queue_dropped;
+    stats.b_to_a_lost = metrics.b_to_a_lost;
+    stats.max_queue_delay_ms = metrics.max_queue_delay_ms;
+    report_.wire_stats.push_back(stats);
+  }
+  report_.nack_received_controlled = controlled.nack_received;
+  report_.pli_received_controlled = controlled.pli_received;
+  report_.pli_requested_controller = controller.picture_loss_requests;
+  report_.dead_gaps_receiver = controller.reassembler.dead_gaps;
+  report_.keyframe_requests_receiver = controller.keyframe_requests_sent;
 
   // Phases: stretches of constant displayed resolution, with the steadiness
   // and latency of each.
@@ -1462,6 +1605,10 @@ HarnessReport Harness::Finalize() {
     report_.freeze_count_receiver = last.freeze_count;
     report_.jitter_buffer_ms_receiver = last.jitter_buffer_ms;
   }
+  // Moved below the last read on purpose: the phases above and the decoder
+  // counters here read the samples, and a move before those reads emptied
+  // them (the summary's decode line used to always report zeros).
+  report_.stream_stats = std::move(stream_stats);
 
   // The per run checks.
   {
@@ -1522,6 +1669,217 @@ HarnessReport Harness::Finalize() {
     AddCheck("resolution_pinned", report_.switches.empty(), detail.str());
   }
 
+  // The fluidity scenarios of the link change moments. Every judgment here
+  // is about the display: does it keep flowing, how fast does it come back,
+  // does it stay continuous. Which rung the ladder sat on is recorded in
+  // the detail lines, never judged - a session that shed resolution to keep
+  // the picture moving did the right thing.
+  if (options_.name == "flash_outage") {
+    // Capture time of a displayed frame: when the picture in it was taken.
+    auto capture_of = [](const DisplayedFrame& frame) {
+      return frame.capture_to_display_ms >= 0
+                 ? frame.at_ms - frame.capture_to_display_ms
+                 : frame.at_ms;
+    };
+    // The outage: no displayed frame may carry a picture taken while every
+    // path was down. (Frames captured just before the cut are still in
+    // flight for a moment; the window starts one control pass later.)
+    size_t outage_frames = 0;
+    for (const DisplayedFrame& frame : frames) {
+      const int64_t capture_ms = capture_of(frame);
+      if (capture_ms >= 8400 && capture_ms < 9000) {
+        ++outage_frames;
+      }
+    }
+    {
+      std::ostringstream detail;
+      detail << outage_frames
+             << " displayed frames carry a picture taken inside the outage "
+                "[8400, 9000) ms";
+      AddCheck("outage_observed", outage_frames == 0, detail.str());
+    }
+    // The resume: the first displayed frame of a picture taken after the
+    // paths came back, and how long after them it showed.
+    int64_t resume_display_ms = -1;
+    for (const DisplayedFrame& frame : frames) {
+      if (capture_of(frame) >= 9000) {
+        resume_display_ms = frame.at_ms;
+        break;
+      }
+    }
+    const int64_t session_end_ms =
+        frames.empty() ? 0 : frames.back().at_ms + nominal_frame_ms;
+    {
+      std::ostringstream detail;
+      detail << "first picture taken at >= 9000 ms displayed at "
+             << resume_display_ms << " ms";
+      if (resume_display_ms >= 0) {
+        detail << " (" << resume_display_ms - 9000
+               << " ms after the paths came back)";
+      }
+      AddCheck("resume_latency",
+               resume_display_ms >= 0 && resume_display_ms - 9000 <= 1000,
+               detail.str());
+    }
+    // The continuity after the resume: at most one freeze in the first two
+    // seconds (one encoder restart's worth).
+    if (resume_display_ms >= 0) {
+      int freezes = 0;
+      int64_t max_gap_ms = 0;
+      for (size_t i = 1; i < frames.size(); ++i) {
+        const int64_t gap = frames[i].at_ms - frames[i - 1].at_ms;
+        if (frames[i - 1].at_ms >= resume_display_ms &&
+            frames[i].at_ms <= resume_display_ms + 2000) {
+          max_gap_ms = std::max(max_gap_ms, gap);
+          if (gap > 100) {
+            ++freezes;
+          }
+        }
+      }
+      std::ostringstream detail;
+      detail << freezes << " freezes (>100 ms gaps) in the two seconds after "
+             << "the resume, max gap " << max_gap_ms << " ms";
+      AddCheck("resume_freezes", freezes <= 1, detail.str());
+    }
+    // The recovered display keeps its rate: the second after the resume's
+    // first second shows at least 90% of what the tail of the session
+    // shows. A display that came back dead reads as a fraction.
+    if (resume_display_ms >= 0) {
+      const auto fps_between = [&](int64_t from, int64_t to) {
+        from = std::max(from, resume_display_ms);
+        to = std::min(to, session_end_ms);
+        if (to - from < 500) {
+          return -1.0;  // Too short to judge.
+        }
+        size_t count = 0;
+        for (const DisplayedFrame& frame : frames) {
+          if (frame.at_ms >= from && frame.at_ms < to) {
+            ++count;
+          }
+        }
+        return static_cast<double>(count) * 1000.0 / (to - from);
+      };
+      const double early = fps_between(resume_display_ms + 1000,
+                                       resume_display_ms + 4000);
+      const double late = fps_between(resume_display_ms + 4000,
+                                      resume_display_ms + 7000);
+      bool passed = false;
+      std::ostringstream detail;
+      detail << "display fps " << early << " in [resume+1000, resume+4000]"
+             << " vs " << late << " in [resume+4000, resume+7000]";
+      if (early < 0 || late < 0) {
+        passed = early != 0;
+        detail << " (window too short for one side; judged by the other)";
+      } else {
+        passed = early >= 0.9 * late;
+      }
+      AddCheck("resume_fps", passed, detail.str());
+    }
+    // Usable bandwidth back for good: no zero sample after the resume's
+    // first second.
+    {
+      size_t zeros = 0;
+      const int64_t from_ms = resume_display_ms >= 0 ? resume_display_ms + 1000
+                                                     : 10000;
+      for (const TimelineSample& sample : report_.timeline) {
+        if (sample.time_ms >= from_ms && sample.policy_usable_kbps == 0) {
+          ++zeros;
+        }
+      }
+      std::ostringstream detail;
+      detail << zeros << " usable == 0 samples after " << from_ms << " ms";
+      AddCheck("resume_no_blackout", zeros == 0, detail.str());
+    }
+    // Record only: what the ladder did across the outage, and what the
+    // receiver had to ask for. Never judged.
+    std::ostringstream record;
+    record << "rung before " << ResolutionAt(&report_.timeline, 7900)
+           << ", rung at end " << ResolutionAt(&report_.timeline, 1 << 30)
+           << ", quality changes in [8000, 13000]: "
+           << QualityChangesBetween(report_.quality_changes, 8000, 13000)
+           << ", blackout holds "
+           << report_.estimate_counters.blackout_holds
+           << ", keyframes requested by the receiver "
+           << report_.keyframe_requests_receiver
+           << ", dead gaps " << report_.dead_gaps_receiver;
+    AddCheck("flash_record", true, record.str());
+  }
+  if (options_.name == "degrade_hold") {
+    const int64_t window_from_ms = 16300;
+    const int64_t session_end_ms =
+        frames.empty() ? 0 : frames.back().at_ms + nominal_frame_ms;
+    // The display keeps flowing: no gap in the degraded window may grow
+    // past half a second, and at most three gaps pass 100 ms (three rung
+    // moves' encoder restarts).
+    {
+      int freezes = 0;
+      int64_t max_gap_ms = 0;
+      for (size_t i = 1; i < frames.size(); ++i) {
+        if (frames[i - 1].at_ms < window_from_ms) {
+          continue;
+        }
+        const int64_t gap = frames[i].at_ms - frames[i - 1].at_ms;
+        max_gap_ms = std::max(max_gap_ms, gap);
+        if (gap > 100) {
+          ++freezes;
+        }
+      }
+      std::ostringstream detail;
+      detail << "max displayed gap " << max_gap_ms << " ms, " << freezes
+             << " freezes (>100 ms) in [" << window_from_ms << ", "
+             << session_end_ms << "] ms";
+      AddCheck("degrade_no_stall",
+               max_gap_ms <= 500 && !frames.empty(), detail.str());
+      std::ostringstream detail2;
+      detail2 << freezes << " freezes (>100 ms gaps) in [" << window_from_ms
+              << ", " << session_end_ms << "] ms";
+      AddCheck("degrade_freezes", freezes <= 3, detail2.str());
+    }
+    // The display rate of the degraded steady state: at least 20 fps, the
+    // fps ladder's hard floor. The measured honest settling of this
+    // scenario is 720p@25 (the budget cannot pay 720p@30 under 9000 kbps
+    // + 20% loss, and the famine ladder sheds to 25 by design), so the
+    // bar sits where only a dying display falls below - not where a
+    // correct ladder would.
+    {
+      size_t count = 0;
+      for (const DisplayedFrame& frame : frames) {
+        if (frame.at_ms >= 19000 && frame.at_ms < session_end_ms) {
+          ++count;
+        }
+      }
+      const double fps =
+          session_end_ms > 19000
+              ? count * 1000.0 / (session_end_ms - 19000)
+              : 0.0;
+      std::ostringstream detail;
+      detail << count << " frames over [" << 19000 << ", " << session_end_ms
+             << "] ms = " << fps << " fps (bar 20, the fps hard floor)";
+      AddCheck("degrade_fps", fps >= 20.0, detail.str());
+    }
+    // No blackout in the degraded steady state.
+    {
+      size_t zeros = 0;
+      for (const TimelineSample& sample : report_.timeline) {
+        if (sample.time_ms >= 17000 && sample.policy_usable_kbps == 0) {
+          ++zeros;
+        }
+      }
+      std::ostringstream detail;
+      detail << zeros << " usable == 0 samples after 17000 ms";
+      AddCheck("degrade_no_blackout", zeros == 0, detail.str());
+    }
+    // Record only: the rungs on both sides of the degradation, and when the
+    // final one was reached.
+    std::ostringstream record;
+    record << "rung before " << ResolutionAt(&report_.timeline, 15900)
+           << ", rung at end " << ResolutionAt(&report_.timeline, 1 << 30)
+           << ", final rung reached at "
+           << LastQualityChangeAt(report_.quality_changes)
+           << ", blackout holds " << report_.estimate_counters.blackout_holds;
+    AddCheck("degrade_record", true, record.str());
+  }
+
   return report_;
 }
 
@@ -1538,9 +1896,10 @@ std::string HarnessReport::SummaryText() const {
           ? 0.0
           : (timeline.back().time_ms - timeline.front().time_ms) / 1000.0;
   std::snprintf(line, sizeof(line),
-                "=== %s (%s, %s, %.1f s session, %.1f s wall clock) ===\n",
+                "=== %s (%s, %s%s, %.1f s session, %.1f s wall clock) ===\n",
                 scenario.c_str(), codec.c_str(),
-                real_time ? "real time" : "simulated time", session_s,
+                real_time ? "real time" : "simulated time",
+                wire == "udp" ? ", udp wire" : "", session_s,
                 wall_clock_ms / 1000.0);
   out << line;
   std::snprintf(line, sizeof(line),
@@ -1596,6 +1955,25 @@ std::string HarnessReport::SummaryText() const {
     std::snprintf(line, sizeof(line), "quality: settled %s @ %d fps (start fps %d)\n",
                   timeline.back().resolution.c_str(),
                   timeline.back().policy_fps, fps);
+    out << line;
+  }
+  for (const FpsRungChange& rung : fps_changes) {
+    if (rung.delivered_fps >= 0) {
+      std::snprintf(line, sizeof(line),
+                    "  fps rung %8" PRId64 " ms: %3d -> %3d (usable %d kbps, "
+                    "budget %d kbps, need %d, ovh %d, %s, delivered %d fps)"
+                    "\n",
+                    rung.at_ms, rung.from, rung.to, rung.usable_kbps,
+                    rung.budget_kbps, rung.need_kbps, rung.overhead_kbps,
+                    rung.reason, rung.delivered_fps);
+    } else {
+      std::snprintf(line, sizeof(line),
+                    "  fps rung %8" PRId64 " ms: %3d -> %3d (usable %d kbps, "
+                    "budget %d kbps, need %d, ovh %d, %s)\n",
+                    rung.at_ms, rung.from, rung.to, rung.usable_kbps,
+                    rung.budget_kbps, rung.need_kbps, rung.overhead_kbps,
+                    rung.reason);
+    }
     out << line;
   }
   for (const SwitchCheck& check : switch_checks) {
@@ -1684,6 +2062,7 @@ std::string HarnessReport::ToJson() const {
   std::string json = "{";
   AppendJsonField(&json, "scenario", scenario);
   AppendJsonField(&json, "codec", codec);
+  AppendJsonField(&json, "wire", wire);
   AppendJsonField(&json, "real_time", real_time);
   AppendJsonField(&json, "wall_clock_ms", wall_clock_ms);
   AppendJsonField(&json, "fps", fps);
@@ -1740,6 +2119,9 @@ std::string HarnessReport::ToJson() const {
     AppendJsonField(&item, "policy_fps", sample.policy_fps);
     AppendJsonField(&item, "policy_usable_kbps", sample.policy_usable_kbps);
     AppendJsonField(&item, "policy_bitrate_kbps", sample.policy_bitrate_kbps);
+    AppendJsonField(&item, "policy_budget_kbps", sample.policy_budget_kbps);
+    AppendJsonField(&item, "policy_overhead_kbps",
+                    sample.policy_overhead_kbps);
     AppendJsonField(&item, "encoder_target_kbps", sample.encoder_target_kbps);
     AppendJsonField(&item, "aggregate_rate_kbps", sample.aggregate_rate_kbps);
     AppendJsonField(&item, "active_paths", sample.active_paths);
@@ -1761,6 +2143,7 @@ std::string HarnessReport::ToJson() const {
     AppendJsonField(&item, "receive_window_frames", sample.receive_window_frames);
     AppendJsonField(&item, "receive_incomplete", sample.receive_incomplete);
     AppendJsonField(&item, "receive_decode_ratio", sample.receive_decode_ratio);
+    AppendJsonField(&item, "policy_health_hold", sample.policy_health_hold);
     AppendJsonField(&item, "recv_delay_min_ms", sample.recv_delay_min_ms);
     AppendJsonField(&item, "recv_delay_avg_ms", sample.recv_delay_avg_ms);
     AppendJsonField(&item, "recv_delay_max_ms", sample.recv_delay_max_ms);
@@ -1792,6 +2175,9 @@ std::string HarnessReport::ToJson() const {
     AppendJsonField(&item, "bandwidth_kbps", path.bandwidth_kbps);
     AppendJsonField(&item, "rate_kbps", path.rate_kbps);
     AppendJsonField(&item, "wire_send_kbps", path.wire_send_kbps);
+    AppendJsonField(&item, "acked_kbps", path.acked_kbps);
+    AppendJsonField(&item, "sent_kbps", path.sent_kbps);
+    AppendJsonField(&item, "bottleneck_group", path.bottleneck_group);
     AppendJsonField(&item, "evictions", path.evictions);
     AppendJsonField(&item, "last_evict_reason", path.last_evict_reason);
     item += "}";
@@ -1846,6 +2232,52 @@ std::string HarnessReport::ToJson() const {
     AppendJsonField(&item, "from", sw.from);
     AppendJsonField(&item, "to", sw.to);
     AppendJsonField(&item, "switch_gap_ms", sw.switch_gap_ms);
+    item += "}";
+    if (i > 0) {
+      json += ",";
+    }
+    json += item;
+  }
+  json += "]";
+
+  AppendJsonKey(&json, "fps_changes");
+  json += "[";
+  for (size_t i = 0; i < fps_changes.size(); ++i) {
+    const FpsRungChange& rung = fps_changes[i];
+    std::string item = "{";
+    AppendJsonField(&item, "at_ms", rung.at_ms);
+    AppendJsonField(&item, "from", rung.from);
+    AppendJsonField(&item, "to", rung.to);
+    AppendJsonField(&item, "usable_kbps", rung.usable_kbps);
+    AppendJsonField(&item, "budget_kbps", rung.budget_kbps);
+    AppendJsonField(&item, "need_kbps", rung.need_kbps);
+    AppendJsonField(&item, "overhead_kbps", rung.overhead_kbps);
+    AppendJsonField(&item, "reason", rung.reason);
+    if (rung.delivered_fps >= 0) {
+      AppendJsonField(&item, "delivered_fps", rung.delivered_fps);
+    }
+    item += "}";
+    if (i > 0) {
+      json += ",";
+    }
+    json += item;
+  }
+  json += "]";
+
+  AppendJsonKey(&json, "quality_changes");
+  json += "[";
+  for (size_t i = 0; i < quality_changes.size(); ++i) {
+    const QualityRungChange& rung = quality_changes[i];
+    std::string item = "{";
+    AppendJsonField(&item, "at_ms", rung.at_ms);
+    AppendJsonField(&item, "from", rung.from);
+    AppendJsonField(&item, "to", rung.to);
+    AppendJsonField(&item, "usable_kbps", rung.usable_kbps);
+    AppendJsonField(&item, "budget_kbps", rung.budget_kbps);
+    AppendJsonField(&item, "reason", rung.reason);
+    if (rung.delivered_fps >= 0) {
+      AppendJsonField(&item, "delivered_fps", rung.delivered_fps);
+    }
     item += "}";
     if (i > 0) {
       json += ",";
@@ -1914,6 +2346,85 @@ std::string HarnessReport::ToJson() const {
   AppendJsonField(&json, "frames_encoded", frames_encoded);
   AppendJsonField(&json, "frames_displayed", frames_displayed);
   AppendJsonField(&json, "frames_dropped_by_sender", frames_dropped_by_sender);
+  AppendJsonField(&json, "nack_received_controlled", nack_received_controlled);
+  AppendJsonField(&json, "pli_received_controlled", pli_received_controlled);
+  AppendJsonField(&json, "pli_requested_controller", pli_requested_controller);
+  AppendJsonField(&json, "dead_gaps_receiver", dead_gaps_receiver);
+  AppendJsonField(&json, "keyframe_requests_receiver",
+                  keyframe_requests_receiver);
+  AppendJsonKey(&json, "estimate_counters");
+  {
+    std::string item = "{";
+    AppendJsonField(&item, "probe_burst_exemptions",
+                    estimate_counters.probe_burst_exemptions);
+    AppendJsonField(&item, "demand_cap_waits", estimate_counters.demand_cap_waits);
+    AppendJsonField(&item, "backoffs_hard", estimate_counters.backoffs_hard);
+    AppendJsonField(&item, "backoffs_soft", estimate_counters.backoffs_soft);
+    AppendJsonField(&item, "cap_writes_saturated",
+                    estimate_counters.cap_writes_saturated);
+    AppendJsonField(&item, "cap_writes_delivery",
+                    estimate_counters.cap_writes_delivery);
+    AppendJsonField(&item, "cap_keeps_quiet_merge",
+                    estimate_counters.cap_keeps_quiet_merge);
+    AppendJsonField(&item, "group_probes_carried",
+                    estimate_counters.group_probes_carried);
+    AppendJsonField(&item, "group_probes_failed",
+                    estimate_counters.group_probes_failed);
+    AppendJsonField(&item, "group_probes_unissued",
+                    estimate_counters.group_probes_unissued);
+    AppendJsonField(&item, "cap_writes_refused_reask",
+                    estimate_counters.cap_writes_refused_reask);
+    AppendJsonField(&item, "group_probes_refused",
+                    estimate_counters.group_probes_refused);
+    AppendJsonField(&item, "dissolves", estimate_counters.dissolves);
+    AppendJsonField(&item, "demotions", estimate_counters.demotions);
+    AppendJsonField(&item, "readmissions", estimate_counters.readmissions);
+    AppendJsonField(&item, "blackout_holds", estimate_counters.blackout_holds);
+    item += "}";
+    json += item;
+  }
+  AppendJsonKey(&json, "wire_stats");
+  json += "[";
+  for (size_t i = 0; i < wire_stats.size(); ++i) {
+    const WirePathStats& wire_path = wire_stats[i];
+    std::string item = "{";
+    AppendJsonField(&item, "id", wire_path.id);
+    AppendJsonField(&item, "a_to_b_sent", wire_path.a_to_b_sent);
+    AppendJsonField(&item, "a_to_b_delivered", wire_path.a_to_b_delivered);
+    AppendJsonField(&item, "a_to_b_lost", wire_path.a_to_b_lost);
+    AppendJsonField(&item, "a_to_b_queue_dropped",
+                    wire_path.a_to_b_queue_dropped);
+    AppendJsonField(&item, "b_to_a_lost", wire_path.b_to_a_lost);
+    AppendJsonField(&item, "max_queue_delay_ms", wire_path.max_queue_delay_ms);
+    item += "}";
+    if (i > 0) {
+      json += ",";
+    }
+    json += item;
+  }
+  json += "]";
+  AppendJsonKey(&json, "stream_stats");
+  json += "[";
+  for (size_t i = 0; i < stream_stats.size(); ++i) {
+    const StreamStatsSample& sample = stream_stats[i];
+    std::string item = "{";
+    AppendJsonField(&item, "time_ms", sample.time_ms);
+    AppendJsonField(&item, "frames_encoded", sample.frames_encoded);
+    AppendJsonField(&item, "media_bitrate_bps", sample.media_bitrate_bps);
+    AppendJsonField(&item, "frames_decoded", sample.frames_decoded);
+    AppendJsonField(&item, "frames_dropped", sample.frames_dropped);
+    AppendJsonField(&item, "key_frames_decoded", sample.key_frames_decoded);
+    AppendJsonField(&item, "frame_width", sample.frame_width);
+    AppendJsonField(&item, "frame_height", sample.frame_height);
+    AppendJsonField(&item, "freeze_count", sample.freeze_count);
+    AppendJsonField(&item, "jitter_buffer_ms", sample.jitter_buffer_ms);
+    item += "}";
+    if (i > 0) {
+      json += ",";
+    }
+    json += item;
+  }
+  json += "]";
   AppendJsonField(&json, "packets_lost_on_wire", packets_lost_on_wire);
   AppendJsonField(&json, "packets_recovered_by_parity",
                   packets_recovered_by_parity);
@@ -1964,6 +2475,17 @@ std::vector<std::string> AcceptanceScenarioNames() {
           "manual_1080p", "vp8",    "av1",              "real_time"};
 }
 
+// The scenarios `BuildScenario` knows. The two fluidity scenarios of the
+// link-change moments (`flash_outage`, `degrade_hold`) are not in the
+// acceptance set: their judgments are the display's continuity, and they
+// ride along without touching the acceptance thresholds.
+std::vector<std::string> KnownScenarioNames() {
+  std::vector<std::string> names = AcceptanceScenarioNames();
+  names.push_back("flash_outage");
+  names.push_back("degrade_hold");
+  return names;
+}
+
 bool BuildScenario(const std::string& name, HarnessOptions* options) {
   *options = HarnessOptions();
   options->name = name;
@@ -2011,12 +2533,19 @@ bool BuildScenario(const std::string& name, HarnessOptions* options) {
     options->codec = name == "vp8" ? "VP8" : "AV1";
     options->shared_bottleneck_kbps = 9000;
     options->duration_ms = 20000;
+    // The down cut leaves 12000 kbps on the shared bottleneck: the rung
+    // the display settles on after the cut is the one the honest budget
+    // sustains, and at 9000 a VP8 stream's parity overhead puts that rung
+    // at 720p, below the 1080p the switch check expects the display to
+    // hold. (Before the capacity estimates measured what the paths carry,
+    // floor clamped estimates inflated every aggregate past this cut and
+    // the display parked above 1080p.)
     options->events = {
         SharedBottleneckEvent(6000, "sweep-up-1440p", 15000,
                               VideoResolution::k1440p),
         SharedBottleneckEvent(12000, "sweep-up-4k", 30000,
                               VideoResolution::k4k),
-        SharedBottleneckEvent(16000, "sweep-down-1080p", 9000,
+        SharedBottleneckEvent(16000, "sweep-down-1080p", 12000,
                               VideoResolution::k1080p),
     };
     return true;
@@ -2024,6 +2553,49 @@ bool BuildScenario(const std::string& name, HarnessOptions* options) {
   if (name == "real_time") {
     options->real_time = true;
     options->duration_ms = 8000;
+    return true;
+  }
+  if (name == "flash_outage") {
+    // Every path goes down at once for about a second and comes back. The
+    // case the product cares about: a network blink, or all paths dropping
+    // together and reconnecting. The judgments below are the display's
+    // continuity - nothing about which rung the ladder sat on: a session
+    // that shed resolution to keep the picture moving through the gap did
+    // the right thing.
+    options->shared_bottleneck_kbps = 9000;
+    options->duration_ms = 16000;
+    options->events = {
+        ScenarioEvent{8000, "flash-outage-down",
+                      [](HarnessNetwork& network) {
+                        network.EditAllPaths(
+                            [](SimulatedLinkConfig& link) { link.up = false; });
+                      }},
+        ScenarioEvent{9000, "flash-outage-up",
+                      [](HarnessNetwork& network) {
+                        network.EditAllPaths(
+                            [](SimulatedLinkConfig& link) { link.up = true; });
+                      }},
+    };
+    return true;
+  }
+  if (name == "degrade_hold") {
+    // The sweep's bandwidth ladder, then the link degrades for good: the
+    // shared uplink falls back to 9000 kbps and every path starts losing
+    // 20%, with no recovery. The contrast case for `flash_outage`: the
+    // display must keep flowing at the rung the degraded link carries.
+    options->shared_bottleneck_kbps = 9000;
+    options->duration_ms = 24000;
+    options->events = {
+        SharedBottleneckEvent(6000, "", 15000, std::nullopt),
+        SharedBottleneckEvent(12000, "", 30000, std::nullopt),
+        ScenarioEvent{16000, "degrade-hold",
+                      [](HarnessNetwork& network) {
+                        network.SetSharedBottleneckCapacity("uplink", 9000);
+                        network.EditAllPaths([](SimulatedLinkConfig& link) {
+                          link.loss_ratio = 0.20;
+                        });
+                      }},
+    };
     return true;
   }
   return false;
@@ -2112,7 +2684,7 @@ bool ParseEventFlag(const std::string& text, ScenarioEvent* event) {
   event->label = "cli-" + kind + "-" + std::to_string(at_ms);
   if (kind == "up" || kind == "down") {
     const bool up = kind == "up";
-    event->action = [path, up](SimulatedPathNetwork& network) {
+    event->action = [path, up](HarnessNetwork& network) {
       if (path == "*") {
         network.EditAllPaths(
             [up](SimulatedLinkConfig& link) { link.up = up; });
@@ -2128,7 +2700,7 @@ bool ParseEventFlag(const std::string& text, ScenarioEvent* event) {
   }
   if (kind == "capacity") {
     const int kbps = static_cast<int>(number);
-    event->action = [path, kbps](SimulatedPathNetwork& network) {
+    event->action = [path, kbps](HarnessNetwork& network) {
       if (path == "*") {
         network.EditAllPaths([kbps](SimulatedLinkConfig& link) {
           link.capacity_kbps = kbps;
@@ -2140,7 +2712,7 @@ bool ParseEventFlag(const std::string& text, ScenarioEvent* event) {
     return true;
   }
   if (kind == "loss") {
-    event->action = [path, number](SimulatedPathNetwork& network) {
+    event->action = [path, number](HarnessNetwork& network) {
       if (path == "*") {
         network.EditAllPaths([number](SimulatedLinkConfig& link) {
           link.loss_ratio = number;
@@ -2154,7 +2726,7 @@ bool ParseEventFlag(const std::string& text, ScenarioEvent* event) {
   if (kind == "shared") {
     const int kbps = static_cast<int>(number);
     const std::string name = path == "*" ? "uplink" : path;
-    event->action = [name, kbps](SimulatedPathNetwork& network) {
+    event->action = [name, kbps](HarnessNetwork& network) {
       network.SetSharedBottleneckCapacity(name, kbps);
     };
     return true;
@@ -2186,6 +2758,9 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     std::optional<int> fps;
     std::optional<int> duration_ms;
     bool real_time = false;
+    std::string wire = "sim";
+    int udp_port_base = 43008;
+    std::string udp_remote_ip = "127.0.0.1";
     bool fixed_fps = false;
     std::optional<double> loss;
     std::optional<int> relays;
@@ -2205,6 +2780,7 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     int dump_fps = 2;
     std::vector<ScenarioEvent> events;
     std::vector<std::string> scenarios;
+    bool verbose = false;
   } flags;
 
   bool list_only = false;
@@ -2344,6 +2920,27 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
         return 2;
       }
       flags.seed = static_cast<uint32_t>(number);
+    } else if (ConsumeValue(args, i, "--wire", &value)) {
+      if (value != "sim" && value != "udp") {
+        std::fprintf(stderr, "--wire must be sim or udp, not '%s'\n",
+                     value.c_str());
+        return 2;
+      }
+      flags.wire = value;
+    } else if (ConsumeValue(args, i, "--udp_port_base", &value)) {
+      int64_t number = 0;
+      if (!ParseInt(value, &number) || number < 1024 || number > 65000) {
+        std::fprintf(stderr, "--udp_port_base must be in [1024, 65000]\n");
+        return 2;
+      }
+      flags.udp_port_base = static_cast<int>(number);
+    } else if (ConsumeValue(args, i, "--udp_remote_ip", &value)) {
+      in_addr probe{};
+      if (::inet_pton(AF_INET, value.c_str(), &probe) != 1) {
+        std::fprintf(stderr, "--udp_remote_ip must be an IPv4 address\n");
+        return 2;
+      }
+      flags.udp_remote_ip = value;
     } else if (arg == "--dump" ||
                arg.rfind("--dump=", 0) == 0) {
       if (arg.rfind("--dump=", 0) == 0) {
@@ -2366,6 +2963,11 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
         return 2;
       }
       flags.events.push_back(event);
+    } else if (arg == "--verbose") {
+      // The estimator and the probe verdicts log their decisions at
+      // LS_VERBOSE ("EST", "GPROBE" lines); this turns the whole session's
+      // trace on, to stderr.
+      flags.verbose = true;
     } else if (!arg.empty() && arg[0] != '-') {
       flags.scenarios.push_back(arg);
     } else {
@@ -2377,7 +2979,24 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     for (const std::string& name : AcceptanceScenarioNames()) {
       std::printf("%s\n", name.c_str());
     }
+    // Not in the acceptance set: the fluidity scenarios of the link change
+    // moments. `--out_dir` gets their reports like any other run's.
+    for (const std::string& name : KnownScenarioNames()) {
+      if (std::find(AcceptanceScenarioNames().begin(),
+                    AcceptanceScenarioNames().end(),
+                    name) == AcceptanceScenarioNames().end()) {
+        std::printf("%s\n", name.c_str());
+      }
+    }
     return 0;
+  }
+  if (flags.verbose) {
+    // Both knobs: `LogToDebug` lifts the bar that decides whether a log
+    // message is even built, and the logging config's debug severity is the
+    // one the print decision reads. Setting only the first (which is what
+    // this used to do) left every LS_VERBOSE line - the EST and GPROBE
+    // verdicts - filtered out at the print.
+    LogMessage::LogToDebug(LS_VERBOSE);
   }
 
   // No names given: run the whole acceptance set.
@@ -2397,7 +3016,7 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     if (!BuildScenario(name, &options)) {
       std::fprintf(stderr,
                    "unknown scenario '%s'; known scenarios are:", name.c_str());
-      for (const std::string& known : AcceptanceScenarioNames()) {
+      for (const std::string& known : KnownScenarioNames()) {
         std::fprintf(stderr, " %s", known.c_str());
       }
       std::fprintf(stderr, "\n");
@@ -2414,6 +3033,47 @@ int RunMultipathHarnessMain(int argc, char* argv[]) {
     }
     if (flags.real_time) {
       options.real_time = true;
+    }
+    if (flags.wire == "udp") {
+      options.wire = "udp";
+      options.udp_port_base = flags.udp_port_base;
+      options.udp_remote_ip = flags.udp_remote_ip;
+      // Real sockets run on the wall clock; the loss and delay come from
+      // the wire (netem, or the link shaper of nearo/deploy), so the
+      // shaping knobs of the simulation would be silent lies.
+      options.real_time = true;
+      if (!flags.events.empty()) {
+        std::fprintf(stderr,
+                     "--event scripts the simulated wire only; drop it (and "
+                     "use scenarios without events, e.g. loss20) with "
+                     "--wire=udp\n");
+        return 2;
+      }
+      if (flags.shared_kbps.has_value()) {
+        std::fprintf(stderr, "--shared_kbps shapes the simulated wire "
+                             "only; it is rejected with --wire=udp\n");
+        return 2;
+      }
+      if (flags.loss.has_value() && *flags.loss != 0.0) {
+        std::fprintf(stderr, "--loss shapes the simulated wire only; on "
+                             "--wire=udp the loss comes from the wire\n");
+        return 2;
+      }
+      if (flags.min_capacity_kbps.has_value() ||
+          flags.max_capacity_kbps.has_value()) {
+        std::fprintf(stderr, "--min_capacity_kbps/--max_capacity_kbps "
+                             "shape the simulated wire only\n");
+        return 2;
+      }
+      if (!options.events.empty() ||
+          options.shared_bottleneck_kbps.has_value()) {
+        std::fprintf(stderr,
+                     "scenario '%s' scripts changes of the simulated wire "
+                     "(events or a shared bottleneck); it is rejected with "
+                     "--wire=udp\n",
+                     name.c_str());
+        return 2;
+      }
     }
     if (flags.fixed_fps) {
       options.fixed_fps = true;

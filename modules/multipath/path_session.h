@@ -115,7 +115,20 @@ struct SessionStats {
   int encoder_target_kbps = 0;
   int media_rate_cap_kbps = 0;
   QualityTarget quality;
+  // The budget the quality policy's switch decisions read this tick
+  // (filtered), and the parity + rtx + control it priced the budget
+  // against. Evidence for every rung the ladder moved.
+  int policy_budget_kbps = 0;
+  int policy_overhead_kbps = 0;
+  // What the path estimator did to itself and to the set (backoffs by
+  // strength, cap writes by cause, group probe verdicts, dissolves,
+  // demotions and readmissions), for the attribution of every usable
+  // dip and every rung the ladder moved.
+  EstimateCounters estimate_counters;
   std::vector<QualityChange> quality_changes;
+  // Every rung the fps ladder gave up or climbed, with the budget that
+  // decided it, cumulative since connect.
+  std::vector<FpsChange> fps_changes;
   // The frame health the quality policy reads on this tick: what the peer
   // reported, on the media sender. Share -1 until the first report that
   // carried frames.
@@ -126,6 +139,10 @@ struct SessionStats {
   uint32_t policy_receive_window_frames = 0;
   uint32_t policy_receive_incomplete = 0;
   double policy_receive_decode_ratio = -1.0;
+  // True while the health hold of the quality policy is on: the resolution
+  // ladder may not climb. Timeline evidence for the upgrade latency
+  // attribution.
+  bool policy_health_hold = false;
   double erasure_loss = 0;
   double path_loss = 0;
   TimeDelta round_trip_time = TimeDelta::Zero();
@@ -140,6 +157,8 @@ struct SessionStats {
   // PLI/FIR key frame requests.
   uint64_t nack_received = 0;
   uint64_t pli_received = 0;
+  // Key frame rescues this endpoint's dead gap watchdog sent.
+  uint64_t keyframe_requests_sent = 0;
 };
 
 struct MultipathSessionConfig {
@@ -164,6 +183,13 @@ struct MultipathSessionConfig {
   // Media stream this endpoint receives, protected by the erasure code.
   uint32_t receive_media_ssrc = 0;
   int receive_media_payload_type = -1;
+  // Dead gap rescue (see `ReassemblerConfig::dead_gap_timeout_ms`): the
+  // session calls this on its queue when a released gap outlived the RTX
+  // path - rate limited to one request per watchdog window. It runs in
+  // the middle of the datagram handling that found the dead gap, so it
+  // must be cheap and non-reentrant: a receiver that answers with an RTCP
+  // PLI through a transport that defers the send is fine.
+  std::function<void()> request_key_frame;
 
   PathControllerConfig controller;
   PathScheduler::Config scheduler;
@@ -342,6 +368,13 @@ class MultipathSession : public Transport,
   void DeliverRtp(std::span<const uint8_t> rtp,
                   Timestamp arrival,
                   bool recovered);
+  // A released gap outlived the RTX path (the reassembler's dead gap
+  // watchdog): ask the peer for a key frame, one request per watchdog
+  // window at most.
+  void OnDeadGap(uint32_t sequence, Timestamp now);
+  // The watchdog window: twice the smallest active round trip plus the
+  // margin the config adds - a gap RTX can still fill is not a dead one.
+  TimeDelta DeadGapWait(Timestamp now) const;
 
   void ControlTick();
   // Everything `Start` does except the repeating task.
@@ -397,6 +430,11 @@ class MultipathSession : public Transport,
   // NACKs and PLI/FIR key frame requests.
   uint64_t nack_received_ = 0;
   uint64_t pli_received_ = 0;
+
+  // Dead gap watchdog state: when the next key frame rescue may go out,
+  // and how many went out.
+  Timestamp next_keyframe_request_at_ = Timestamp::MinusInfinity();
+  uint64_t keyframe_requests_sent_ = 0;
 
   // Decode side health (OnRenderedFrames): samples of the app's cumulative
   // rendered counter against the reassembler's cumulative release counter,
